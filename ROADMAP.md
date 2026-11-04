@@ -14,6 +14,24 @@ page.
 
 **Artifact:** `PILOT-OFFER.md` and a list of ten names.
 
+## Phase 0.5 — The BOINC decision (one week, near zero cost)
+
+**Question:** does a stock BOINC server give us the pilot loop, so we write the paying layer
+instead of the plumbing?
+
+- Stand up one stock BOINC server on a cheap VM and push one trivial experiment through it end
+  to end. See ARCHITECTURE.md section 5 for the build-on-BOINC decision.
+- Prove the science-gateway path: submit a job programmatically from a script and get a verified
+  result back, without touching server internals.
+- Write down what BOINC does not give us: the paying layer, the researcher portal, the container
+  sandbox guarantees, the plain-language trust story. That list becomes Phase 1's real work.
+- Decide the brand question: does a cruncher see "a BOINC project" or "Pale Blue Dot"?
+- If BOINC's server overhead outweighs a single narrow experiment, fall back to our own minimal
+  HTTP/JSON coordinator for Phase 1 and note why in writing.
+
+**Artifact:** a one-page verdict — reuse BOINC or not, what it cost in setup hours, and the
+exact list of pieces we still build ourselves.
+
 ## Phase 1 — The paper pilot (4-8 weeks, under $1,000)
 
 **Question:** can a stranger's machine return a verified result we can hand to a researcher?
