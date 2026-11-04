@@ -69,23 +69,24 @@ afterthought.
 - **Transparency is the product.** The payout rate, the research, and the results are
   visible. Trust is why a person runs a stranger's code on their own machine.
 
-## Launch model: free first, then paid
+## Launch model
 
-The original plan is deliberately staged:
+Crunchers can join for free. One researcher pays for real, in parallel, before the crowd
+is large.
 
-**Stage 1 — hearts, not wallets.** Launch like BOINC: nobody is paid, people donate
-computer time because they genuinely want a cure found. This builds the crowd, the
-client software, and the credibility.
+Donation is how the crowd starts. Someone who wants a cure found can point a machine at
+the work and leave the pennies with the research. That path stays open permanently,
+including the donation-to-research option in ECONOMICS.md.
 
-**Stage 2 — the network becomes valuable.** Once there are hundreds of millions of users
-donating cycles, the researchers notice: *this crowd is large enough to matter, and we can
-get more of it if we pay.* Then the paying side switches on.
+The paying path starts with the project. Escrow, the ledger, and a payout are designed
+now and used as soon as one lab will fund one experiment. Phase 1 of the roadmap reports
+a real dollar figure on simulated credits. Phase 2 is the first escrow and the first
+receipt. The posted rate for everyone else can stay at zero while that happens. The
+machinery that would pay them is part of the first release.
 
-**The trap to avoid.** Free users are weak leverage. A donor cannot credibly threaten to
-leave over pennies, so "we have millions of users" does not by itself make a research
-company open its wallet. Escrow and the paid tier must be designed and built from day
-one, even if the launch rate is zero — otherwise we build the crowd and discover nobody
-is holding a wallet.
+Waiting for hundreds of millions of donors before anyone is asked to pay does not create
+leverage. A donor will not leave over pennies, and during a free-only phase the
+researchers are never sold. ECONOMICS.md section 6 is the rule this section follows.
 
 ## History
 
@@ -117,10 +118,21 @@ want in — is what the small one makes possible.
 
 Concept and design. No code yet.
 
-- [ ] One-page researcher agreement
-- [ ] Client prototype: pull unit, crunch, return result
-- [ ] Verification design (redundant computing)
-- [ ] Escrow and payout ledger
+The launch model above matches ECONOMICS.md and ROADMAP.md. Verification is designed in
+TRUST.md. What remains is the work those docs name next.
+
+BOINC is the preferred way to get a pilot loop (ARCHITECTURE.md section 5). It is a
+hypothesis. Phase 0.5 still has to stand a stock server up and write the verdict. The
+sandbox promise — host-enforced limits, no network from the job, a cruncher who can see
+what is running — is stricter than stock BOINC. That gap stays open until the verdict
+says how it is closed, or why this pilot falls back to our own runner.
+
+- [x] Design docs: spec, architecture, economics, trust, legal, roadmap
+- [x] One-page researcher offer (`PILOT-OFFER.md`)
+- [ ] List of ten researcher names
+- [ ] BOINC verdict, including the sandbox gap
+- [ ] Paper pilot: one experiment crunched, verified, and reported
+- [ ] Escrow, ledger, and the first real payout
 - [ ] First research partner
 
 ## Naming

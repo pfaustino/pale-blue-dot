@@ -102,17 +102,25 @@ question to answer is: how much of section 1 does BOINC already give us?
 - *The trust narrative.* Section 6's promises in plain language, and the "see what is running"
   contract with crunchers.
 
-**Decision for the pilot:** do not fork BOINC and do not rewrite it. Run a stock BOINC server
+**Preference for the pilot:** do not fork BOINC and do not rewrite it. Run a stock BOINC server
 for Phase 1, put our science-gateway submission layer in front of it so researchers never touch
 BOINC directly, keep the ledger as our own append-only record that *references* BOINC results
 by their hashes, and wrap the whole thing in the researcher portal. The alternate path — our own
 minimal HTTP/JSON coordinator — stays as a fallback for a single narrow experiment where
 carrying a full BOINC server is more overhead than the experiment is worth.
 
+**Not settled until Phase 0.5.** The preference above is a hypothesis. Stock BOINC does not meet
+the sandbox promise in section 2. Its client sandbox and optional containers are real, and they
+are not host-enforced CPU, memory, and wall-clock limits, a default of no network from the job,
+or a cruncher who can always see what is running. The Phase 0.5 verdict says one of two things:
+how those guarantees are enforced on top of a stock server, or why this pilot falls back to our
+own runner. Until that page exists, "we will use BOINC" is not a decision.
+
 **Risk to watch:** BOINC's assumptions leak. Its credit system, its volunteer-facing brand and
 its "project" vocabulary are all visible to users unless we hide them well. Decide early what a
 cruncher sees: "a BOINC project" or "Pale Blue Dot." If it is Pale Blue Dot, the science gateway
-and portal have to be complete, not decorative.
+and portal have to be complete, not decorative. The sandbox gap above is the larger risk. A
+brand leak is embarrassing. A job that can touch the host is the promise broken.
 
 ## 6. The one thing to build first
 

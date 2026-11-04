@@ -20,17 +20,21 @@ page.
 instead of the plumbing?
 
 - Stand up one stock BOINC server on a cheap VM and push one trivial experiment through it end
-  to end. See ARCHITECTURE.md section 5 for the build-on-BOINC decision.
+  to end. See ARCHITECTURE.md section 5 for the build-on-BOINC preference.
 - Prove the science-gateway path: submit a job programmatically from a script and get a verified
   result back, without touching server internals.
 - Write down what BOINC does not give us: the paying layer, the researcher portal, the container
   sandbox guarantees, the plain-language trust story. That list becomes Phase 1's real work.
+- Answer the sandbox gap in writing. Section 2 of ARCHITECTURE.md requires host-enforced
+  limits, no network from the job, and a cruncher who can see what is running. The verdict
+  either says how we enforce that on top of BOINC, or it records the fallback to our own runner.
 - Decide the brand question: does a cruncher see "a BOINC project" or "Pale Blue Dot"?
 - If BOINC's server overhead outweighs a single narrow experiment, fall back to our own minimal
   HTTP/JSON coordinator for Phase 1 and note why in writing.
 
-**Artifact:** a one-page verdict — reuse BOINC or not, what it cost in setup hours, and the
-exact list of pieces we still build ourselves.
+**Artifact:** a one-page verdict — reuse BOINC or not, what it cost in setup hours, how the
+sandbox gap is closed or explicitly deferred, and the exact list of pieces we still build
+ourselves. Reuse without a sandbox answer is not a verdict.
 
 ## Phase 1 — The paper pilot (4-8 weeks, under $1,000)
 
