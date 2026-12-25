@@ -73,6 +73,16 @@ const server = http.createServer(async (req, res) => {
       coordinator.setLimits(body);
       return send(res, 200, coordinator.status());
     }
+    if (req.method === "POST" && url.pathname === "/api/queue") {
+      const body = await readBody(req);
+      const queued = coordinator.queueUnits(body.count == null ? 3 : body.count);
+      return send(res, 200, { queued, status: coordinator.status() });
+    }
+    if (req.method === "POST" && url.pathname === "/api/continuous") {
+      const body = await readBody(req);
+      coordinator.setContinuous(body.continuous);
+      return send(res, 200, coordinator.status());
+    }
     if (req.method === "POST" && url.pathname === "/api/compute-lane") {
       const body = await readBody(req);
       coordinator.setPreference(body.preference || body.lane);

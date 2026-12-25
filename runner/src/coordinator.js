@@ -6,7 +6,7 @@ const { Ledger } = require("./ledger");
 const { hashResult } = require("./canonical");
 const { hardwareProfile } = require("./hardware");
 const { detectSandbox, startJob, readProgress } = require("./sandbox");
-const { EXPERIMENT, defaultQueue, inputFor, presetName } = require("./workunits");
+const { EXPERIMENT, defaultQueue, inputFor, presetName, makeFreshUnits } = require("./workunits");
 const { detectGpus, primaryGpu } = require("./gpu");
 const { normalizePreference, selectComputeLane, isGpuLane, cpuLane } = require("./lanes");
 
@@ -81,6 +81,7 @@ class Coordinator {
       pidsLimit: Number(process.env.PBD_PIDS || 64),
     };
     this.preference = normalizePreference(process.env.PBD_COMPUTE_LANE || "auto");
+    this.continuous = process.env.PBD_CONTINUOUS === "0" ? false : true;
     this.webgpu = { available: false, adapterName: null, lastSeen: 0 };
     this.paused = false;
     this.running = false;
@@ -130,6 +131,9 @@ class Coordinator {
       this.units = state.units || [];
       this.limits = { ...this.limits, ...(state.limits || {}) };
       if (state.preference) this.preference = normalizePreference(state.preference);
+      if (typeof state.continuous === "boolean") this.continuous = state.continuous;
+      if (process.env.PBD_CONTINUOUS === "0") this.continuous = false;
+      if (process.env.PBD_CONTINUOUS === "1") this.continuous = true;
       for (const unit of this.units) {
         if (unit.status === "assigned") unit.status = "queued";
         if (unit.status === "verifying") unit.status = "unverified";
@@ -145,7 +149,12 @@ class Coordinator {
     fs.writeFileSync(
       this.statePath,
       JSON.stringify(
-        { units: this.units, limits: this.limits, preference: this.preference },
+        {
+          units: this.units,
+          limits: this.limits,
+          preference: this.preference,
+          continuous: this.continuous,
+        },
         null,
         2
       )
@@ -182,9 +191,39 @@ class Coordinator {
     };
   }
 
+  queueUnits(count) {
+    const n = Math.max(1, Math.min(50, Number(count) || 3));
+    const fresh = makeFreshUnits(this.units, n);
+    for (const unit of fresh) {
+      this.units.push(unit);
+      this.ledger.append("unit_queued", {
+        unitId: unit.unitId,
+        experimentId: unit.experimentId,
+        seed: unit.seed,
+      });
+    }
+    this.save();
+    this.pushLog("Queued " + fresh.map((u) => u.unitId).join(", "));
+    return fresh;
+  }
+
+  setContinuous(enabled) {
+    this.continuous = Boolean(enabled);
+    this.save();
+    this.ledger.append("continuous_updated", { continuous: this.continuous });
+  }
+
+  queueDrained() {
+    return this.units.length > 0 && this.units.every((u) => u.status === "verified" || u.status === "quarantined");
+  }
+
   async tick() {
     if (this.running || this.paused) return;
-    const assignment = this.nextAssignment();
+    let assignment = this.nextAssignment();
+    if (!assignment && this.continuous) {
+      this.queueUnits(1);
+      assignment = this.nextAssignment();
+    }
     if (!assignment) return;
     const lane = this.laneFor(assignment.role);
     if (!lane) return;
@@ -552,6 +591,8 @@ class Coordinator {
       sandbox: this.sandbox,
       limits: this.limits,
       paused: this.paused,
+      continuous: this.continuous,
+      queueDrained: this.queueDrained(),
       preset: presetName(),
       computeLane: {
         preference: this.preference,

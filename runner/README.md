@@ -38,10 +38,12 @@ No `npm install` is required. The runner uses only the Node.js standard library.
 5. A live 2D heat-diffusion parameter sweep. Auto uses a GPU lane when one is
    available: Docker GPU (`docker-gpu`) or the dashboard WebGPU shader (`webgpu`).
    Chrome or Edge on Windows can light up the GPU with no CUDA toolkit.
-4. Instant **Pause** / **Resume**. Pause freezes the worker immediately.
-5. After the first pass, the same unit is recomputed. Matching hashes mark it
+6. Instant **Pause** / **Resume**. Pause freezes the worker immediately.
+7. **Queue +3 Units** adds more work at any time. **Continuous Mode** is on by
+   default and queues a fresh unit whenever the current queue drains.
+8. After the first pass, the same unit is recomputed. Matching hashes mark it
    `verified` and grant simulated Phase 1 credits with a dollar equivalent.
-6. The append-only ledger, with CSV and JSON export.
+9. The append-only ledger, with CSV and JSON export.
 
 ## Sandbox
 

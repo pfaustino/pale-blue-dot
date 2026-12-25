@@ -34,6 +34,17 @@ pauseBtn.addEventListener("click", async () => {
   await refresh();
 });
 
+document.getElementById("queueBtn").addEventListener("click", async () => {
+  await post("/api/queue", { count: 3 });
+  await refresh();
+});
+
+document.getElementById("continuousBtn").addEventListener("click", async () => {
+  const enabled = document.getElementById("continuousBtn").dataset.enabled === "1";
+  await post("/api/continuous", { continuous: !enabled });
+  await refresh();
+});
+
 document.getElementById("limitsForm").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   await post("/api/limits", {
@@ -108,6 +119,10 @@ function render(status) {
   pauseBtn.textContent = status.paused ? "Resume" : "Pause";
   pauseBtn.className = "btn " + (status.paused ? "resume" : "pause");
 
+  const continuousBtn = document.getElementById("continuousBtn");
+  continuousBtn.dataset.enabled = status.continuous ? "1" : "0";
+  continuousBtn.textContent = status.continuous ? "Continuous Mode: On" : "Continuous Mode: Off";
+
   const liveState = document.getElementById("liveState");
   const activeEmpty = document.getElementById("activeEmpty");
   const activeBody = document.getElementById("activeBody");
@@ -115,10 +130,14 @@ function render(status) {
     liveState.textContent = status.paused ? "paused" : "idle";
     liveState.className = "pill" + (status.paused ? " pause" : "");
     activeEmpty.classList.remove("hidden");
-    activeEmpty.textContent =
-      lane.selected && lane.selected.waiting
-        ? lane.selected.reason
-        : "Waiting for the coordinator to assign a unit.";
+    if (lane.selected && lane.selected.waiting) {
+      activeEmpty.textContent = lane.selected.reason;
+    } else if (!status.continuous && status.queueDrained) {
+      activeEmpty.textContent =
+        "All queued work units are complete. Click Queue +3 Units or enable Continuous Mode to keep crunching.";
+    } else {
+      activeEmpty.textContent = "Waiting for the coordinator to assign a unit.";
+    }
     activeBody.classList.add("hidden");
   } else {
     const a = status.active;

@@ -81,6 +81,23 @@ function defaultQueue(count) {
   return units;
 }
 
+function nextUnitIndex(units) {
+  let max = 0;
+  for (const unit of units || []) {
+    const match = String(unit.unitId || "").match(/(\d+)$/);
+    if (match) max = Math.max(max, Number(match[1]));
+  }
+  return max + 1;
+}
+
+function makeFreshUnits(units, count) {
+  const preset = PRESETS[presetName()];
+  const start = nextUnitIndex(units);
+  const fresh = [];
+  for (let i = 0; i < count; i++) fresh.push(makeUnit(start + i, preset));
+  return fresh;
+}
+
 module.exports = {
   EXPERIMENT,
   PRESETS,
@@ -88,4 +105,6 @@ module.exports = {
   makeUnit,
   inputFor,
   defaultQueue,
+  nextUnitIndex,
+  makeFreshUnits,
 };
