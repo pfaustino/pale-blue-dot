@@ -144,6 +144,7 @@ table { width: 100%; border-collapse: collapse; font-size: 13px; }
 th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
 th { color: var(--muted); font-weight: 600; }
 td.hash { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+td.duration { white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 .status-verified { color: var(--ok); }
 .status-unverified, .status-verifying, .status-assigned { color: var(--warn); }

@@ -8,6 +8,38 @@ function fmtMs(ms) {
   return m + "m " + String(r).padStart(2, "0") + "s";
 }
 
+function fmtDuration(ms) {
+  if (ms == null || !Number.isFinite(Number(ms))) return "—";
+  const value = Math.max(0, Number(ms));
+  if (value < 1000) return Math.round(value) + "ms";
+  if (value < 60000) return (Math.round(value / 100) / 10).toFixed(1) + "s";
+  const totalSec = Math.round(value / 1000);
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return m + "m " + String(s).padStart(2, "0") + "s";
+}
+
+function unitDuration(unit, active) {
+  const live = active && active.unitId === unit.unitId ? active : null;
+  const computeMs = unit.compute && unit.compute.elapsedMs;
+  const verifyMs = unit.verify && unit.verify.elapsedMs;
+  const lane = (unit.compute && unit.compute.computeLane) || (live && live.role === "compute" && live.computeLane) || "";
+  let computeText = "—";
+  if (computeMs != null) {
+    computeText = fmtDuration(computeMs) + (lane ? " (" + lane + ")" : "");
+  } else if (live && live.role === "compute") {
+    computeText = fmtDuration(live.elapsedMs) + (live.computeLane ? " (" + live.computeLane + ")" : "");
+  }
+  let verifyText = "";
+  if (verifyMs != null) {
+    verifyText = " · verify " + fmtDuration(verifyMs);
+  } else if (live && live.role === "verify") {
+    verifyText = " · verify " + fmtDuration(live.elapsedMs);
+  }
+  if (computeText === "—" && !verifyText) return "—";
+  return computeText + verifyText;
+}
+
 function kv(el, rows) {
   el.innerHTML = rows
     .map(([k, v]) => "<dt>" + k + "</dt><dd>" + (v == null ? "—" : String(v)) + "</dd>")
@@ -174,6 +206,7 @@ function render(status) {
         "<tr>" +
         "<td>" + u.unitId + "</td>" +
         "<td class='status-" + u.status + "'>" + u.status + "</td>" +
+        "<td class='duration'>" + unitDuration(u, status.active) + "</td>" +
         "<td class='hash'>" + (u.sha256 || "—") + "</td>" +
         "<td class='hash'>" + shortHash(u.compute && u.compute.sha256) + "</td>" +
         "<td class='hash'>" + shortHash(u.verify && u.verify.sha256) + "</td>" +
