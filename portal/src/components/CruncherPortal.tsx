@@ -10,10 +10,10 @@ import { CAUSES, THIS_MACHINE } from '../seed'
 import { usePortal } from '../usePortal'
 import type { Cause, DeviceOs } from '../types'
 
-const OS_OPTIONS: Array<{ id: DeviceOs; label: string; file: string }> = [
-  { id: 'windows', label: 'Windows', file: 'PaleBlueDot-Runner-Setup.exe' },
-  { id: 'macos', label: 'macOS', file: 'PaleBlueDot-Runner.dmg' },
-  { id: 'linux', label: 'Linux', file: 'pale-blue-dot-runner.AppImage' },
+const OS_OPTIONS: Array<{ id: DeviceOs; label: string }> = [
+  { id: 'windows', label: 'Windows' },
+  { id: 'macos', label: 'macOS' },
+  { id: 'linux', label: 'Linux' },
 ]
 
 export function CruncherPortal() {
@@ -174,9 +174,9 @@ export function CruncherPortal() {
             </h2>
             <p>
               {state.device.connected
-                ? `Device connected${state.device.os ? ` · ${state.device.os}` : ''}${
+                ? `Simulated portal preview${state.device.os ? ` · ${state.device.os}` : ''}${
                     state.device.pairingCode ? ` · pairing ${state.device.pairingCode}` : ''
-                  }. Demo clock: units finish faster than a real 10–60 minute run so the loop is visible.`
+                  }. This dashboard is not the local runner at http://localhost:4180. Demo clock: units finish faster than a real 10–60 minute run so the loop is visible.`
                 : 'No work starts until a runner app is installed and this device is paired.'}
             </p>
           </div>
@@ -468,17 +468,15 @@ function DeviceOnboarding({
   onPair: () => void
   onConnect: () => void
 }) {
-  const selectedOs = OS_OPTIONS.find((item) => item.id === os) ?? null
-
   return (
     <div className="onboarding">
       <p className="onboarding-status">
         No device connected — install the runner app to start earning
       </p>
       <p>
-        Choosing a cause only saves the research this device will run. Nothing is computed
-        in this browser. The Phase 1 demo below is simulated: no real installer is
-        downloaded.
+        Choosing a cause only saves the research this device will run. Download the real
+        runner ZIP, start it on this machine, then open the local runner page. A simulated
+        portal preview is available below if you only want to click through the dashboard.
       </p>
       <p className="fine">
         {selectedCount === 0
@@ -505,36 +503,80 @@ function DeviceOnboarding({
         <li>
           <strong>Download Runner App</strong>
           <p className="fine">
-            {selectedOs
-              ? `Simulated package: ${selectedOs.file}`
-              : 'Select Windows, macOS, or Linux first.'}
+            This downloads the real Pale Blue Dot runner archive from GitHub.
           </p>
-          <button type="button" className="btn primary" onClick={onDownload} disabled={!os}>
-            {downloaded ? 'Runner app downloaded (simulated)' : 'Download Runner App'}
-          </button>
+          <a
+            className="btn primary"
+            href="https://github.com/pfaustino/pale-blue-dot/archive/refs/heads/cursor/local-runner-pilot-5115.zip"
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={onDownload}
+          >
+            Download Runner App
+          </a>
+          {downloaded ? (
+            <p className="fine">Download started. Unzip the archive, then follow the steps for your system.</p>
+          ) : null}
         </li>
         <li>
-          <strong>Pair / Connect Device</strong>
-          <p className="fine">
-            Pairing proves this machine belongs to you. The code below is simulated for the
-            Phase 1 demo.
-          </p>
-          {!pairingCode ? (
-            <button type="button" className="btn primary" onClick={onPair} disabled={!downloaded}>
-              Pair / Connect Device
-            </button>
+          <strong>Start the runner and open it</strong>
+          {os === 'windows' ? (
+            <ul className="launch-steps">
+              <li>Unzip the download.</li>
+              <li>
+                Double-click <code>runner/start-windows.bat</code> (requires Node.js 18+, no{' '}
+                <code>npm install</code>).
+              </li>
+              <li>
+                Open <code>http://localhost:4180</code>.
+              </li>
+            </ul>
+          ) : os === 'macos' || os === 'linux' ? (
+            <ul className="launch-steps">
+              <li>Unzip the download.</li>
+              <li>
+                Run <code>cd runner && ./start.sh</code> (requires Node.js 18+, no{' '}
+                <code>npm install</code>).
+              </li>
+              <li>
+                Open <code>http://localhost:4180</code>.
+              </li>
+            </ul>
           ) : (
-            <div className="pair-box">
-              <p>
-                Simulated pairing code: <code>{pairingCode}</code>
-              </p>
-              <button type="button" className="btn primary" onClick={onConnect}>
-                Confirm pairing and connect
-              </button>
-            </div>
+            <p className="fine">Select Windows, macOS, or Linux to see the launch steps.</p>
           )}
+          <a
+            className="btn ghost"
+            href="http://localhost:4180"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Open http://localhost:4180
+          </a>
         </li>
       </ol>
+
+      <div className="sim-preview">
+        <strong>Try Simulated Portal Preview</strong>
+        <p className="fine">
+          Optional. This stays inside the web portal and does not install or start the real
+          runner. Use it only to preview the dashboard.
+        </p>
+        {!pairingCode ? (
+          <button type="button" className="btn ghost" onClick={onPair}>
+            Try Simulated Portal Preview
+          </button>
+        ) : (
+          <div className="pair-box">
+            <p>
+              Simulated pairing code: <code>{pairingCode}</code>
+            </p>
+            <button type="button" className="btn ghost" onClick={onConnect}>
+              Confirm simulated pairing and preview
+            </button>
+          </div>
+        )}
+      </div>
     </div>
   )
 }

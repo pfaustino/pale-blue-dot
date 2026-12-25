@@ -572,7 +572,6 @@ export function PortalProvider({ children }: { children: ReactNode }) {
 
   const beginPairing = useCallback(() => {
     setState((prev) => {
-      if (!prev.device.downloaded) return prev
       const pairingCode = `PBD-${Math.floor(1000 + Math.random() * 9000)}`
       return {
         ...prev,
@@ -583,7 +582,7 @@ export function PortalProvider({ children }: { children: ReactNode }) {
 
   const connectDevice = useCallback(() => {
     setState((prev) => {
-      if (!prev.device.downloaded || !prev.device.pairingCode) return prev
+      if (!prev.device.pairingCode) return prev
       const connected = {
         ...prev,
         device: { ...prev.device, connected: true },
