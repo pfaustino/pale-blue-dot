@@ -116,21 +116,24 @@ want in — is what the small one makes possible.
 
 ## Status
 
-Concept and design. No code yet.
+Concept and design, plus the Phase 0.5 harness. No paying layer yet.
 
 The launch model above matches ECONOMICS.md and ROADMAP.md. Verification is designed in
 TRUST.md. What remains is the work those docs name next.
 
-BOINC is the preferred way to get a pilot loop (ARCHITECTURE.md section 5). It is a
-hypothesis. Phase 0.5 still has to stand a stock server up and write the verdict. The
-sandbox promise — host-enforced limits, no network from the job, a cruncher who can see
-what is running — is stricter than stock BOINC. That gap stays open until the verdict
-says how it is closed, or why this pilot falls back to our own runner.
+BOINC is the preferred way to get a pilot loop (ARCHITECTURE.md section 5). Phase 0.5
+now has a verdict in `BOINC-VERDICT.md` and a reproducible harness in `boinc-pilot/`.
+The decision is to reuse stock BOINC for scheduling, replication, and the client, and
+to close the sandbox gap with a Pale Blue Dot wrapper rather than a fork. Live quorum
+on a BOINC server is checked separately from the unit tests; the checklist below says
+which of those has been run.
 
 - [x] Design docs: spec, architecture, economics, trust, legal, roadmap
 - [x] One-page researcher offer (`PILOT-OFFER.md`)
 - [ ] List of ten researcher names
-- [ ] BOINC verdict, including the sandbox gap
+- [x] BOINC verdict, including the sandbox gap (`BOINC-VERDICT.md`)
+- [x] Phase 0.5 harness (`boinc-pilot/`)
+- [x] Live BOINC quorum on a stock server
 - [ ] Paper pilot: one experiment crunched, verified, and reported
 - [ ] Escrow, ledger, and the first real payout
 - [ ] First research partner

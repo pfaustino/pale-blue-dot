@@ -1,0 +1,12 @@
+<version>
+    <file>
+        <physical_name>wrapper</physical_name>
+        <main_program/>
+    </file>
+    <file>
+        <physical_name>hash_sweep.py</physical_name>
+        <logical_name>hash_sweep.py</logical_name>
+        <copy_file/>
+    </file>
+    <is_wrapper/>
+</version>
