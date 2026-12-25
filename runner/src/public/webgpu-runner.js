@@ -9,7 +9,20 @@
     shader: null,
     busy: false,
     currentUnit: null,
+    paused: false,
   };
+
+  const BATCH_SIZE = 24;
+
+  function setPaused(paused) {
+    state.paused = Boolean(paused);
+  }
+
+  async function waitWhilePaused() {
+    while (state.paused) {
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
 
   function lcg(seed) {
     let s = seed >>> 0;
@@ -96,9 +109,20 @@
     state.device = await adapter.requestDevice();
     state.shader = await fetch("/heat-diffusion.wgsl").then((r) => r.text());
     const module = state.device.createShaderModule({ code: state.shader });
+    if (module.getCompilationInfo) {
+      const info = await module.getCompilationInfo();
+      const errors = (info.messages || []).filter((m) => m.type === "error");
+      if (errors.length) {
+        throw new Error(errors.map((m) => m.message).join("; "));
+      }
+    }
     state.pipeline = state.device.createComputePipeline({
       layout: "auto",
       compute: { module, entryPoint: "main" },
+    });
+    state.device.lost.then((lost) => {
+      state.available = false;
+      state.lastError = "WebGPU device lost: " + (lost && lost.message ? lost.message : "unknown");
     });
     state.available = true;
     return state;
@@ -148,31 +172,34 @@
       device.queue.writeBuffer(uniform, 0, params);
 
       const wg = Math.ceil(n / 8);
-      for (let t = 0; t < iterations; t++) {
-        if (hooks && hooks.beforeStep) await hooks.beforeStep(completed, totalSteps);
-        const bind = device.createBindGroup({
-          layout: state.pipeline.getBindGroupLayout(0),
-          entries: [
-            { binding: 0, resource: { buffer: bufA } },
-            { binding: 1, resource: { buffer: bufB } },
-            { binding: 2, resource: { buffer: uniform } },
-          ],
-        });
+      let t = 0;
+      while (t < iterations) {
+        await waitWhilePaused();
+        const batch = Math.min(BATCH_SIZE, iterations - t);
         const encoder = device.createCommandEncoder();
-        const pass = encoder.beginComputePass();
-        pass.setPipeline(state.pipeline);
-        pass.setBindGroup(0, bind);
-        pass.dispatchWorkgroups(wg, wg);
-        pass.end();
-        device.queue.submit([encoder.finish()]);
-        const tmp = bufA;
-        bufA = bufB;
-        bufB = tmp;
-        completed += 1;
-        if (t % 32 === 0 || t === iterations - 1) {
-          await device.queue.onSubmittedWorkDone();
+        for (let i = 0; i < batch; i++) {
+          const bind = device.createBindGroup({
+            layout: state.pipeline.getBindGroupLayout(0),
+            entries: [
+              { binding: 0, resource: { buffer: bufA } },
+              { binding: 1, resource: { buffer: bufB } },
+              { binding: 2, resource: { buffer: uniform } },
+            ],
+          });
+          const pass = encoder.beginComputePass();
+          pass.setPipeline(state.pipeline);
+          pass.setBindGroup(0, bind);
+          pass.dispatchWorkgroups(wg, wg);
+          pass.end();
+          const tmp = bufA;
+          bufA = bufB;
+          bufB = tmp;
         }
-        if (hooks && hooks.afterStep) await hooks.afterStep(completed, totalSteps);
+        device.queue.submit([encoder.finish()]);
+        await device.queue.onSubmittedWorkDone();
+        t += batch;
+        completed += batch;
+        if (hooks && hooks.afterBatch) await hooks.afterBatch(completed, totalSteps);
       }
       await device.queue.onSubmittedWorkDone();
       const read = device.createBuffer({
@@ -219,39 +246,45 @@
     return output;
   }
 
+  async function postProgress(unitId, payload) {
+    await fetch("/api/work-units/" + unitId + "/progress", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+  }
+
   async function pump(getStatus) {
     if (!state.available || state.busy) return;
-    const status = await getStatus();
-    if (!status || status.paused) return;
-    if (!status.active || status.active.computeLane !== "webgpu") return;
-    if (state.currentUnit === status.active.unitId + ":" + status.active.role) return;
     state.busy = true;
-    state.currentUnit = status.active.unitId + ":" + status.active.role;
+    let claimedId = null;
     try {
-      const unitRes = await fetch("/api/work-units/" + status.active.unitId);
+      const status = await getStatus();
+      if (!status || status.paused) return;
+      if (!status.active || status.active.computeLane !== "webgpu") return;
+      const claimKey = status.active.unitId + ":" + status.active.role;
+      if (state.currentUnit === claimKey) return;
+      state.currentUnit = claimKey;
+      claimedId = status.active.unitId;
+      const unitRes = await fetch("/api/work-units/" + claimedId);
       const unit = await unitRes.json();
+      const totalSteps = (unit.input.iterations | 0) * unit.input.sweep.length;
+      await postProgress(claimedId, {
+        completedSteps: 0,
+        totalSteps,
+        percent: 0,
+        note: "WebGPU worker attached (" + (state.adapterName || "adapter") + ")",
+      });
       const output = await runSweep(unit.input, {
-        async beforeStep() {
-          for (;;) {
-            const live = await fetch("/api/status").then((r) => r.json());
-            if (!live.paused) break;
-            await new Promise((r) => setTimeout(r, 40));
-          }
-        },
-        async afterStep(completed, totalSteps) {
-          if (completed % 64 !== 0 && completed !== totalSteps) return;
-          await fetch("/api/work-units/" + unit.unitId + "/progress", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              completedSteps: completed,
-              totalSteps,
-              percent: Math.floor((completed * 1000) / totalSteps) / 10,
-            }),
+        async afterBatch(completed, steps) {
+          await postProgress(claimedId, {
+            completedSteps: completed,
+            totalSteps: steps,
+            percent: Math.floor((completed * 1000) / steps) / 10,
           });
         },
       });
-      await fetch("/api/work-units/" + unit.unitId + "/result", {
+      await fetch("/api/work-units/" + claimedId + "/result", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -262,15 +295,40 @@
         }),
       });
     } catch (err) {
+      const message = err && err.message ? err.message : String(err);
       console.error("webgpu pump", err);
-      state.currentUnit = null;
+      if (claimedId) {
+        try {
+          await postProgress(claimedId, {
+            completedSteps: 0,
+            totalSteps: 0,
+            percent: 0,
+            error: message,
+            note: "WebGPU error: " + message,
+          });
+          await fetch("/api/work-units/" + claimedId + "/result", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              role: "compute",
+              computeLane: "webgpu",
+              gpuName: state.adapterName,
+              error: message,
+            }),
+          });
+        } catch (reportErr) {
+          console.error("webgpu error report failed", reportErr);
+        }
+      }
     } finally {
       state.busy = false;
+      state.currentUnit = null;
     }
   }
 
   window.PBDWebGPU = {
     state,
+    setPaused,
     initWebGPU,
     hello,
     pump,

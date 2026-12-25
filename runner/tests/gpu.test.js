@@ -259,3 +259,122 @@ describe("GPU work-unit submission API", () => {
     }
   });
 });
+
+describe("consecutive WebGPU units", () => {
+  let child;
+  let dataDir;
+  const port = 23000 + Math.floor(Math.random() * 1000);
+
+  before(async () => {
+    dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pbd-webgpu-seq-"));
+    child = spawn(process.execPath, ["src/index.js"], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        PBD_PORT: String(port),
+        PBD_DATA_DIR: dataDir,
+        PBD_PRESET: "test",
+        PBD_QUEUE: "2",
+        PBD_NO_OPEN: "1",
+        PBD_FORCE_LOCAL: "1",
+        PBD_SKIP_DOCKER_GPU: "1",
+        PBD_COMPUTE_LANE: "gpu",
+        PBD_CONTINUOUS: "0",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    await waitFor(async () => {
+      try {
+        const res = await fetch("http://127.0.0.1:" + port + "/api/status");
+        return res.ok;
+      } catch {
+        return false;
+      }
+    }, 8000, "consecutive webgpu server");
+  });
+
+  after(() => {
+    if (child) child.kill("SIGTERM");
+  });
+
+  it("attaches immediately and finishes two WebGPU units without stalling", async () => {
+    const hello = async () => {
+      await fetch("http://127.0.0.1:" + port + "/api/webgpu/hello", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ available: true, adapterName: "Test WebGPU Adapter" }),
+      });
+    };
+    await hello();
+    const helloTimer = setInterval(hello, 800);
+
+    async function finishActiveWebgpuUnit() {
+      const active = await waitFor(async () => {
+        const status = await fetch("http://127.0.0.1:" + port + "/api/status").then((r) => r.json());
+        return status.active && status.active.computeLane === "webgpu" ? status : false;
+      }, 10000, "webgpu assignment");
+      const unitId = active.active.unitId;
+      const attached = await fetch("http://127.0.0.1:" + port + "/api/work-units/" + unitId + "/progress", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          completedSteps: 0,
+          totalSteps: 100,
+          percent: 0,
+          note: "WebGPU worker attached (Test WebGPU Adapter)",
+        }),
+      });
+      assert.equal(attached.status, 200);
+      const live = await fetch("http://127.0.0.1:" + port + "/api/status").then((r) => r.json());
+      const logText = (live.active.logs || []).map((row) => row.line).join("\n");
+      assert.match(logText, /WebGPU worker attached/);
+      assert.equal(live.active.progress.percent, 0);
+
+      const unit = await fetch("http://127.0.0.1:" + port + "/api/work-units/" + unitId).then((r) => r.json());
+      const output = runSweep(unit.input);
+      const submitted = await fetch("http://127.0.0.1:" + port + "/api/work-units/" + unitId + "/result", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          role: "compute",
+          computeLane: "webgpu",
+          gpuName: "Test WebGPU Adapter",
+          output,
+        }),
+      });
+      assert.equal(submitted.status, 200);
+      return unitId;
+    }
+
+    try {
+      const first = await finishActiveWebgpuUnit();
+      await waitFor(async () => {
+        const status = await fetch("http://127.0.0.1:" + port + "/api/status").then((r) => r.json());
+        const unit = status.units.find((u) => u.unitId === first);
+        return unit && unit.status === "verified" ? status : false;
+      }, 30000, "first webgpu unit verified");
+
+      const second = await finishActiveWebgpuUnit();
+      assert.notEqual(second, first);
+      const done = await waitFor(async () => {
+        const status = await fetch("http://127.0.0.1:" + port + "/api/status").then((r) => r.json());
+        return status.units.every((u) => u.status === "verified") ? status : false;
+      }, 30000, "second webgpu unit verified");
+      assert.equal(done.units.length, 2);
+      assert.equal(done.units[0].compute.sha256, done.units[0].verify.sha256);
+      assert.equal(done.units[1].compute.sha256, done.units[1].verify.sha256);
+    } finally {
+      clearInterval(helloTimer);
+    }
+  });
+});
+
+describe("webgpu worker source", () => {
+  it("does not fetch /api/status on every GPU iteration", () => {
+    const src = fs.readFileSync(path.join(ROOT, "src/public/webgpu-runner.js"), "utf8");
+    assert.equal(src.includes('fetch("/api/status")'), false);
+    assert.match(src, /BATCH_SIZE/);
+    assert.match(src, /WebGPU worker attached/);
+    assert.match(src, /setPaused/);
+  });
+});

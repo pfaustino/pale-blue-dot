@@ -30,6 +30,7 @@ async function post(url, body) {
 
 pauseBtn.addEventListener("click", async () => {
   const paused = pauseBtn.dataset.paused === "1";
+  if (window.PBDWebGPU) window.PBDWebGPU.setPaused(!paused);
   await post(paused ? "/api/resume" : "/api/pause");
   await refresh();
 });
@@ -118,6 +119,7 @@ function render(status) {
   pauseBtn.dataset.paused = status.paused ? "1" : "0";
   pauseBtn.textContent = status.paused ? "Resume" : "Pause";
   pauseBtn.className = "btn " + (status.paused ? "resume" : "pause");
+  if (window.PBDWebGPU) window.PBDWebGPU.setPaused(status.paused);
 
   const continuousBtn = document.getElementById("continuousBtn");
   continuousBtn.dataset.enabled = status.continuous ? "1" : "0";
@@ -222,6 +224,7 @@ async function boot() {
     setInterval(() => window.PBDWebGPU.hello(), 1500);
     setInterval(async () => {
       const status = await refresh();
+      window.PBDWebGPU.setPaused(status.paused);
       await window.PBDWebGPU.pump(() => Promise.resolve(status));
     }, 300);
   }

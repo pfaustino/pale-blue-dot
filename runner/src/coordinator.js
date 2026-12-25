@@ -525,10 +525,12 @@ class Coordinator {
     };
     this.active.handle.appendLog(
       JSON.stringify({
-        event: "progress",
+        event: progress.error ? "error" : progress.note ? "attached" : "progress",
         completedSteps: this.active.handle.progress.completedSteps,
         totalSteps: this.active.handle.progress.totalSteps,
         percent: this.active.handle.progress.percent,
+        note: progress.note || undefined,
+        error: progress.error || undefined,
       })
     );
     return true;
@@ -542,6 +544,13 @@ class Coordinator {
       return { ok: false, error: "role mismatch" };
     }
     if (body.gpuName) this.active.gpuName = body.gpuName;
+    if (body.error) {
+      this.active.handle.appendLog(
+        JSON.stringify({ event: "error", error: String(body.error), lane: "webgpu" })
+      );
+      this.active.handle.finish(1, null);
+      return { ok: true };
+    }
     this.active.handle.appendLog(
       JSON.stringify({ event: "done", sha256: body.output && body.output.sha256, lane: "webgpu" })
     );
