@@ -50,9 +50,9 @@ export function Landing() {
           <p className="eyebrow">Lend My Device & Earn</p>
           <h2>Choose the research your machine will run</h2>
           <p>
-            Select work by cause — lung cancer, Alzheimer’s, ocean modeling — not by a
-            company name. Pause instantly. Set CPU, GPU, and memory ceilings. Export the
-            ledger.
+            Select work by cause — lung cancer, Alzheimer’s, epilepsy, and the other
+            listed causes — not by a company name. Pause instantly. Set CPU, GPU, and
+            memory ceilings. Export the ledger.
           </p>
         </article>
         <article className="card">

@@ -1,8 +1,9 @@
 import { DEFAULT_PLATFORM_CUT, PAYOUT_THRESHOLD_USD, creditsFromUsd, unitCreditUsd } from './economics'
 import { demoDigest, demoResultHash } from './hash'
+import { CAUSES } from './causes'
 import type { Experiment, LedgerEntry, PortalState, WorkUnit } from './types'
 
-export const STORAGE_KEY = 'pbd-portal-phase1-v2'
+export const STORAGE_KEY = 'pbd-portal-phase1-v3'
 
 export const THIS_MACHINE = 'pbd-m-you-7c21'
 export const DEMO_MACHINES = [
@@ -13,14 +14,6 @@ export const DEMO_MACHINES = [
   'pbd-m-77af',
   'pbd-m-e3c0',
   'pbd-m-5b19',
-] as const
-
-const CAUSES = [
-  'Lung Cancer',
-  "Alzheimer's",
-  'Ocean/Climate Modeling',
-  'Protein Folding',
-  "Parkinson's",
 ] as const
 
 export { CAUSES }
@@ -34,6 +27,7 @@ export const SEED_EXPERIMENTS: Experiment[] = [
     id: 'exp-lung-egfr',
     title: 'EGFR Lung Cancer Docking Sweep',
     cause: 'Lung Cancer',
+    causeId: 'lung-cancer',
     field: 'Computational oncology',
     pitch:
       'Screen a library of small molecules against EGFR, a protein implicated in non-small-cell lung cancer. Each work unit docks one batch of candidates and scores how tightly they bind.',
@@ -63,6 +57,7 @@ export const SEED_EXPERIMENTS: Experiment[] = [
     id: 'exp-alz-amyloid',
     title: 'Amyloid-β Aggregation Paths',
     cause: "Alzheimer's",
+    causeId: 'alzheimers',
     field: 'Molecular neuroscience',
     pitch:
       'Simulate how amyloid-beta fragments fold and clump — the plaques associated with Alzheimer’s — across a grid of temperature and concentration settings.',
@@ -90,7 +85,8 @@ export const SEED_EXPERIMENTS: Experiment[] = [
   {
     id: 'exp-ocean-mixed',
     title: 'North Atlantic Mixed-Layer Ensemble',
-    cause: 'Ocean/Climate Modeling',
+    cause: 'Climate & Oceans',
+    causeId: 'climate-oceans',
     field: 'Physical oceanography',
     pitch:
       'Run one member of an ocean mixed-layer ensemble so researchers can see how heat and carbon move between the surface and the deep Atlantic.',
@@ -116,13 +112,14 @@ export const SEED_EXPERIMENTS: Experiment[] = [
     status: 'active',
   },
   {
-    id: 'exp-protein-fold',
-    title: 'De Novo Mini-Protein Fold Search',
-    cause: 'Protein Folding',
-    field: 'Structural biology',
+    id: 'exp-epilepsy-thermal',
+    title: 'Cortical Thermal Modulation & Seizure Threshold Sweep',
+    cause: 'Epilepsy',
+    causeId: 'epilepsy',
+    field: 'Clinical neurophysiology',
     pitch:
-      'Fold candidate mini-proteins from sequence and score whether the predicted structure is stable enough to synthesize.',
-    winLooksLike: 'Sequences whose folded structures stay stable across independent recomputes.',
+      'Sweep cortical thermal settings in a seizure-threshold model so researchers can see which conditions raise or lower the point where a modeled seizure starts.',
+    winLooksLike: 'A map of thermal settings that raise the modeled seizure threshold without unsafe heating.',
     postedRateUsd: 0.26,
     verificationLabel: '2/2 duplicate · deterministic',
     image: 'ghcr.io/palebluedot/mini-fold:3.0.4',
@@ -147,6 +144,7 @@ export const SEED_EXPERIMENTS: Experiment[] = [
     id: 'exp-park-synuclein',
     title: 'Alpha-Synuclein Fibril Screen',
     cause: "Parkinson's",
+    causeId: 'parkinsons',
     field: 'Neurodegeneration',
     pitch:
       'Score how small changes in alpha-synuclein sequence affect fibril growth, the protein clumps studied in Parkinson’s research.',
@@ -167,6 +165,64 @@ export const SEED_EXPERIMENTS: Experiment[] = [
     unitsVerified: 116,
     unitsQuarantined: 4,
     escrowUsd: 120.0,
+    platformCut: DEFAULT_PLATFORM_CUT,
+    postedByYou: false,
+    status: 'active',
+  },
+  {
+    id: 'exp-amr-biofilm',
+    title: 'Biofilm Diffusion Barrier Sweep',
+    cause: 'Antimicrobial Resistance',
+    causeId: 'antimicrobial-resistance',
+    field: 'Infectious disease',
+    pitch:
+      'Model how drug molecules move through a bacterial biofilm so researchers can see which barrier conditions keep treatment from reaching the cells underneath.',
+    winLooksLike: 'Barrier settings where a modeled antibiotic still reaches the inner biofilm layer.',
+    postedRateUsd: 0.21,
+    verificationLabel: '2/2 duplicate · deterministic',
+    image: 'ghcr.io/palebluedot/amr-biofilm:1.0.0',
+    digest: demoDigest('amr-biofilm-1.0.0'),
+    targetMinutesMin: 15,
+    targetMinutesMax: 40,
+    deterministic: true,
+    tolerance: null,
+    maxMemoryMb: 4096,
+    maxWallClockMin: 50,
+    unitsTotal: 280,
+    unitsQueued: 154,
+    unitsRunning: 7,
+    unitsVerified: 114,
+    unitsQuarantined: 5,
+    escrowUsd: 117.6,
+    platformCut: DEFAULT_PLATFORM_CUT,
+    postedByYou: false,
+    status: 'active',
+  },
+  {
+    id: 'exp-clean-battery',
+    title: 'Solid-State Battery Thermal Sweep',
+    cause: 'Clean Energy Materials',
+    causeId: 'clean-energy',
+    field: 'Materials science',
+    pitch:
+      'Sweep heat flow through candidate solid-state battery materials so researchers can see which stacks stay stable under load.',
+    winLooksLike: 'Material stacks whose modeled temperature stays inside the safe operating band.',
+    postedRateUsd: 0.19,
+    verificationLabel: '2/2 duplicate · tolerance 0.01',
+    image: 'ghcr.io/palebluedot/clean-battery:0.8.2',
+    digest: demoDigest('clean-battery-0.8.2'),
+    targetMinutesMin: 20,
+    targetMinutesMax: 45,
+    deterministic: false,
+    tolerance: 0.01,
+    maxMemoryMb: 6144,
+    maxWallClockMin: 55,
+    unitsTotal: 260,
+    unitsQueued: 139,
+    unitsRunning: 8,
+    unitsVerified: 109,
+    unitsQuarantined: 4,
+    escrowUsd: 98.8,
     platformCut: DEFAULT_PLATFORM_CUT,
     postedByYou: false,
     status: 'active',
@@ -202,7 +258,7 @@ export const SEED_UNITS: WorkUnit[] = [
   verifiedUnit('WU-LC-00418', 'exp-lung-egfr', 0.5, THIS_MACHINE, 'pbd-m-a91e', 30),
   verifiedUnit('WU-LC-00419', 'exp-lung-egfr', 0.45, 'pbd-m-c04b', THIS_MACHINE, 26),
   verifiedUnit('WU-AZ-00211', 'exp-alz-amyloid', 0.6, THIS_MACHINE, 'pbd-m-18d2', 22),
-  verifiedUnit('WU-PF-00302', 'exp-protein-fold', 0.4, 'pbd-m-77af', THIS_MACHINE, 18),
+  verifiedUnit('WU-EP-00302', 'exp-epilepsy-thermal', 0.4, 'pbd-m-77af', THIS_MACHINE, 18),
   verifiedUnit('WU-LC-00420', 'exp-lung-egfr', 0.5, THIS_MACHINE, 'pbd-m-e3c0', 12),
   verifiedUnit('WU-OC-00107', 'exp-ocean-mixed', 0.7, 'pbd-m-5b19', 'pbd-m-a91e', 10),
   verifiedUnit('WU-PK-00088', 'exp-park-synuclein', 0.35, 'pbd-m-c04b', 'pbd-m-18d2', 8),
@@ -234,7 +290,7 @@ export const SEED_UNITS: WorkUnit[] = [
     assignedAt: null,
     verifiedAt: null,
   },
-  verifiedUnit('WU-PF-00340', 'exp-protein-fold', 0.42, 'pbd-m-a91e', 'pbd-m-c04b', 4),
+  verifiedUnit('WU-EP-00340', 'exp-epilepsy-thermal', 0.42, 'pbd-m-a91e', 'pbd-m-c04b', 4),
   verifiedUnit('WU-OC-00119', 'exp-ocean-mixed', 0.65, 'pbd-m-18d2', 'pbd-m-77af', 3),
   {
     id: 'WU-LC-00422',

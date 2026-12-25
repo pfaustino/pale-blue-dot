@@ -11,6 +11,7 @@ import {
   escrowBreakdown,
   unitCreditUsd,
 } from './economics'
+import { causeIdFor } from './causes'
 import { demoDigest, demoResultHash } from './hash'
 import {
   DEMO_MACHINES,
@@ -79,12 +80,16 @@ function causePrefix(cause: Experiment['cause']): string {
       return 'LC'
     case "Alzheimer's":
       return 'AZ'
-    case 'Ocean/Climate Modeling':
-      return 'OC'
-    case 'Protein Folding':
-      return 'PF'
     case "Parkinson's":
       return 'PK'
+    case 'Epilepsy':
+      return 'EP'
+    case 'Climate & Oceans':
+      return 'OC'
+    case 'Antimicrobial Resistance':
+      return 'AM'
+    case 'Clean Energy Materials':
+      return 'CE'
   }
 }
 
@@ -496,6 +501,7 @@ export function PortalProvider({ children }: { children: ReactNode }) {
         id,
         title: input.title.trim(),
         cause: input.cause,
+        causeId: causeIdFor(input.cause),
         field: input.field.trim() || input.cause,
         pitch: input.pitch.trim(),
         winLooksLike: input.winLooksLike.trim(),

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   DEFAULT_PLATFORM_CUT,
   ELECTRICITY_FLOOR,
@@ -6,7 +6,9 @@ import {
 } from '../economics'
 import { exportCruncherLedgerCsv, exportCruncherLedgerJson } from '../exportData'
 import { formatElapsed, formatTime, shortDigest, usd } from '../format'
-import { CAUSES, THIS_MACHINE } from '../seed'
+import { CAUSE_OPTIONS, causeIdFor, causeLabelFor } from '../causes'
+import { activeCauseName, fetchRunnerStatus, postResearchCause, RUNNER_ORIGIN } from '../runnerSync'
+import { THIS_MACHINE } from '../seed'
 import { usePortal } from '../usePortal'
 import type { Cause, DeviceOs } from '../types'
 
@@ -39,6 +41,51 @@ export function CruncherPortal() {
   } = usePortal()
 
   const [causeFilter, setCauseFilter] = useState<Cause | 'All'>('All')
+  const [runnerOnline, setRunnerOnline] = useState(false)
+  const [runnerCause, setRunnerCause] = useState<string | null>(null)
+  const [syncNote, setSyncNote] = useState<string | null>(null)
+  const [syncing, setSyncing] = useState(false)
+
+  const refreshRunner = useCallback(async () => {
+    const status = await fetchRunnerStatus()
+    setRunnerOnline(Boolean(status))
+    setRunnerCause(activeCauseName(status))
+    return status
+  }, [])
+
+  const syncCause = useCallback(
+    async (cause: Cause) => {
+      const causeId = causeIdFor(cause)
+      setSyncing(true)
+      const status = await postResearchCause(causeId)
+      setSyncing(false)
+      if (status) {
+        setRunnerOnline(true)
+        setRunnerCause(activeCauseName(status) ?? cause)
+        setSyncNote(`Synced to local runner: ${cause}`)
+        return
+      }
+      setRunnerOnline(false)
+      setRunnerCause(null)
+      setSyncNote(
+        `Could not reach the local runner. Start or update localhost:4180, or switch ${cause} in the runner header dropdown.`,
+      )
+    },
+    [],
+  )
+
+  useEffect(() => {
+    const start = window.setTimeout(() => {
+      void refreshRunner()
+    }, 0)
+    const id = window.setInterval(() => {
+      void refreshRunner()
+    }, 4000)
+    return () => {
+      window.clearTimeout(start)
+      window.clearInterval(id)
+    }
+  }, [refreshRunner])
 
   const catalog = useMemo(() => {
     return state.experiments.filter((experiment) => {
@@ -95,18 +142,51 @@ export function CruncherPortal() {
             >
               All causes
             </button>
-            {CAUSES.map((cause) => (
+            {CAUSE_OPTIONS.map((cause) => (
               <button
-                key={cause}
+                key={cause.id}
                 type="button"
-                className={causeFilter === cause ? 'chip active' : 'chip'}
-                onClick={() => setCauseFilter(cause)}
+                className={causeFilter === cause.label ? 'chip active' : 'chip'}
+                onClick={() => {
+                  setCauseFilter(cause.label)
+                  void syncCause(cause.label)
+                }}
               >
-                {cause}
+                {cause.label}
               </button>
             ))}
           </div>
         </div>
+
+        <div className={runnerOnline ? 'runner-pill online' : 'runner-pill'}>
+          {runnerOnline ? (
+            <p>
+              Local Runner Connected (<code>localhost:4180</code>) · Active:{' '}
+              {runnerCause ?? causeLabelFor(null)}
+              {' · '}
+              <a href={RUNNER_ORIGIN} target="_blank" rel="noopener noreferrer">
+                Open runner
+              </a>
+            </p>
+          ) : (
+            <p>
+              Local Runner Offline. Start <code>runner/start-windows.bat</code> or download the
+              latest ZIP.
+            </p>
+          )}
+          <button
+            type="button"
+            className="btn ghost"
+            onClick={() => {
+              if (causeFilter !== 'All') void syncCause(causeFilter)
+              else void refreshRunner()
+            }}
+            disabled={syncing}
+          >
+            Sync
+          </button>
+        </div>
+        {syncNote ? <p className={syncNote.startsWith('Synced') ? 'ok' : 'fine'}>{syncNote}</p> : null}
 
         <div className="experiment-grid">
           {catalog.map((experiment) => {
@@ -152,10 +232,13 @@ export function CruncherPortal() {
                 <button
                   type="button"
                   className={selected ? 'btn primary' : 'btn ghost'}
-                  onClick={() => toggleExperiment(experiment.id)}
+                  onClick={() => {
+                    toggleExperiment(experiment.id)
+                    if (!selected) void syncCause(experiment.cause)
+                  }}
                 >
                   {selected
-                    ? state.device.connected
+                    ? runnerOnline || state.device.connected
                       ? 'Selected for this machine'
                       : 'Queued until a device connects'
                     : 'Choose this research'}
@@ -195,6 +278,7 @@ export function CruncherPortal() {
         {!state.device.connected ? (
           <DeviceOnboarding
             selectedCount={state.selectedExperimentIds.length}
+            runnerOnline={runnerOnline}
             os={state.device.os}
             downloaded={state.device.downloaded}
             pairingCode={state.device.pairingCode}
@@ -451,6 +535,7 @@ export function CruncherPortal() {
 
 function DeviceOnboarding({
   selectedCount,
+  runnerOnline,
   os,
   downloaded,
   pairingCode,
@@ -460,6 +545,7 @@ function DeviceOnboarding({
   onConnect,
 }: {
   selectedCount: number
+  runnerOnline: boolean
   os: DeviceOs | null
   downloaded: boolean
   pairingCode: string | null
@@ -471,17 +557,21 @@ function DeviceOnboarding({
   return (
     <div className="onboarding">
       <p className="onboarding-status">
-        No device connected — install the runner app to start earning
+        {runnerOnline
+          ? 'Local runner is connected at localhost:4180'
+          : 'No device connected — install the runner app to start earning'}
       </p>
       <p>
-        Choosing a cause only saves the research this device will run. Download the real
-        runner ZIP, start it on this machine, then open the local runner page. A simulated
-        portal preview is available below if you only want to click through the dashboard.
+        {runnerOnline
+          ? 'The local runner is already running. You can still download a fresh ZIP or restart it with the steps below.'
+          : 'Choosing a cause only saves the research this device will run. Download the real runner ZIP, start it on this machine, then open the local runner page. A simulated portal preview is available below if you only want to click through the dashboard.'}
       </p>
       <p className="fine">
-        {selectedCount === 0
-          ? 'No research queued yet. You can choose causes above before or after connecting.'
-          : `${selectedCount} research ${selectedCount === 1 ? 'choice is' : 'choices are'} queued and will start after this device connects.`}
+        {runnerOnline
+          ? 'Cause changes above sync to the local runner. The download steps stay here if you need to install or restart it.'
+          : selectedCount === 0
+            ? 'No research queued yet. You can choose causes above before or after connecting.'
+            : `${selectedCount} research ${selectedCount === 1 ? 'choice is' : 'choices are'} queued and will start after this device connects.`}
       </p>
 
       <ol className="onboarding-steps">

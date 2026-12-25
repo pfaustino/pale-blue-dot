@@ -4,12 +4,23 @@ export type Role = 'cruncher' | 'researcher'
 
 export type DeviceOs = 'windows' | 'macos' | 'linux'
 
+export type CauseId =
+  | 'lung-cancer'
+  | 'parkinsons'
+  | 'alzheimers'
+  | 'epilepsy'
+  | 'climate-oceans'
+  | 'antimicrobial-resistance'
+  | 'clean-energy'
+
 export type Cause =
   | 'Lung Cancer'
-  | "Alzheimer's"
-  | 'Ocean/Climate Modeling'
-  | 'Protein Folding'
   | "Parkinson's"
+  | "Alzheimer's"
+  | 'Epilepsy'
+  | 'Climate & Oceans'
+  | 'Antimicrobial Resistance'
+  | 'Clean Energy Materials'
 
 export type ExperimentStatus = 'active' | 'pending-review'
 
@@ -35,6 +46,7 @@ export interface Experiment {
   id: string
   title: string
   cause: Cause
+  causeId: CauseId
   field: string
   pitch: string
   winLooksLike: string

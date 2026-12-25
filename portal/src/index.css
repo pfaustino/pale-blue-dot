@@ -507,6 +507,33 @@ th {
   border-top: 1px solid #c5d7e6;
 }
 
+.runner-pill {
+  display: flex;
+  justify-content: space-between;
+  gap: 0.75rem;
+  align-items: center;
+  margin: 0.9rem 0 0.6rem;
+  padding: 0.55rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+}
+
+.runner-pill p {
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: 0.9rem;
+}
+
+.runner-pill.online {
+  border-color: #c5d7e6;
+  background: var(--pale-wash);
+}
+
+.runner-pill a {
+  color: var(--pale-deep);
+}
+
 .badges {
   display: flex;
   gap: 0.4rem;
