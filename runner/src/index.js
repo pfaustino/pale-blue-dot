@@ -95,6 +95,11 @@ const server = http.createServer(async (req, res) => {
       const queued = coordinator.queueUnits(body.count == null ? 3 : body.count);
       return send(res, 200, { queued, status: coordinator.status() });
     }
+    if (req.method === "POST" && url.pathname === "/api/research-cause") {
+      const body = await readBody(req);
+      coordinator.setResearchCause(body.researchCause || body.cause || body.id);
+      return send(res, 200, coordinator.status());
+    }
     if (req.method === "POST" && url.pathname === "/api/continuous") {
       const body = await readBody(req);
       coordinator.setContinuous(body.continuous);

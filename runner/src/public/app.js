@@ -87,6 +87,13 @@ document.getElementById("limitsForm").addEventListener("submit", async (ev) => {
   await refresh();
 });
 
+document.getElementById("causeSelect").addEventListener("change", async () => {
+  await post("/api/research-cause", {
+    researchCause: document.getElementById("causeSelect").value,
+  });
+  await refresh();
+});
+
 document.getElementById("laneForm").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   await post("/api/compute-lane", {
@@ -121,6 +128,15 @@ function render(status) {
   laneReason.textContent = (lane.selected && lane.selected.reason) || "";
   const laneSelect = document.getElementById("laneSelect");
   if (document.activeElement !== laneSelect && lane.preference) laneSelect.value = lane.preference;
+  const causeSelect = document.getElementById("causeSelect");
+  if (status.researchCauses && causeSelect.options.length !== status.researchCauses.length) {
+    causeSelect.innerHTML = status.researchCauses
+      .map((c) => "<option value='" + c.id + "'>" + c.cause + "</option>")
+      .join("");
+  }
+  if (document.activeElement !== causeSelect && status.researchCause) {
+    causeSelect.value = status.researchCause;
+  }
 
   kv(document.getElementById("sandbox"), [
     ["Mode", status.sandbox.mode === "docker" ? "Docker --network=none" : "Local Process"],
@@ -187,7 +203,8 @@ function render(status) {
     activeEmpty.classList.add("hidden");
     activeBody.classList.remove("hidden");
     kv(document.getElementById("activeMeta"), [
-      ["Experiment", a.experimentName],
+      ["Research", (a.researchLabel || "Lung Cancer") + " — " + (a.studyTitle || "Phase 1 Pilot")],
+      ["Workload", a.workload || "2D Heat Diffusion Parameter Sweep (Phase 1 Pilot)"],
       ["Unit", a.unitId],
       ["Role", a.role],
       ["Elapsed", fmtMs(a.elapsedMs)],
@@ -212,6 +229,7 @@ function render(status) {
       return (
         "<tr>" +
         "<td>" + u.unitId + "</td>" +
+        "<td>" + (u.researchLabel || "Lung Cancer") + "</td>" +
         "<td class='status-" + u.status + "'>" + u.status + "</td>" +
         "<td class='duration'>" + unitDuration(u, status.active) + "</td>" +
         "<td class='hash'>" + (u.sha256 || "—") + "</td>" +

@@ -6,7 +6,18 @@ const { Ledger } = require("./ledger");
 const { hashResult } = require("./canonical");
 const { hardwareProfile } = require("./hardware");
 const { detectSandbox, startJob, readProgress } = require("./sandbox");
-const { EXPERIMENT, defaultQueue, inputFor, presetName, makeFreshUnits } = require("./workunits");
+const {
+  EXPERIMENT,
+  RESEARCH_CAUSES,
+  DEFAULT_CAUSE_ID,
+  defaultQueue,
+  inputFor,
+  presetName,
+  makeFreshUnits,
+  normalizeCause,
+  decorateUnit,
+  causeById,
+} = require("./workunits");
 const { detectGpus, primaryGpu } = require("./gpu");
 const { normalizePreference, selectComputeLane, isGpuLane, cpuLane } = require("./lanes");
 
@@ -85,6 +96,7 @@ class Coordinator {
       pidsLimit: Number(process.env.PBD_PIDS || 64),
     };
     this.preference = normalizePreference(process.env.PBD_COMPUTE_LANE || "auto");
+    this.researchCause = normalizeCause(process.env.PBD_RESEARCH_CAUSE || DEFAULT_CAUSE_ID);
     this.continuous = process.env.PBD_CONTINUOUS === "0" ? false : true;
     this.webgpu = { available: false, adapterName: null, lastSeen: 0 };
     this.paused = false;
@@ -109,6 +121,9 @@ class Coordinator {
         this.ledger.append("unit_queued", {
           unitId: unit.unitId,
           experimentId: unit.experimentId,
+          researchCause: unit.researchCause,
+          researchLabel: unit.researchLabel,
+          studyTitle: unit.studyTitle,
         });
       }
     }
@@ -180,9 +195,11 @@ class Coordinator {
         this.units = state.units || [];
         this.limits = { ...this.limits, ...(state.limits || {}) };
         if (state.preference) this.preference = normalizePreference(state.preference);
+        if (state.researchCause) this.researchCause = normalizeCause(state.researchCause);
         if (typeof state.continuous === "boolean") this.continuous = state.continuous;
         if (process.env.PBD_CONTINUOUS === "0") this.continuous = false;
         if (process.env.PBD_CONTINUOUS === "1") this.continuous = true;
+        this.units = this.units.map((unit) => decorateUnit(unit));
         for (const unit of this.units) {
           if (unit.status === "assigned") unit.status = "queued";
           if (unit.status === "verifying") unit.status = "unverified";
@@ -191,7 +208,7 @@ class Coordinator {
       }
     }
     const count = Number(process.env.PBD_QUEUE || (presetName() === "test" ? 1 : 3));
-    this.units = defaultQueue(count);
+    this.units = defaultQueue(count, this.researchCause);
     this.save();
   }
 
@@ -204,6 +221,7 @@ class Coordinator {
           units: this.units,
           limits: this.limits,
           preference: this.preference,
+          researchCause: this.researchCause,
           continuous: this.continuous,
         },
         null,
@@ -245,13 +263,16 @@ class Coordinator {
 
   queueUnits(count) {
     const n = Math.max(1, Math.min(50, Number(count) || 3));
-    const fresh = makeFreshUnits(this.units, n);
+    const fresh = makeFreshUnits(this.units, n, this.researchCause);
     for (const unit of fresh) {
       this.units.push(unit);
       this.ledger.append("unit_queued", {
         unitId: unit.unitId,
         experimentId: unit.experimentId,
         seed: unit.seed,
+        researchCause: unit.researchCause,
+        researchLabel: unit.researchLabel,
+        studyTitle: unit.studyTitle,
       });
     }
     this.save();
@@ -263,6 +284,18 @@ class Coordinator {
     this.continuous = Boolean(enabled);
     this.save();
     this.ledger.append("continuous_updated", { continuous: this.continuous });
+  }
+
+  setResearchCause(causeId) {
+    this.researchCause = normalizeCause(causeId);
+    this.save();
+    const cause = causeById(this.researchCause);
+    this.ledger.append("research_cause_updated", {
+      researchCause: cause.id,
+      researchLabel: cause.cause,
+      studyTitle: cause.studyTitle,
+    });
+    this.pushLog("Research cause set to " + cause.cause);
   }
 
   queueDrained() {
@@ -311,6 +344,8 @@ class Coordinator {
       sandbox: this.sandbox.mode,
       computeLane,
       gpuName,
+      researchCause: unit.researchCause || DEFAULT_CAUSE_ID,
+      researchLabel: unit.researchLabel || causeById(DEFAULT_CAUSE_ID).cause,
     });
     this.save();
 
@@ -467,6 +502,8 @@ class Coordinator {
       computeLane: unit.compute.computeLane,
       verifyLane: computeLane,
       gpuName: unit.compute.gpuName,
+      researchCause: unit.researchCause || DEFAULT_CAUSE_ID,
+      researchLabel: unit.researchLabel || causeById(DEFAULT_CAUSE_ID).cause,
     });
 
     for (const pass of [unit.compute, unit.verify]) {
@@ -667,6 +704,14 @@ class Coordinator {
         ? {
             unitId: this.active.unitId,
             experimentName: this.active.experimentName,
+            researchCause: (this.unitById(this.active.unitId) || {}).researchCause || DEFAULT_CAUSE_ID,
+            researchLabel:
+              (this.unitById(this.active.unitId) || {}).researchLabel ||
+              causeById(DEFAULT_CAUSE_ID).cause,
+            studyTitle:
+              (this.unitById(this.active.unitId) || {}).studyTitle ||
+              causeById(DEFAULT_CAUSE_ID).studyTitle,
+            workload: EXPERIMENT.workload,
             role: this.active.role,
             clientId: this.active.clientId,
             computeLane: this.active.computeLane,
@@ -679,14 +724,22 @@ class Coordinator {
             logs: handleLogs.slice(-80),
           }
         : null,
-      units: this.units.map((u) => ({
-        unitId: u.unitId,
-        experimentName: u.experimentName,
-        status: u.status,
-        sha256: u.sha256,
-        compute: u.compute,
-        verify: u.verify,
-      })),
+      researchCause: this.researchCause,
+      researchCauses: RESEARCH_CAUSES,
+      units: this.units.map((u) => {
+        const decorated = decorateUnit(u);
+        return {
+          unitId: decorated.unitId,
+          experimentName: decorated.experimentName,
+          researchCause: decorated.researchCause,
+          researchLabel: decorated.researchLabel,
+          studyTitle: decorated.studyTitle,
+          status: decorated.status,
+          sha256: decorated.sha256,
+          compute: decorated.compute,
+          verify: decorated.verify,
+        };
+      }),
       ledger: this.ledger.entries.slice(-100),
       ledgerLength: this.ledger.entries.length,
       ledgerTip: this.ledger.lastHash(),

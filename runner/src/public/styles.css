@@ -88,6 +88,14 @@ h2 { margin: 0 0 12px; font-size: 16px; font-weight: 600; }
 
 .limits { display: flex; gap: 10px; flex-wrap: wrap; align-items: end; margin: 14px 0 8px; }
 .limits label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.cause-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--muted);
+}
+.cause-picker select,
 .limits select {
   background: #08141c;
   color: var(--text);

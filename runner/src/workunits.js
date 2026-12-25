@@ -3,11 +3,75 @@
 const EXPERIMENT = {
   id: "heat-diffusion-sweep",
   name: "2D Heat Diffusion Parameter Sweep",
+  workload: "2D Heat Diffusion Parameter Sweep (Phase 1 Pilot)",
   field: "computational physics",
   description:
     "Integer finite-difference heat equation on a metal plate. Each unit sweeps thermal diffusivity and returns a deterministic temperature-field hash.",
   deterministic: true,
 };
+
+const RESEARCH_CAUSES = [
+  {
+    id: "lung-cancer",
+    cause: "Lung Cancer",
+    studyTitle: "Tumor Thermal Ablation Margin Sweep (Phase 1 Pilot)",
+    lab: "Phase 1 Pilot",
+    seedOffset: 0,
+  },
+  {
+    id: "parkinsons",
+    cause: "Parkinson's",
+    studyTitle: "Alpha-Synuclein Thermal Stability Sweep (Phase 1 Pilot)",
+    lab: "Phase 1 Pilot",
+    seedOffset: 100000,
+  },
+  {
+    id: "climate",
+    cause: "Climate & Oceans",
+    studyTitle: "Coastal Heat-Transport Diffusion Sweep (Phase 1 Pilot)",
+    lab: "Phase 1 Pilot",
+    seedOffset: 200000,
+  },
+  {
+    id: "amr",
+    cause: "Antimicrobial Resistance",
+    studyTitle: "Biofilm Diffusion Barrier Sweep (Phase 1 Pilot)",
+    lab: "Phase 1 Pilot",
+    seedOffset: 300000,
+  },
+  {
+    id: "clean-energy",
+    cause: "Clean Energy Materials",
+    studyTitle: "Solid-State Battery Thermal Sweep (Phase 1 Pilot)",
+    lab: "Phase 1 Pilot",
+    seedOffset: 400000,
+  },
+];
+
+const DEFAULT_CAUSE_ID = "lung-cancer";
+
+function causeById(id) {
+  return RESEARCH_CAUSES.find((c) => c.id === id) || RESEARCH_CAUSES[0];
+}
+
+function normalizeCause(id) {
+  return causeById(id).id;
+}
+
+function causeFields(causeId) {
+  const cause = causeById(causeId);
+  return {
+    researchCause: cause.id,
+    researchLabel: cause.cause,
+    studyTitle: cause.studyTitle,
+    lab: cause.lab,
+  };
+}
+
+function decorateUnit(unit) {
+  const fields = causeFields(unit.researchCause || DEFAULT_CAUSE_ID);
+  return { ...unit, ...fields };
+}
 
 const SWEEP = [
   { diffusivityMilli: 70, label: "alpha-0.070" },
@@ -39,14 +103,16 @@ function presetName() {
   return PRESETS[name] ? name : "demo";
 }
 
-function makeUnit(index, preset) {
+function makeUnit(index, preset, causeId) {
   const unitId = "wu-" + String(index).padStart(4, "0");
+  const cause = causeById(causeId || DEFAULT_CAUSE_ID);
   return {
     unitId,
     experimentId: EXPERIMENT.id,
     experimentName: EXPERIMENT.name,
+    ...causeFields(cause.id),
     status: "queued",
-    seed: 1000 + index * 17,
+    seed: 1000 + index * 17 + cause.seedOffset,
     gridSize: preset.gridSize,
     iterations: preset.iterations,
     timeoutMs: preset.timeoutMs,
@@ -74,10 +140,10 @@ function inputFor(unit) {
   };
 }
 
-function defaultQueue(count) {
+function defaultQueue(count, causeId) {
   const preset = PRESETS[presetName()];
   const units = [];
-  for (let i = 1; i <= count; i++) units.push(makeUnit(i, preset));
+  for (let i = 1; i <= count; i++) units.push(makeUnit(i, preset, causeId));
   return units;
 }
 
@@ -90,18 +156,24 @@ function nextUnitIndex(units) {
   return max + 1;
 }
 
-function makeFreshUnits(units, count) {
+function makeFreshUnits(units, count, causeId) {
   const preset = PRESETS[presetName()];
   const start = nextUnitIndex(units);
   const fresh = [];
-  for (let i = 0; i < count; i++) fresh.push(makeUnit(start + i, preset));
+  for (let i = 0; i < count; i++) fresh.push(makeUnit(start + i, preset, causeId));
   return fresh;
 }
 
 module.exports = {
   EXPERIMENT,
+  RESEARCH_CAUSES,
+  DEFAULT_CAUSE_ID,
   PRESETS,
   presetName,
+  causeById,
+  normalizeCause,
+  causeFields,
+  decorateUnit,
   makeUnit,
   inputFor,
   defaultQueue,

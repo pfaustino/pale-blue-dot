@@ -20,6 +20,9 @@
         <button id="pauseBtn" class="btn pause" type="button">Pause</button>
         <button id="queueBtn" class="btn" type="button">Queue +3 Units</button>
         <button id="continuousBtn" class="btn ghost" type="button">Continuous Mode: On</button>
+        <label class="cause-picker">Research Cause
+          <select id="causeSelect"></select>
+        </label>
         <a class="btn ghost" href="/api/export.csv">Export CSV</a>
         <a class="btn ghost" href="/api/export.json">Export JSON</a>
       </div>
@@ -86,6 +89,7 @@
           <thead>
             <tr>
               <th>Unit</th>
+              <th>Research</th>
               <th>Status</th>
               <th>Duration</th>
               <th>SHA-256</th>
