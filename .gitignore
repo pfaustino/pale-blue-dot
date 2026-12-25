@@ -39,3 +39,6 @@ dist/
 build/
 coverage/
 .nyc_output/
+
+# Local runner runtime
+runner/data/

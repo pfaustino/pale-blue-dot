@@ -1,0 +1,155 @@
+"use strict";
+
+const fs = require("fs");
+const http = require("http");
+const path = require("path");
+const { spawn } = require("child_process");
+const { Coordinator } = require("./coordinator");
+
+const PORT = Number(process.env.PBD_PORT || 4180);
+const HOST = process.env.PBD_HOST || "127.0.0.1";
+const DATA_DIR = process.env.PBD_DATA_DIR || path.join(__dirname, "..", "data");
+const PUBLIC_DIR = path.join(__dirname, "public");
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+const coordinator = new Coordinator({ dataDir: DATA_DIR });
+
+function send(res, status, body, headers) {
+  const payload = typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body);
+  res.writeHead(status, {
+    "Content-Type":
+      typeof body === "string" || Buffer.isBuffer(body)
+        ? headers && headers["Content-Type"]
+          ? headers["Content-Type"]
+          : "text/plain; charset=utf-8"
+        : "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+    ...(headers || {}),
+  });
+  res.end(payload);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      if (!raw) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch (err) {
+        reject(err);
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function contentType(file) {
+  if (file.endsWith(".html")) return "text/html; charset=utf-8";
+  if (file.endsWith(".js")) return "text/javascript; charset=utf-8";
+  if (file.endsWith(".css")) return "text/css; charset=utf-8";
+  if (file.endsWith(".svg")) return "image/svg+xml";
+  return "application/octet-stream";
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, "http://" + HOST + ":" + PORT);
+    if (req.method === "GET" && url.pathname === "/api/status") {
+      return send(res, 200, coordinator.status());
+    }
+    if (req.method === "POST" && url.pathname === "/api/pause") {
+      coordinator.pause();
+      return send(res, 200, coordinator.status());
+    }
+    if (req.method === "POST" && url.pathname === "/api/resume") {
+      coordinator.resume();
+      return send(res, 200, coordinator.status());
+    }
+    if (req.method === "POST" && url.pathname === "/api/limits") {
+      const body = await readBody(req);
+      coordinator.setLimits(body);
+      return send(res, 200, coordinator.status());
+    }
+    if (req.method === "GET" && url.pathname === "/api/ledger") {
+      return send(res, 200, coordinator.ledger.toJSON());
+    }
+    if (req.method === "GET" && url.pathname === "/api/export.json") {
+      return send(res, 200, coordinator.ledger.toJSON(), {
+        "Content-Disposition": "attachment; filename=pale-blue-dot-ledger.json",
+      });
+    }
+    if (req.method === "GET" && url.pathname === "/api/export.csv") {
+      return send(res, 200, coordinator.ledger.toCSV(), {
+        "Content-Type": "text/csv; charset=utf-8",
+        "Content-Disposition": "attachment; filename=pale-blue-dot-ledger.csv",
+      });
+    }
+    if (req.method === "GET" && url.pathname === "/favicon.ico") {
+      const svg = fs.readFileSync(path.join(PUBLIC_DIR, "favicon.svg"));
+      return send(res, 200, svg, { "Content-Type": "image/svg+xml" });
+    }
+    if (req.method === "GET" && (url.pathname === "/" || url.pathname === "/index.html")) {
+      const html = fs.readFileSync(path.join(PUBLIC_DIR, "index.html"));
+      return send(res, 200, html, { "Content-Type": "text/html; charset=utf-8" });
+    }
+    const safe = path.normalize(url.pathname).replace(/^(\.\.[/\\])+/, "");
+    const file = path.join(PUBLIC_DIR, safe);
+    if (file.startsWith(PUBLIC_DIR) && fs.existsSync(file) && fs.statSync(file).isFile()) {
+      return send(res, 200, fs.readFileSync(file), { "Content-Type": contentType(file) });
+    }
+    send(res, 404, { error: "not found" });
+  } catch (err) {
+    send(res, 500, { error: String(err && err.message ? err.message : err) });
+  }
+});
+
+function openBrowser(url) {
+  if (process.env.PBD_NO_OPEN === "1") return;
+  try {
+    if (process.platform === "win32") {
+      spawn("cmd", ["/c", "start", "", url], { detached: true, stdio: "ignore" }).unref();
+    } else if (process.platform === "darwin") {
+      spawn("open", [url], { detached: true, stdio: "ignore" }).unref();
+    } else {
+      spawn("xdg-open", [url], { detached: true, stdio: "ignore" }).unref();
+    }
+  } catch {
+    /* dashboard is still served */
+  }
+}
+
+server.listen(PORT, HOST, () => {
+  const url = "http://localhost:" + PORT;
+  console.log("Pale Blue Dot Runner");
+  console.log("Dashboard: " + url);
+  console.log("Sandbox:   " + coordinator.sandbox.label);
+  console.log("Data:      " + DATA_DIR);
+  openBrowser(url);
+});
+
+async function loop() {
+  for (;;) {
+    try {
+      await coordinator.tick();
+    } catch (err) {
+      coordinator.pushLog("tick error: " + err.message);
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+}
+
+loop();
+
+function shutdown() {
+  if (coordinator.active && coordinator.active.handle) {
+    coordinator.active.handle.stop();
+  }
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 1000);
+}
+
+process.on("SIGINT", shutdown);
+process.on("SIGTERM", shutdown);

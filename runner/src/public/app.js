@@ -1,0 +1,165 @@
+const pauseBtn = document.getElementById("pauseBtn");
+const banner = document.getElementById("banner");
+
+function fmtMs(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return m + "m " + String(r).padStart(2, "0") + "s";
+}
+
+function kv(el, rows) {
+  el.innerHTML = rows
+    .map(([k, v]) => "<dt>" + k + "</dt><dd>" + (v == null ? "—" : String(v)) + "</dd>")
+    .join("");
+}
+
+function shortHash(h) {
+  if (!h) return "—";
+  return h.slice(0, 16) + "…";
+}
+
+async function post(url, body) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : "{}",
+  });
+  return res.json();
+}
+
+pauseBtn.addEventListener("click", async () => {
+  const paused = pauseBtn.dataset.paused === "1";
+  await post(paused ? "/api/resume" : "/api/pause");
+  await refresh();
+});
+
+document.getElementById("limitsForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  await post("/api/limits", {
+    cpus: Number(document.getElementById("cpus").value),
+    memoryMb: Number(document.getElementById("memoryMb").value),
+  });
+  await refresh();
+});
+
+function render(status) {
+  const hw = status.hardware;
+  kv(document.getElementById("hardware"), [
+    ["OS", hw.platformLabel + " " + hw.osRelease],
+    ["CPU", hw.cpuModel],
+    ["Cores", hw.cpuCores],
+    ["RAM", hw.ramGb + " GB"],
+    ["Arch", hw.arch],
+    ["Node", hw.node],
+  ]);
+
+  kv(document.getElementById("sandbox"), [
+    ["Mode", status.sandbox.mode === "docker" ? "Docker --network=none" : "Local Process"],
+    ["Network", status.sandbox.mode === "docker" ? "none" : "host process (no container)"],
+    ["PID limit", status.limits.pidsLimit],
+    ["Preset", status.preset],
+  ]);
+
+  const cpusInput = document.getElementById("cpus");
+  const memoryInput = document.getElementById("memoryMb");
+  if (document.activeElement !== cpusInput) cpusInput.value = status.limits.cpus;
+  if (document.activeElement !== memoryInput) memoryInput.value = status.limits.memoryMb;
+
+  kv(document.getElementById("credits"), [
+    ["Credits", status.balances.credits],
+    ["USD equiv.", "$" + status.balances.usd.toFixed(6)],
+    ["Posted rate", "$" + status.balances.postedUsdPerHour.toFixed(2) + " / hour"],
+    ["Cruncher share", Math.round(status.balances.cruncherShare * 100) + "%"],
+  ]);
+
+  if (status.sandbox.mode !== "docker") {
+    banner.textContent = "Local Process Mode (install Docker for full container isolation)";
+    banner.classList.remove("hidden");
+  } else {
+    banner.classList.add("hidden");
+  }
+
+  pauseBtn.dataset.paused = status.paused ? "1" : "0";
+  pauseBtn.textContent = status.paused ? "Resume" : "Pause";
+  pauseBtn.className = "btn " + (status.paused ? "resume" : "pause");
+
+  const liveState = document.getElementById("liveState");
+  const activeEmpty = document.getElementById("activeEmpty");
+  const activeBody = document.getElementById("activeBody");
+  if (!status.active) {
+    liveState.textContent = status.paused ? "paused" : "idle";
+    liveState.className = "pill" + (status.paused ? " pause" : "");
+    activeEmpty.classList.remove("hidden");
+    activeBody.classList.add("hidden");
+  } else {
+    const a = status.active;
+    liveState.textContent = status.paused ? "paused" : a.role;
+    liveState.className = "pill " + (status.paused ? "pause" : "run");
+    activeEmpty.classList.add("hidden");
+    activeBody.classList.remove("hidden");
+    kv(document.getElementById("activeMeta"), [
+      ["Experiment", a.experimentName],
+      ["Unit", a.unitId],
+      ["Role", a.role],
+      ["Elapsed", fmtMs(a.elapsedMs)],
+      ["PID", a.pid],
+      ["Container", a.containerName || "—"],
+    ]);
+    const pct = a.progress && a.progress.percent != null ? a.progress.percent : 0;
+    document.getElementById("progressBar").style.width = pct + "%";
+    document.getElementById("progressLabel").textContent =
+      (a.progress
+        ? a.progress.completedSteps + " / " + a.progress.totalSteps + " steps (" + pct + "%)"
+        : "starting worker") + (status.paused ? " — paused" : "");
+    document.getElementById("liveLog").textContent = (a.logs || [])
+      .map((row) => row.line)
+      .join("\n");
+  }
+
+  document.getElementById("unitsBody").innerHTML = status.units
+    .map((u) => {
+      return (
+        "<tr>" +
+        "<td>" + u.unitId + "</td>" +
+        "<td class='status-" + u.status + "'>" + u.status + "</td>" +
+        "<td class='hash'>" + (u.sha256 || "—") + "</td>" +
+        "<td class='hash'>" + shortHash(u.compute && u.compute.sha256) + "</td>" +
+        "<td class='hash'>" + shortHash(u.verify && u.verify.sha256) + "</td>" +
+        "</tr>"
+      );
+    })
+    .join("");
+
+  document.getElementById("ledgerBody").innerHTML = status.ledger
+    .slice()
+    .reverse()
+    .map((e) => {
+      const p = e.payload || {};
+      const detail = p.sha256
+        ? p.sha256
+        : p.credits != null
+          ? p.credits + " credits / $" + p.usd
+          : p.reason || p.role || "";
+      return (
+        "<tr>" +
+        "<td>" + e.seq + "</td>" +
+        "<td>" + e.ts.replace("T", " ").replace("Z", "") + "</td>" +
+        "<td>" + e.type + "</td>" +
+        "<td>" + (p.unitId || "—") + "</td>" +
+        "<td class='hash'>" + detail + "</td>" +
+        "<td class='hash'>" + e.hash + "</td>" +
+        "</tr>"
+      );
+    })
+    .join("");
+}
+
+async function refresh() {
+  const res = await fetch("/api/status");
+  const status = await res.json();
+  render(status);
+}
+
+refresh();
+setInterval(refresh, 400);
