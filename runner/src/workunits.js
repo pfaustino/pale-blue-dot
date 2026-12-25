@@ -21,28 +21,42 @@ const RESEARCH_CAUSES = [
   {
     id: "parkinsons",
     cause: "Parkinson's",
-    studyTitle: "Alpha-Synuclein Thermal Stability Sweep (Phase 1 Pilot)",
+    studyTitle: "Deep-Brain Thermal Safety & Protein Fold Sweep (Phase 1 Pilot)",
     lab: "Phase 1 Pilot",
     seedOffset: 100000,
   },
   {
-    id: "climate",
+    id: "alzheimers",
+    cause: "Alzheimer's",
+    studyTitle: "Amyloid Plaque Thermal Clearance & Diffusion Sweep (Phase 1 Pilot)",
+    lab: "Phase 1 Pilot",
+    seedOffset: 500000,
+  },
+  {
+    id: "epilepsy",
+    cause: "Epilepsy",
+    studyTitle: "Cortical Thermal Modulation & Seizure Threshold Sweep (Phase 1 Pilot)",
+    lab: "Phase 1 Pilot",
+    seedOffset: 600000,
+  },
+  {
+    id: "climate-oceans",
     cause: "Climate & Oceans",
-    studyTitle: "Coastal Heat-Transport Diffusion Sweep (Phase 1 Pilot)",
+    studyTitle: "Ocean Thermal Boundary Diffusion Sweep (Phase 1 Pilot)",
     lab: "Phase 1 Pilot",
     seedOffset: 200000,
   },
   {
-    id: "amr",
+    id: "antimicrobial-resistance",
     cause: "Antimicrobial Resistance",
-    studyTitle: "Biofilm Diffusion Barrier Sweep (Phase 1 Pilot)",
+    studyTitle: "Bacterial Thermal Stress Parameter Sweep (Phase 1 Pilot)",
     lab: "Phase 1 Pilot",
     seedOffset: 300000,
   },
   {
     id: "clean-energy",
     cause: "Clean Energy Materials",
-    studyTitle: "Solid-State Battery Thermal Sweep (Phase 1 Pilot)",
+    studyTitle: "Solid-State Battery Thermal Diffusion Sweep (Phase 1 Pilot)",
     lab: "Phase 1 Pilot",
     seedOffset: 400000,
   },
@@ -50,12 +64,44 @@ const RESEARCH_CAUSES = [
 
 const DEFAULT_CAUSE_ID = "lung-cancer";
 
+const CAUSE_ALIASES = {
+  lung: "lung-cancer",
+  "lung-cancer": "lung-cancer",
+  "lung cancer": "lung-cancer",
+  parkinson: "parkinsons",
+  parkinsons: "parkinsons",
+  "parkinson's": "parkinsons",
+  alzheimer: "alzheimers",
+  alzheimers: "alzheimers",
+  "alzheimer's": "alzheimers",
+  epilepsy: "epilepsy",
+  climate: "climate-oceans",
+  "climate-oceans": "climate-oceans",
+  "climate & oceans": "climate-oceans",
+  oceans: "climate-oceans",
+  amr: "antimicrobial-resistance",
+  "antimicrobial-resistance": "antimicrobial-resistance",
+  "antimicrobial resistance": "antimicrobial-resistance",
+  "clean-energy": "clean-energy",
+  "clean energy": "clean-energy",
+  "clean energy materials": "clean-energy",
+};
+
 function causeById(id) {
-  return RESEARCH_CAUSES.find((c) => c.id === id) || RESEARCH_CAUSES[0];
+  const normalized = normalizeCause(id);
+  return RESEARCH_CAUSES.find((c) => c.id === normalized) || RESEARCH_CAUSES[0];
 }
 
 function normalizeCause(id) {
-  return causeById(id).id;
+  const raw = String(id || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[_]+/g, "-");
+  if (CAUSE_ALIASES[raw]) return CAUSE_ALIASES[raw];
+  const compact = raw.replace(/['’]/g, "");
+  if (CAUSE_ALIASES[compact]) return CAUSE_ALIASES[compact];
+  const found = RESEARCH_CAUSES.find((c) => c.id === raw);
+  return found ? found.id : DEFAULT_CAUSE_ID;
 }
 
 function causeFields(causeId) {
@@ -69,7 +115,7 @@ function causeFields(causeId) {
 }
 
 function decorateUnit(unit) {
-  const fields = causeFields(unit.researchCause || DEFAULT_CAUSE_ID);
+  const fields = causeFields(normalizeCause(unit.researchCause || DEFAULT_CAUSE_ID));
   return { ...unit, ...fields };
 }
 
@@ -172,6 +218,7 @@ module.exports = {
   presetName,
   causeById,
   normalizeCause,
+  CAUSE_ALIASES,
   causeFields,
   decorateUnit,
   makeUnit,

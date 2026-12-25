@@ -31,6 +31,27 @@ try {
   process.exit(1);
 }
 
+function allowedOrigin(origin) {
+  if (!origin) return false;
+  if (origin === "https://pale-blue-dot.apps.grok.bot") return true;
+  if (/^https:\/\/[a-z0-9-]+\.apps\.grok\.bot$/i.test(origin)) return true;
+  if (/^http:\/\/localhost(?::\d+)?$/i.test(origin)) return true;
+  if (/^http:\/\/127\.0\.0\.1(?::\d+)?$/i.test(origin)) return true;
+  return false;
+}
+
+function corsHeaders(req) {
+  const origin = req.headers.origin;
+  if (!allowedOrigin(origin)) return {};
+  return {
+    "Access-Control-Allow-Origin": origin,
+    Vary: "Origin",
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Allow-Private-Network": "true",
+  };
+}
+
 function send(res, status, body, headers) {
   const payload = typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body);
   res.writeHead(status, {
@@ -41,6 +62,7 @@ function send(res, status, body, headers) {
           : "text/plain; charset=utf-8"
         : "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    ...(res.corsHeaders || {}),
     ...(headers || {}),
   });
   res.end(payload);
@@ -73,6 +95,15 @@ function contentType(file) {
 
 const server = http.createServer(async (req, res) => {
   try {
+    res.corsHeaders = corsHeaders(req);
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "Cache-Control": "no-store",
+        ...res.corsHeaders,
+      });
+      res.end();
+      return;
+    }
     const url = new URL(req.url, "http://" + HOST + ":" + PORT);
     if (req.method === "GET" && url.pathname === "/api/status") {
       return send(res, 200, coordinator.status());
@@ -97,7 +128,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === "POST" && url.pathname === "/api/research-cause") {
       const body = await readBody(req);
-      coordinator.setResearchCause(body.researchCause || body.cause || body.id);
+      coordinator.setResearchCause(body.causeId || body.researchCause || body.cause || body.id);
       return send(res, 200, coordinator.status());
     }
     if (req.method === "POST" && url.pathname === "/api/continuous") {
