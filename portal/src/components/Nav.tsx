@@ -3,8 +3,8 @@ import type { View } from '../types'
 
 const LINKS: Array<{ view: View; label: string }> = [
   { view: 'landing', label: 'How it works' },
-  { view: 'cruncher', label: 'Contribute Compute' },
-  { view: 'researcher', label: 'Post an Experiment' },
+  { view: 'cruncher', label: 'Lend My Device & Earn' },
+  { view: 'researcher', label: 'Post a Research Job' },
 ]
 
 export function Nav() {
@@ -17,7 +17,7 @@ export function Nav() {
           <span className="brand-dot" aria-hidden="true" />
           <span>
             <strong>Pale Blue Dot</strong>
-            <em>Cruncher & Researcher Portal</em>
+            <em>Lend a device · post a job</em>
           </span>
         </button>
 
@@ -46,14 +46,14 @@ export function Nav() {
               className={state.role === 'cruncher' ? 'active' : ''}
               onClick={() => setRole('cruncher')}
             >
-              Cruncher
+              Lend My Device & Earn
             </button>
             <button
               type="button"
               className={state.role === 'researcher' ? 'active' : ''}
               onClick={() => setRole('researcher')}
             >
-              Researcher
+              Post a Research Job
             </button>
           </div>
         </div>

@@ -2,6 +2,8 @@ export type View = 'landing' | 'cruncher' | 'researcher'
 
 export type Role = 'cruncher' | 'researcher'
 
+export type DeviceOs = 'windows' | 'macos' | 'linux'
+
 export type Cause =
   | 'Lung Cancer'
   | "Alzheimer's"
@@ -107,6 +109,13 @@ export interface RunnerRuntime {
   userActive: boolean
 }
 
+export interface DeviceState {
+  connected: boolean
+  os: DeviceOs | null
+  downloaded: boolean
+  pairingCode: string | null
+}
+
 export interface PortalState {
   view: View
   role: Role
@@ -120,6 +129,7 @@ export interface PortalState {
   paidOutUsd: number
   settings: RunnerSettings
   runner: RunnerRuntime
+  device: DeviceState
   nextSeq: number
 }
 

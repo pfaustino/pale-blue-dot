@@ -1,5 +1,12 @@
 import { createContext, useContext } from 'react'
-import type { Experiment, NewExperimentInput, Role, RunnerSettings, View } from './types'
+import type {
+  DeviceOs,
+  Experiment,
+  NewExperimentInput,
+  Role,
+  RunnerSettings,
+  View,
+} from './types'
 import type { PortalState } from './types'
 
 export interface PortalContextValue {
@@ -19,6 +26,11 @@ export interface PortalContextValue {
   setSimulatedBattery: (value: boolean) => void
   setSimulatedActivity: (value: boolean) => void
   postExperiment: (input: NewExperimentInput) => Experiment
+  setDeviceOs: (os: DeviceOs) => void
+  downloadRunner: () => void
+  beginPairing: () => void
+  connectDevice: () => void
+  disconnectDevice: () => void
   resetDemo: () => void
 }
 

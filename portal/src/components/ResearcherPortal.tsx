@@ -87,8 +87,8 @@ export function ResearcherPortal() {
     <div className="page">
       <div className="page-head">
         <div>
-          <p className="eyebrow">Researcher Portal</p>
-          <h1>Post an Experiment</h1>
+          <p className="eyebrow">For labs and scientists</p>
+          <h1>Post a Research Job</h1>
           <p className="lede">
             Fund escrow, publish a plain-language pitch, and watch verification. Results
             belong to the researcher. The platform reports outcomes, including failures.

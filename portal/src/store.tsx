@@ -28,6 +28,7 @@ import type {
   RunnerSettings,
   View,
   WorkUnit,
+  DeviceOs,
 } from './types'
 import { PortalContext, type PortalContextValue } from './usePortal'
 
@@ -39,6 +40,19 @@ function loadState(): PortalState {
     if (!raw) return createSeedState()
     const parsed = JSON.parse(raw) as PortalState
     if (!parsed.experiments || !parsed.runner) return createSeedState()
+    if (!parsed.device) {
+      return {
+        ...parsed,
+        device: { connected: false, os: null, downloaded: false, pairingCode: null },
+        runner: {
+          ...parsed.runner,
+          experimentId: null,
+          unitId: null,
+          progress: 0,
+          elapsedSec: 0,
+        },
+      }
+    }
     return parsed
   } catch {
     return createSeedState()
@@ -88,7 +102,24 @@ function pauseReason(state: PortalState): string | null {
   return null
 }
 
+function idleRunner(state: PortalState): PortalState {
+  return {
+    ...state,
+    runner: {
+      ...state.runner,
+      experimentId: null,
+      unitId: null,
+      progress: 0,
+      elapsedSec: 0,
+      cpuPct: 4,
+      gpuPct: 0,
+      ramMb: 420,
+    },
+  }
+}
+
 function assignNextUnit(state: PortalState): PortalState {
+  if (!state.device.connected) return idleRunner(state)
   const selected = state.experiments.filter(
     (experiment) =>
       experiment.status === 'active' && state.selectedExperimentIds.includes(experiment.id),
@@ -282,7 +313,7 @@ function tick(state: PortalState): PortalState {
   const ceilingGpu = state.settings.gpuCeiling
   const wobble = Math.sin(Date.now() / 1400)
 
-  if (!state.runner.unitId || paused) {
+  if (!state.device.connected || !state.runner.unitId || paused) {
     return {
       ...state,
       runner: {
@@ -360,6 +391,7 @@ export function PortalProvider({ children }: { children: ReactNode }) {
         ? prev.selectedExperimentIds.filter((item) => item !== id)
         : [...prev.selectedExperimentIds, id]
       const next = { ...prev, selectedExperimentIds: selected }
+      if (!next.device.connected) return next
       if (next.runner.experimentId && !selected.includes(next.runner.experimentId)) {
         return assignNextUnit({
           ...next,
@@ -516,6 +548,66 @@ export function PortalProvider({ children }: { children: ReactNode }) {
     return created
   }, [])
 
+  const setDeviceOs = useCallback((os: DeviceOs) => {
+    setState((prev) => ({
+      ...prev,
+      device: {
+        ...prev.device,
+        os,
+        downloaded: prev.device.os === os ? prev.device.downloaded : false,
+        pairingCode: prev.device.os === os ? prev.device.pairingCode : null,
+      },
+    }))
+  }, [])
+
+  const downloadRunner = useCallback(() => {
+    setState((prev) => {
+      if (!prev.device.os) return prev
+      return {
+        ...prev,
+        device: { ...prev.device, downloaded: true },
+      }
+    })
+  }, [])
+
+  const beginPairing = useCallback(() => {
+    setState((prev) => {
+      if (!prev.device.downloaded) return prev
+      const pairingCode = `PBD-${Math.floor(1000 + Math.random() * 9000)}`
+      return {
+        ...prev,
+        device: { ...prev.device, pairingCode },
+      }
+    })
+  }, [])
+
+  const connectDevice = useCallback(() => {
+    setState((prev) => {
+      if (!prev.device.downloaded || !prev.device.pairingCode) return prev
+      const connected = {
+        ...prev,
+        device: { ...prev.device, connected: true },
+      }
+      if (connected.selectedExperimentIds.length === 0) return idleRunner(connected)
+      return assignNextUnit(connected)
+    })
+  }, [])
+
+  const disconnectDevice = useCallback(() => {
+    setState((prev) =>
+      idleRunner({
+        ...prev,
+        device: {
+          connected: false,
+          os: null,
+          downloaded: false,
+          pairingCode: null,
+        },
+        runner: { ...prev.runner, paused: false, onBattery: false, userActive: false },
+      }),
+    )
+  }, [])
+
   const resetDemo = useCallback(() => {
     const fresh = createSeedState()
     setState(fresh)
@@ -540,6 +632,11 @@ export function PortalProvider({ children }: { children: ReactNode }) {
       setSimulatedBattery,
       setSimulatedActivity,
       postExperiment,
+      setDeviceOs,
+      downloadRunner,
+      beginPairing,
+      connectDevice,
+      disconnectDevice,
       resetDemo,
     }),
     [
@@ -555,6 +652,11 @@ export function PortalProvider({ children }: { children: ReactNode }) {
       setSimulatedBattery,
       setSimulatedActivity,
       postExperiment,
+      setDeviceOs,
+      downloadRunner,
+      beginPairing,
+      connectDevice,
+      disconnectDevice,
       resetDemo,
     ],
   )

@@ -8,13 +8,13 @@ export function Landing() {
   return (
     <div className="page landing">
       <section className="hero">
-        <p className="eyebrow">A marketplace for research compute</p>
-        <h1>Point a machine at the work you care about. See every unit, every credit, every reason.</h1>
+        <p className="eyebrow">Two clear choices</p>
+        <h1>Lend your device to research you care about, or post a research job.</h1>
         <p className="lede">
           Pale Blue Dot connects research groups with the idle computers of ordinary people.
-          A lab posts an experiment. A cruncher chooses a cause. Each machine runs a bounded
-          work unit, a second machine recomputes it, and verified work is written to an
-          append-only ledger. Payouts, when they flow, are a split of the electricity bill —
+          If you are lending a device, choose a cause and let the machine work in short
+          slices. If you have a research job, post it, fund it up front, and get verified
+          results back. Payouts, when they flow, are a split of the electricity bill —
           pennies per hour, not an income.
         </p>
         <div className="hero-actions">
@@ -26,7 +26,7 @@ export function Landing() {
               setView('cruncher')
             }}
           >
-            Open the Cruncher Portal
+            Lend My Device & Earn
           </button>
           <button
             type="button"
@@ -36,7 +36,7 @@ export function Landing() {
               setView('researcher')
             }}
           >
-            Open the Researcher Portal
+            Post a Research Job
           </button>
         </div>
         <p className="demo-note">
@@ -47,8 +47,8 @@ export function Landing() {
 
       <section className="split-cards">
         <article className="card">
-          <p className="eyebrow">Cruncher</p>
-          <h2>Choose your research</h2>
+          <p className="eyebrow">Lend My Device & Earn</p>
+          <h2>Choose the research your machine will run</h2>
           <p>
             Select work by cause — lung cancer, Alzheimer’s, ocean modeling — not by a
             company name. Pause instantly. Set CPU, GPU, and memory ceilings. Export the
@@ -56,8 +56,8 @@ export function Landing() {
           </p>
         </article>
         <article className="card">
-          <p className="eyebrow">Researcher</p>
-          <h2>Post an experiment</h2>
+          <p className="eyebrow">Post a Research Job</p>
+          <h2>Fund the work, then watch it get verified</h2>
           <p>
             Fund escrow first. Publish a plain-language pitch and what a win looks like.
             Watch units queue, run, verify 2/2, or quarantine on mismatch. Download
@@ -123,8 +123,8 @@ export function Landing() {
         <p>
           Volunteers run someone else’s code on their own hardware for small change. The
           job sees no host files beyond a scratch directory, no network by default, and
-          hard CPU, memory, and wall-clock limits enforced by the host. A cruncher can
-          always see what is running.
+          hard CPU, memory, and wall-clock limits enforced by the host. Anyone lending a
+          device can always see what is running.
         </p>
         <p className="closing">
           The name comes from the Voyager 1 photograph: a pale blue dot, every person who

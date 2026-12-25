@@ -2,7 +2,7 @@ import { DEFAULT_PLATFORM_CUT, PAYOUT_THRESHOLD_USD, creditsFromUsd, unitCreditU
 import { demoDigest, demoResultHash } from './hash'
 import type { Experiment, LedgerEntry, PortalState, WorkUnit } from './types'
 
-export const STORAGE_KEY = 'pbd-portal-phase1-v1'
+export const STORAGE_KEY = 'pbd-portal-phase1-v2'
 
 export const THIS_MACHINE = 'pbd-m-you-7c21'
 export const DEMO_MACHINES = [
@@ -50,8 +50,8 @@ export const SEED_EXPERIMENTS: Experiment[] = [
     maxMemoryMb: 4096,
     maxWallClockMin: 60,
     unitsTotal: 480,
-    unitsQueued: 186,
-    unitsRunning: 14,
+    unitsQueued: 187,
+    unitsRunning: 13,
     unitsVerified: 274,
     unitsQuarantined: 6,
     escrowUsd: 211.2,
@@ -223,15 +223,15 @@ export const SEED_UNITS: WorkUnit[] = [
   {
     id: 'WU-LC-00421',
     experimentId: 'exp-lung-egfr',
-    status: 'running',
+    status: 'queued',
     durationHours: 0.5,
-    computeMachine: THIS_MACHINE,
+    computeMachine: null,
     verifyMachine: null,
     thirdMachine: null,
     resultHash: null,
     verifyHash: null,
     quorum: null,
-    assignedAt: hoursAgo(0.08),
+    assignedAt: null,
     verifiedAt: null,
   },
   verifiedUnit('WU-PF-00340', 'exp-protein-fold', 0.42, 'pbd-m-a91e', 'pbd-m-c04b', 4),
@@ -367,7 +367,7 @@ export function createSeedState(): PortalState {
   return {
     view: 'landing',
     role: 'cruncher',
-    selectedExperimentIds: ['exp-lung-egfr', 'exp-alz-amyloid'],
+    selectedExperimentIds: [],
     experiments: SEED_EXPERIMENTS,
     units: SEED_UNITS,
     cruncherLedger,
@@ -384,15 +384,21 @@ export function createSeedState(): PortalState {
     },
     runner: {
       paused: false,
-      experimentId: 'exp-lung-egfr',
-      unitId: 'WU-LC-00421',
-      progress: 38,
-      elapsedSec: 274,
-      cpuPct: 54,
-      gpuPct: 61,
-      ramMb: 2460,
+      experimentId: null,
+      unitId: null,
+      progress: 0,
+      elapsedSec: 0,
+      cpuPct: 4,
+      gpuPct: 0,
+      ramMb: 420,
       onBattery: false,
       userActive: false,
+    },
+    device: {
+      connected: false,
+      os: null,
+      downloaded: false,
+      pairingCode: null,
     },
     nextSeq: 500,
   }

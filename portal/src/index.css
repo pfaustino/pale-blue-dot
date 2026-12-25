@@ -91,13 +91,14 @@ p {
 }
 
 .nav-inner {
-  max-width: 1180px;
+  max-width: 1280px;
   margin: 0 auto;
-  padding: 0.85rem 1.25rem;
+  padding: 0.75rem 1.25rem;
   display: flex;
-  gap: 1rem;
+  gap: 0.75rem;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: nowrap;
 }
 
 .brand {
@@ -123,6 +124,7 @@ p {
   font-style: normal;
   color: var(--muted);
   font-size: 0.75rem;
+  white-space: nowrap;
 }
 
 .brand-dot {
@@ -135,7 +137,13 @@ p {
 
 .nav-links,
 .nav-tools,
-.role-switch,
+.role-switch {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  flex-wrap: nowrap;
+}
+
 .btn-row,
 .hero-actions,
 .chip-row,
@@ -178,6 +186,15 @@ p {
   background: var(--surface);
 }
 
+.nav-link,
+.role-switch button {
+  white-space: nowrap;
+}
+
+.role-switch button {
+  font-size: 0.88rem;
+}
+
 .pilot-badge {
   font-size: 0.72rem;
   letter-spacing: 0.04em;
@@ -187,6 +204,7 @@ p {
   background: var(--pale-wash);
   border-radius: 999px;
   padding: 0.28rem 0.6rem;
+  white-space: nowrap;
 }
 
 main {
@@ -437,6 +455,40 @@ th {
   grid-template-columns: 1.4fr 0.8fr;
 }
 
+.onboarding {
+  border: 1px dashed #c5d7e6;
+  background: var(--pale-wash);
+  border-radius: 16px;
+  padding: 1.1rem 1.15rem;
+}
+
+.onboarding-status {
+  font-family: var(--serif);
+  font-size: 1.2rem;
+  color: var(--ink);
+  margin-bottom: 0.6rem;
+}
+
+.onboarding-steps {
+  margin: 1rem 0 0;
+  padding-left: 1.2rem;
+}
+
+.onboarding-steps li {
+  margin-bottom: 1rem;
+}
+
+.onboarding-steps .chip-row {
+  margin: 0.5rem 0;
+}
+
+.pair-box {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 0.8rem 0.9rem;
+}
+
 .badges {
   display: flex;
   gap: 0.4rem;
@@ -611,13 +663,14 @@ textarea {
   margin: 0 auto;
 }
 
-@media (max-width: 900px) {
+@media (max-width: 1180px) {
   .nav-inner {
     display: grid;
     grid-template-columns: 1fr auto;
     align-items: center;
     padding: 0.55rem 0.9rem;
     gap: 0.4rem 0.6rem;
+    flex-wrap: wrap;
   }
 
   .brand em {
@@ -628,6 +681,7 @@ textarea {
     grid-column: 1 / -1;
     width: auto;
     gap: 0.2rem;
+    flex-wrap: wrap;
   }
 
   .nav-link {
@@ -635,16 +689,29 @@ textarea {
     padding: 0.28rem 0.45rem;
   }
 
+  .role-switch button {
+    font-size: 0.78rem;
+    padding: 0.35rem 0.5rem;
+  }
+
   .nav-tools {
     grid-column: 1 / -1;
     width: auto;
     justify-content: space-between;
+    flex-wrap: wrap;
   }
 
   .pilot-badge {
     font-size: 0.66rem;
   }
 
+  .panel,
+  .page section[id] {
+    scroll-margin-top: 9.5rem;
+  }
+}
+
+@media (max-width: 900px) {
   .page-head,
   .panel-head,
   .footer {

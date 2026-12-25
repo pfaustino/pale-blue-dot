@@ -8,7 +8,13 @@ import { exportCruncherLedgerCsv, exportCruncherLedgerJson } from '../exportData
 import { formatElapsed, formatTime, shortDigest, usd } from '../format'
 import { CAUSES, THIS_MACHINE } from '../seed'
 import { usePortal } from '../usePortal'
-import type { Cause } from '../types'
+import type { Cause, DeviceOs } from '../types'
+
+const OS_OPTIONS: Array<{ id: DeviceOs; label: string; file: string }> = [
+  { id: 'windows', label: 'Windows', file: 'PaleBlueDot-Runner-Setup.exe' },
+  { id: 'macos', label: 'macOS', file: 'PaleBlueDot-Runner.dmg' },
+  { id: 'linux', label: 'Linux', file: 'pale-blue-dot-runner.AppImage' },
+]
 
 export function CruncherPortal() {
   const {
@@ -25,6 +31,11 @@ export function CruncherPortal() {
     requestPayout,
     setSimulatedBattery,
     setSimulatedActivity,
+    setDeviceOs,
+    downloadRunner,
+    beginPairing,
+    connectDevice,
+    disconnectDevice,
   } = usePortal()
 
   const [causeFilter, setCauseFilter] = useState<Cause | 'All'>('All')
@@ -50,11 +61,17 @@ export function CruncherPortal() {
     <div className="page">
       <div className="page-head">
         <div>
-          <p className="eyebrow">Cruncher Portal</p>
-          <h1>Contribute Compute</h1>
+          <p className="eyebrow">For people lending a device</p>
+          <h1>Lend My Device & Earn</h1>
           <p className="lede">
-            Choose research by cause. Watch the sandbox. Read the ledger. This machine is{' '}
-            <code>{THIS_MACHINE}</code>. Demo data is simulated for the Phase 1 paper pilot.
+            Choose research by cause. Connect a device before any work starts. Read the
+            ledger. Demo data is simulated for the Phase 1 paper pilot.
+            {state.device.connected ? (
+              <>
+                {' '}
+                This machine is <code>{THIS_MACHINE}</code>.
+              </>
+            ) : null}
           </p>
         </div>
         <div className="subnav">
@@ -94,7 +111,8 @@ export function CruncherPortal() {
         <div className="experiment-grid">
           {catalog.map((experiment) => {
             const selected = state.selectedExperimentIds.includes(experiment.id)
-            const nowRunning = state.runner.experimentId === experiment.id
+            const nowRunning =
+              state.device.connected && state.runner.experimentId === experiment.id
             const hourPay = cruncherHourUsd(experiment.postedRateUsd, experiment.platformCut)
             return (
               <article key={experiment.id} className={selected ? 'exp-card selected' : 'exp-card'}>
@@ -136,7 +154,11 @@ export function CruncherPortal() {
                   className={selected ? 'btn primary' : 'btn ghost'}
                   onClick={() => toggleExperiment(experiment.id)}
                 >
-                  {selected ? 'Selected for this machine' : 'Run this experiment'}
+                  {selected
+                    ? state.device.connected
+                      ? 'Selected for this machine'
+                      : 'Queued until a device connects'
+                    : 'Choose this research'}
                 </button>
               </article>
             )
@@ -147,18 +169,41 @@ export function CruncherPortal() {
       <section id="runner" className="panel">
         <div className="panel-head">
           <div>
-            <h2>Runner & Sandbox Monitor</h2>
+            <h2>
+              {state.device.connected ? 'Runner & Sandbox Monitor' : 'Download & Connect Your Device'}
+            </h2>
             <p>
-              What is running right now. Demo clock: units finish faster than a real 10–60
-              minute run so the loop is visible.
+              {state.device.connected
+                ? `Device connected${state.device.os ? ` · ${state.device.os}` : ''}${
+                    state.device.pairingCode ? ` · pairing ${state.device.pairingCode}` : ''
+                  }. Demo clock: units finish faster than a real 10–60 minute run so the loop is visible.`
+                : 'No work starts until a runner app is installed and this device is paired.'}
             </p>
           </div>
-          <button type="button" className="btn primary pause-btn" onClick={togglePause}>
-            {state.runner.paused ? 'Resume' : 'Instant Pause'}
-          </button>
+          {state.device.connected ? (
+            <div className="btn-row">
+              <button type="button" className="btn primary pause-btn" onClick={togglePause}>
+                {state.runner.paused ? 'Resume' : 'Instant Pause'}
+              </button>
+              <button type="button" className="btn ghost" onClick={disconnectDevice}>
+                Disconnect device (reset onboarding)
+              </button>
+            </div>
+          ) : null}
         </div>
 
-        {runningExperiment && runningUnit ? (
+        {!state.device.connected ? (
+          <DeviceOnboarding
+            selectedCount={state.selectedExperimentIds.length}
+            os={state.device.os}
+            downloaded={state.device.downloaded}
+            pairingCode={state.device.pairingCode}
+            onOs={setDeviceOs}
+            onDownload={downloadRunner}
+            onPair={beginPairing}
+            onConnect={connectDevice}
+          />
+        ) : runningExperiment && runningUnit ? (
           <div className="runner-grid">
             <div className="runner-main">
               <p className="eyebrow">{effectivelyPaused ? pauseReason : 'Running'}</p>
@@ -287,8 +332,7 @@ export function CruncherPortal() {
           </div>
         ) : (
           <p className="empty">
-            No experiment is selected. Choose research above and the runner will pick up a
-            work unit.
+            Device connected. Choose research above and the runner will pick up a work unit.
           </p>
         )}
       </section>
@@ -401,6 +445,96 @@ export function CruncherPortal() {
           </table>
         </div>
       </section>
+    </div>
+  )
+}
+
+function DeviceOnboarding({
+  selectedCount,
+  os,
+  downloaded,
+  pairingCode,
+  onOs,
+  onDownload,
+  onPair,
+  onConnect,
+}: {
+  selectedCount: number
+  os: DeviceOs | null
+  downloaded: boolean
+  pairingCode: string | null
+  onOs: (os: DeviceOs) => void
+  onDownload: () => void
+  onPair: () => void
+  onConnect: () => void
+}) {
+  const selectedOs = OS_OPTIONS.find((item) => item.id === os) ?? null
+
+  return (
+    <div className="onboarding">
+      <p className="onboarding-status">
+        No device connected — install the runner app to start earning
+      </p>
+      <p>
+        Choosing a cause only saves the research this device will run. Nothing is computed
+        in this browser. The Phase 1 demo below is simulated: no real installer is
+        downloaded.
+      </p>
+      <p className="fine">
+        {selectedCount === 0
+          ? 'No research queued yet. You can choose causes above before or after connecting.'
+          : `${selectedCount} research ${selectedCount === 1 ? 'choice is' : 'choices are'} queued and will start after this device connects.`}
+      </p>
+
+      <ol className="onboarding-steps">
+        <li>
+          <strong>Choose your system</strong>
+          <div className="chip-row">
+            {OS_OPTIONS.map((option) => (
+              <button
+                key={option.id}
+                type="button"
+                className={os === option.id ? 'chip active' : 'chip'}
+                onClick={() => onOs(option.id)}
+              >
+                {option.label}
+              </button>
+            ))}
+          </div>
+        </li>
+        <li>
+          <strong>Download Runner App</strong>
+          <p className="fine">
+            {selectedOs
+              ? `Simulated package: ${selectedOs.file}`
+              : 'Select Windows, macOS, or Linux first.'}
+          </p>
+          <button type="button" className="btn primary" onClick={onDownload} disabled={!os}>
+            {downloaded ? 'Runner app downloaded (simulated)' : 'Download Runner App'}
+          </button>
+        </li>
+        <li>
+          <strong>Pair / Connect Device</strong>
+          <p className="fine">
+            Pairing proves this machine belongs to you. The code below is simulated for the
+            Phase 1 demo.
+          </p>
+          {!pairingCode ? (
+            <button type="button" className="btn primary" onClick={onPair} disabled={!downloaded}>
+              Pair / Connect Device
+            </button>
+          ) : (
+            <div className="pair-box">
+              <p>
+                Simulated pairing code: <code>{pairingCode}</code>
+              </p>
+              <button type="button" className="btn primary" onClick={onConnect}>
+                Confirm pairing and connect
+              </button>
+            </div>
+          )}
+        </li>
+      </ol>
     </div>
   )
 }
