@@ -7,10 +7,62 @@ const { hashResult } = require("./canonical");
 const { hardwareProfile } = require("./hardware");
 const { detectSandbox, startJob, readProgress } = require("./sandbox");
 const { EXPERIMENT, defaultQueue, inputFor, presetName } = require("./workunits");
+const { detectGpus, primaryGpu } = require("./gpu");
+const { normalizePreference, selectComputeLane, isGpuLane, cpuLane } = require("./lanes");
 
 const POSTED_USD_PER_HOUR = 0.2;
 const CRUNCHER_SHARE = 0.85;
 const CREDIT_USD = 0.001;
+const WEBGPU_TTL_MS = 4000;
+
+class BrowserHandle {
+  constructor() {
+    this.mode = "webgpu";
+    this.pid = null;
+    this.containerName = null;
+    this.logs = [];
+    this.paused = false;
+    this.progress = {
+      completedSteps: 0,
+      totalSteps: 0,
+      percent: 0,
+      paused: false,
+    };
+    this._done = new Promise((resolve) => {
+      this._resolve = resolve;
+    });
+    this.exitCode = null;
+  }
+
+  appendLog(line) {
+    this.logs.push({ t: Date.now(), line: String(line) });
+    if (this.logs.length > 400) this.logs.shift();
+  }
+
+  pause() {
+    this.paused = true;
+    this.progress.paused = true;
+  }
+
+  resume() {
+    this.paused = false;
+    this.progress.paused = false;
+  }
+
+  stop() {
+    this.finish(1, null);
+  }
+
+  wait() {
+    return this._done;
+  }
+
+  finish(code, output) {
+    if (this.exitCode != null) return;
+    this.exitCode = code;
+    this._resolve({ code, timedOut: false, output, logs: this.logs });
+  }
+}
 
 class Coordinator {
   constructor(options) {
@@ -21,11 +73,15 @@ class Coordinator {
     this.statePath = path.join(this.dataDir, "state.json");
     this.hardware = hardwareProfile();
     this.sandbox = detectSandbox();
+    this.gpus = detectGpus();
+    this.gpu = primaryGpu(this.gpus);
     this.limits = {
       cpus: Number(process.env.PBD_CPUS || 1),
       memoryMb: Number(process.env.PBD_MEMORY_MB || 512),
       pidsLimit: Number(process.env.PBD_PIDS || 64),
     };
+    this.preference = normalizePreference(process.env.PBD_COMPUTE_LANE || "auto");
+    this.webgpu = { available: false, adapterName: null, lastSeen: 0 };
     this.paused = false;
     this.running = false;
     this.active = null;
@@ -37,6 +93,7 @@ class Coordinator {
         coordinator: "local-pilot",
         experimentId: EXPERIMENT.id,
         sandbox: this.sandbox.mode,
+        gpuName: this.gpu && this.gpu.name,
       });
       for (const unit of this.units) {
         this.ledger.append("unit_queued", {
@@ -45,6 +102,26 @@ class Coordinator {
         });
       }
     }
+    this._gpuTimer = setInterval(() => this.refreshGpu(), 1500);
+    if (this._gpuTimer.unref) this._gpuTimer.unref();
+  }
+
+  refreshGpu() {
+    this.gpus = detectGpus();
+    this.gpu = primaryGpu(this.gpus);
+  }
+
+  webgpuReady() {
+    return Boolean(this.webgpu.available && Date.now() - this.webgpu.lastSeen < WEBGPU_TTL_MS);
+  }
+
+  laneState() {
+    return selectComputeLane({
+      preference: this.preference,
+      dockerAvailable: Boolean(this.sandbox.docker),
+      dockerGpuAvailable: Boolean(this.sandbox.dockerGpu),
+      webgpuAvailable: this.webgpuReady(),
+    });
   }
 
   loadOrSeed() {
@@ -52,6 +129,7 @@ class Coordinator {
       const state = JSON.parse(fs.readFileSync(this.statePath, "utf8"));
       this.units = state.units || [];
       this.limits = { ...this.limits, ...(state.limits || {}) };
+      if (state.preference) this.preference = normalizePreference(state.preference);
       for (const unit of this.units) {
         if (unit.status === "assigned") unit.status = "queued";
         if (unit.status === "verifying") unit.status = "unverified";
@@ -66,7 +144,11 @@ class Coordinator {
   save() {
     fs.writeFileSync(
       this.statePath,
-      JSON.stringify({ units: this.units, limits: this.limits }, null, 2)
+      JSON.stringify(
+        { units: this.units, limits: this.limits, preference: this.preference },
+        null,
+        2
+      )
     );
   }
 
@@ -104,9 +186,11 @@ class Coordinator {
     if (this.running || this.paused) return;
     const assignment = this.nextAssignment();
     if (!assignment) return;
+    const lane = this.laneFor(assignment.role);
+    if (!lane) return;
     this.running = true;
     try {
-      await this.execute(assignment);
+      await this.execute(assignment, lane);
     } finally {
       this.running = false;
       this.active = null;
@@ -114,48 +198,92 @@ class Coordinator {
     }
   }
 
-  async execute(assignment) {
+  laneFor(role) {
+    if (role === "verify") {
+      return cpuLane(Boolean(this.sandbox.docker));
+    }
+    const selected = this.laneState();
+    return selected.lane;
+  }
+
+  async execute(assignment, computeLane) {
     const { unit, role, clientId } = assignment;
     const startedAt = Date.now();
     unit.status = role === "verify" ? "verifying" : "assigned";
+    const gpuName = isGpuLane(computeLane)
+      ? (this.gpu && this.gpu.name) || this.webgpu.adapterName || null
+      : null;
     this.ledger.append("unit_assigned", {
       unitId: unit.unitId,
       role,
       clientId,
       sandbox: this.sandbox.mode,
+      computeLane,
+      gpuName,
     });
     this.save();
 
-    const scratchDir = path.join(
-      this.scratchRoot,
-      unit.unitId + "-" + role + "-" + startedAt
-    );
     const timeoutMs = Math.max(unit.timeoutMs, 15000);
-    const { handle, sandbox } = startJob({
-      scratchDir,
-      input: inputFor(unit),
-      sandbox: this.sandbox,
-      limits: { ...this.limits, timeoutMs },
-    });
-    this.sandbox = sandbox.mode ? sandbox : this.sandbox;
+    let handle;
+    if (computeLane === "webgpu") {
+      handle = new BrowserHandle();
+      handle.appendLog("waiting for dashboard WebGPU worker");
+      handle._timeout = setTimeout(() => {
+        handle.appendLog("webgpu worker timeout");
+        handle.finish(1, null);
+      }, timeoutMs);
+    } else {
+      const scratchDir = path.join(
+        this.scratchRoot,
+        unit.unitId + "-" + role + "-" + startedAt
+      );
+      const started = startJob({
+        scratchDir,
+        input: inputFor(unit),
+        sandbox: this.sandbox,
+        limits: { ...this.limits, timeoutMs },
+        computeLane,
+        dataDir: this.dataDir,
+      });
+      handle = started.handle;
+      this.sandbox = started.sandbox.mode ? started.sandbox : this.sandbox;
+      if (handle.mode === "docker") computeLane = "docker-cpu";
+      if (handle.mode === "local") computeLane = "local-cpu";
+      if (handle.mode === "docker-gpu") computeLane = "docker-gpu";
+      this.active = this.active || {};
+      this.active.scratchDir = scratchDir;
+    }
+
     this.active = {
       unitId: unit.unitId,
       experimentName: unit.experimentName,
       role,
       clientId,
+      computeLane,
+      gpuName,
       pid: handle.pid,
       containerName: handle.containerName,
-      scratchDir,
+      scratchDir: this.active && this.active.scratchDir,
       startedAt,
       pausedAccumMs: 0,
-      pauseStartedAt: null,
+      pauseStartedAt: this.paused ? Date.now() : null,
       handle,
+      input: inputFor(unit),
     };
+    if (this.paused) handle.pause();
     this.pushLog(
-      "Assigned " + unit.unitId + " (" + role + ") pid=" + handle.pid + " mode=" + handle.mode
+      "Assigned " +
+        unit.unitId +
+        " (" +
+        role +
+        ") lane=" +
+        computeLane +
+        " pid=" +
+        handle.pid
     );
 
     const result = await handle.wait();
+    if (handle._timeout) clearTimeout(handle._timeout);
     const elapsedMs = this.activeElapsed();
     const output = result.output;
     const computedHash = output ? hashResult(output) : null;
@@ -168,6 +296,8 @@ class Coordinator {
       elapsedMs,
       pid: handle.pid,
       sandbox: handle.mode,
+      computeLane,
+      gpuName,
       sha256: computedHash,
       claimedSha256: claimed || null,
       hashOk,
@@ -186,11 +316,15 @@ class Coordinator {
         clientId,
         status: "rejected",
         sha256: computedHash,
+        computeLane,
+        gpuName,
         exitCode: result.code,
       });
       this.ledger.append("unit_quarantined", {
         unitId: unit.unitId,
         reason: result.timedOut ? "timeout" : "hash_or_exit_failure",
+        computeLane,
+        gpuName,
       });
       this.pushLog(unit.unitId + " quarantined after " + role);
       return;
@@ -203,6 +337,8 @@ class Coordinator {
       status: "unverified",
       sha256: computedHash,
       elapsedMs,
+      computeLane,
+      gpuName,
     });
 
     if (role === "compute") {
@@ -219,6 +355,8 @@ class Coordinator {
         unitId: unit.unitId,
         computeSha256: unit.compute && unit.compute.sha256,
         verifySha256: computedHash,
+        computeLane: unit.compute && unit.compute.computeLane,
+        verifyLane: computeLane,
       });
       this.ledger.append("unit_quarantined", {
         unitId: unit.unitId,
@@ -235,6 +373,9 @@ class Coordinator {
       sha256: computedHash,
       computeClient: unit.compute.clientId,
       verifyClient: clientId,
+      computeLane: unit.compute.computeLane,
+      verifyLane: computeLane,
+      gpuName: unit.compute.gpuName,
     });
 
     for (const pass of [unit.compute, unit.verify]) {
@@ -248,6 +389,8 @@ class Coordinator {
         researcherUsd: pay.researcherUsd,
         platformUsd: pay.platformUsd,
         sha256: computedHash,
+        computeLane: pass.computeLane,
+        gpuName: pass.gpuName,
         simulated: true,
         phase: 1,
       });
@@ -271,6 +414,7 @@ class Coordinator {
       this.ledger.append("runner_paused", {
         unitId: this.active.unitId,
         pid: this.active.pid,
+        computeLane: this.active.computeLane,
       });
     }
     this.pushLog("Paused");
@@ -287,6 +431,7 @@ class Coordinator {
       this.ledger.append("runner_resumed", {
         unitId: this.active.unitId,
         pid: this.active.pid,
+        computeLane: this.active.computeLane,
       });
     }
     this.pushLog("Resumed");
@@ -297,6 +442,72 @@ class Coordinator {
     if (next.memoryMb != null) this.limits.memoryMb = Math.max(64, Number(next.memoryMb));
     this.save();
     this.ledger.append("limits_updated", { ...this.limits });
+  }
+
+  setPreference(preference) {
+    this.preference = normalizePreference(preference);
+    this.save();
+    this.ledger.append("compute_lane_updated", {
+      preference: this.preference,
+      lane: this.laneState().lane,
+    });
+  }
+
+  noteWebgpu(info) {
+    this.webgpu = {
+      available: Boolean(info && info.available),
+      adapterName: (info && info.adapterName) || null,
+      lastSeen: Date.now(),
+    };
+  }
+
+  workUnitPayload(unitId) {
+    const unit = this.unitById(unitId);
+    if (!unit) return null;
+    return {
+      unitId: unit.unitId,
+      status: unit.status,
+      role: this.active && this.active.unitId === unitId ? this.active.role : null,
+      computeLane: this.active && this.active.unitId === unitId ? this.active.computeLane : null,
+      paused: this.paused,
+      input: inputFor(unit),
+    };
+  }
+
+  updateWebgpuProgress(unitId, progress) {
+    if (!this.active || this.active.unitId !== unitId || this.active.computeLane !== "webgpu") {
+      return false;
+    }
+    this.active.handle.progress = {
+      completedSteps: Number(progress.completedSteps || 0),
+      totalSteps: Number(progress.totalSteps || 0),
+      percent: Number(progress.percent || 0),
+      paused: this.paused,
+    };
+    this.active.handle.appendLog(
+      JSON.stringify({
+        event: "progress",
+        completedSteps: this.active.handle.progress.completedSteps,
+        totalSteps: this.active.handle.progress.totalSteps,
+        percent: this.active.handle.progress.percent,
+      })
+    );
+    return true;
+  }
+
+  submitWebgpuResult(unitId, body) {
+    if (!this.active || this.active.unitId !== unitId || this.active.computeLane !== "webgpu") {
+      return { ok: false, error: "no active webgpu unit" };
+    }
+    if (body.role && body.role !== this.active.role) {
+      return { ok: false, error: "role mismatch" };
+    }
+    if (body.gpuName) this.active.gpuName = body.gpuName;
+    this.active.handle.appendLog(
+      JSON.stringify({ event: "done", sha256: body.output && body.output.sha256, lane: "webgpu" })
+    );
+    this.active.handle.finish(0, body.output || null);
+    return { ok: true };
   }
 
   pushLog(line) {
@@ -324,15 +535,31 @@ class Coordinator {
   }
 
   status() {
-    const progress = this.active ? readProgress(this.active.scratchDir) : null;
-    const handleLogs = this.active && this.active.handle ? this.active.handle.logs : [];
+    const handle = this.active && this.active.handle;
+    const progress =
+      handle && handle.progress
+        ? handle.progress
+        : this.active && this.active.scratchDir
+          ? readProgress(this.active.scratchDir)
+          : null;
+    const handleLogs = handle ? handle.logs : [];
+    const lane = this.laneState();
     return {
       experiment: EXPERIMENT,
       hardware: this.hardware,
+      gpu: this.gpu,
+      gpus: this.gpus,
       sandbox: this.sandbox,
       limits: this.limits,
       paused: this.paused,
       preset: presetName(),
+      computeLane: {
+        preference: this.preference,
+        active: this.active ? this.active.computeLane : lane.lane,
+        selected: lane,
+        webgpu: this.webgpuReady(),
+        dockerGpu: Boolean(this.sandbox.dockerGpu),
+      },
       balances: this.balances(),
       active: this.active
         ? {
@@ -340,7 +567,9 @@ class Coordinator {
             experimentName: this.active.experimentName,
             role: this.active.role,
             clientId: this.active.clientId,
-            pid: this.active.handle.pid || this.active.pid,
+            computeLane: this.active.computeLane,
+            gpuName: this.active.gpuName,
+            pid: (handle && handle.pid) || this.active.pid,
             containerName: this.active.containerName,
             elapsedMs: this.activeElapsed(),
             paused: this.paused,

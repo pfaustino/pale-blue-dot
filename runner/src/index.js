@@ -73,6 +73,43 @@ const server = http.createServer(async (req, res) => {
       coordinator.setLimits(body);
       return send(res, 200, coordinator.status());
     }
+    if (req.method === "POST" && url.pathname === "/api/compute-lane") {
+      const body = await readBody(req);
+      coordinator.setPreference(body.preference || body.lane);
+      return send(res, 200, coordinator.status());
+    }
+    if (req.method === "POST" && url.pathname === "/api/webgpu/hello") {
+      const body = await readBody(req);
+      coordinator.noteWebgpu(body);
+      return send(res, 200, { ok: true, webgpu: coordinator.webgpuReady() });
+    }
+    if (req.method === "GET" && url.pathname === "/api/work-units/next") {
+      const active = coordinator.active;
+      if (!active || active.computeLane !== "webgpu") {
+        return send(res, 200, { unit: null });
+      }
+      return send(res, 200, { unit: coordinator.workUnitPayload(active.unitId) });
+    }
+    const workUnitMatch = url.pathname.match(/^\/api\/work-units\/([^/]+)(?:\/(progress|result))?$/);
+    if (workUnitMatch) {
+      const unitId = decodeURIComponent(workUnitMatch[1]);
+      const action = workUnitMatch[2];
+      if (req.method === "GET" && !action) {
+        const payload = coordinator.workUnitPayload(unitId);
+        if (!payload) return send(res, 404, { error: "unknown unit" });
+        return send(res, 200, payload);
+      }
+      if (req.method === "POST" && action === "progress") {
+        const body = await readBody(req);
+        const ok = coordinator.updateWebgpuProgress(unitId, body);
+        return send(res, ok ? 200 : 409, { ok });
+      }
+      if (req.method === "POST" && action === "result") {
+        const body = await readBody(req);
+        const result = coordinator.submitWebgpuResult(unitId, body);
+        return send(res, result.ok ? 200 : 409, result);
+      }
+    }
     if (req.method === "GET" && url.pathname === "/api/ledger") {
       return send(res, 200, coordinator.ledger.toJSON());
     }

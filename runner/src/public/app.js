@@ -43,6 +43,14 @@ document.getElementById("limitsForm").addEventListener("submit", async (ev) => {
   await refresh();
 });
 
+document.getElementById("laneForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  await post("/api/compute-lane", {
+    preference: document.getElementById("laneSelect").value,
+  });
+  await refresh();
+});
+
 function render(status) {
   const hw = status.hardware;
   kv(document.getElementById("hardware"), [
@@ -53,6 +61,22 @@ function render(status) {
     ["Arch", hw.arch],
     ["Node", hw.node],
   ]);
+
+  const gpu = status.gpu || {};
+  const lane = status.computeLane || {};
+  kv(document.getElementById("gpu"), [
+    ["Model", gpu.name || (status.computeLane && status.computeLane.webgpu ? "WebGPU adapter" : "No GPU detected")],
+    ["VRAM", gpu.vramTotalMb != null ? gpu.vramTotalMb + " MB" + (gpu.vramUsedMb != null ? " (" + gpu.vramUsedMb + " MB used)" : "") : "—"],
+    ["Utilization", gpu.utilizationGpu != null ? gpu.utilizationGpu + "%" : "—"],
+    ["Temperature", gpu.temperatureC != null ? gpu.temperatureC + " °C" : "—"],
+    ["Active lane", (status.active && status.active.computeLane) || lane.active || "—"],
+    ["Preference", lane.preference || "auto"],
+    ["Lane status", (lane.selected && lane.selected.reason) || "—"],
+  ]);
+  const laneReason = document.getElementById("laneReason");
+  laneReason.textContent = (lane.selected && lane.selected.reason) || "";
+  const laneSelect = document.getElementById("laneSelect");
+  if (document.activeElement !== laneSelect && lane.preference) laneSelect.value = lane.preference;
 
   kv(document.getElementById("sandbox"), [
     ["Mode", status.sandbox.mode === "docker" ? "Docker --network=none" : "Local Process"],
@@ -91,6 +115,10 @@ function render(status) {
     liveState.textContent = status.paused ? "paused" : "idle";
     liveState.className = "pill" + (status.paused ? " pause" : "");
     activeEmpty.classList.remove("hidden");
+    activeEmpty.textContent =
+      lane.selected && lane.selected.waiting
+        ? lane.selected.reason
+        : "Waiting for the coordinator to assign a unit.";
     activeBody.classList.add("hidden");
   } else {
     const a = status.active;
@@ -105,6 +133,8 @@ function render(status) {
       ["Elapsed", fmtMs(a.elapsedMs)],
       ["PID", a.pid],
       ["Container", a.containerName || "—"],
+      ["Lane", a.computeLane || "—"],
+      ["GPU", a.gpuName || "—"],
     ]);
     const pct = a.progress && a.progress.percent != null ? a.progress.percent : 0;
     document.getElementById("progressBar").style.width = pct + "%";
@@ -159,7 +189,25 @@ async function refresh() {
   const res = await fetch("/api/status");
   const status = await res.json();
   render(status);
+  return status;
 }
 
-refresh();
-setInterval(refresh, 400);
+async function boot() {
+  if (window.PBDWebGPU) {
+    try {
+      await window.PBDWebGPU.initWebGPU();
+    } catch (err) {
+      console.warn("WebGPU init failed", err);
+    }
+    await window.PBDWebGPU.hello();
+    setInterval(() => window.PBDWebGPU.hello(), 1500);
+    setInterval(async () => {
+      const status = await refresh();
+      await window.PBDWebGPU.pump(() => Promise.resolve(status));
+    }, 300);
+  }
+  await refresh();
+  setInterval(refresh, 400);
+}
+
+boot();

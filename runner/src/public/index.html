@@ -31,6 +31,21 @@
         <dl id="hardware" class="kv"></dl>
       </article>
       <article class="card">
+        <h2>GPU compute lane</h2>
+        <dl id="gpu" class="kv"></dl>
+        <form id="laneForm" class="limits">
+          <label>Compute Lane
+            <select id="laneSelect">
+              <option value="auto">Auto (GPU preferred)</option>
+              <option value="gpu">GPU Only</option>
+              <option value="cpu">CPU Only</option>
+            </select>
+          </label>
+          <button class="btn" type="submit">Apply lane</button>
+        </form>
+        <p class="hint">Auto uses Docker GPU when NVIDIA passthrough works, otherwise the dashboard WebGPU shader. CPU Only keeps the existing CPU runner.</p>
+      </article>
+      <article class="card">
         <h2>Sandbox and limits</h2>
         <dl id="sandbox" class="kv"></dl>
         <form id="limitsForm" class="limits">
@@ -53,6 +68,7 @@
         <span id="liveState" class="pill">idle</span>
       </div>
       <div id="activeEmpty" class="empty">Waiting for the coordinator to assign a unit.</div>
+      <p id="laneReason" class="hint"></p>
       <div id="activeBody" class="hidden">
         <dl id="activeMeta" class="kv wide"></dl>
         <div class="bar"><div id="progressBar"></div></div>
@@ -99,6 +115,7 @@
       </div>
     </section>
 
+    <script src="/webgpu-runner.js"></script>
     <script src="/app.js"></script>
   </body>
 </html>

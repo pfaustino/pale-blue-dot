@@ -30,7 +30,14 @@ async function waitFor(fn, timeoutMs, label) {
 function startServer(env) {
   const child = spawn(process.execPath, ["src/index.js"], {
     cwd: ROOT,
-    env: { ...process.env, ...env, PBD_NO_OPEN: "1", PBD_FORCE_LOCAL: "1" },
+    env: {
+      ...process.env,
+      ...env,
+      PBD_NO_OPEN: "1",
+      PBD_FORCE_LOCAL: "1",
+      PBD_SKIP_DOCKER_GPU: "1",
+      PBD_COMPUTE_LANE: env.PBD_COMPUTE_LANE || "cpu",
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   let stdout = "";

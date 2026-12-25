@@ -5,7 +5,10 @@ const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 
 const WORKLOAD_SRC = path.join(__dirname, "..", "workload", "heat-diffusion.js");
+const CUDA_SRC = path.join(__dirname, "..", "workload", "heat-diffusion.cu");
 const DOCKER_IMAGE = process.env.PBD_DOCKER_IMAGE || "node:22-alpine";
+const CUDA_RUNTIME_IMAGE = process.env.PBD_CUDA_IMAGE || "nvidia/cuda:12.4.1-base-ubuntu22.04";
+const CUDA_DEVEL_IMAGE = process.env.PBD_CUDA_DEVEL_IMAGE || "nvidia/cuda:12.4.1-devel-ubuntu22.04";
 
 function dockerAvailable() {
   const probe = spawnSync("docker", ["info"], {
@@ -16,12 +19,34 @@ function dockerAvailable() {
   return probe.status === 0;
 }
 
+function detectDockerGpu() {
+  if (process.env.PBD_FORCE_LOCAL === "1" || process.env.PBD_SKIP_DOCKER_GPU === "1") {
+    return false;
+  }
+  if (!dockerAvailable()) return false;
+  if (process.env.PBD_PROBE_DOCKER_GPU !== "1") {
+    const smi = spawnSync("nvidia-smi", ["-L"], {
+      encoding: "utf8",
+      timeout: 4000,
+      windowsHide: true,
+    });
+    if (smi.status !== 0) return false;
+  }
+  const probe = spawnSync(
+    "docker",
+    ["run", "--rm", "--gpus", "all", "--network=none", CUDA_RUNTIME_IMAGE, "nvidia-smi", "-L"],
+    { encoding: "utf8", timeout: 20000, windowsHide: true }
+  );
+  return probe.status === 0;
+}
+
 function detectSandbox() {
   if (process.env.PBD_FORCE_LOCAL === "1") {
     return {
       mode: "local",
       label: "Local Process Mode (install Docker for full container isolation)",
       docker: false,
+      dockerGpu: false,
       reason: "forced local mode",
     };
   }
@@ -30,6 +55,7 @@ function detectSandbox() {
       mode: "docker",
       label: "Docker --network=none",
       docker: true,
+      dockerGpu: detectDockerGpu(),
       image: DOCKER_IMAGE,
     };
   }
@@ -37,6 +63,7 @@ function detectSandbox() {
     mode: "local",
     label: "Local Process Mode (install Docker for full container isolation)",
     docker: false,
+    dockerGpu: false,
     reason: "Docker is not installed or not running",
   };
 }
@@ -170,7 +197,7 @@ class JobHandle {
   pause() {
     this.paused = true;
     writeControl(this.scratchDir, { paused: true });
-    if (this.mode === "docker" && this.containerName) {
+    if ((this.mode === "docker" || this.mode === "docker-gpu") && this.containerName) {
       spawnSync("docker", ["pause", this.containerName], { windowsHide: true });
     } else {
       pausePid(this.pid);
@@ -180,7 +207,7 @@ class JobHandle {
   resume() {
     this.paused = false;
     writeControl(this.scratchDir, { paused: false });
-    if (this.mode === "docker" && this.containerName) {
+    if ((this.mode === "docker" || this.mode === "docker-gpu") && this.containerName) {
       spawnSync("docker", ["unpause", this.containerName], { windowsHide: true });
     } else {
       resumePid(this.pid);
@@ -190,7 +217,7 @@ class JobHandle {
   stop() {
     writeControl(this.scratchDir, { stop: true, paused: false });
     if (this.paused) this.resume();
-    if (this.mode === "docker" && this.containerName) {
+    if ((this.mode === "docker" || this.mode === "docker-gpu") && this.containerName) {
       spawnSync("docker", ["rm", "-f", this.containerName], { windowsHide: true });
     } else if (this.child) {
       try {
@@ -333,9 +360,149 @@ function runDocker(scratchDir, limits, image) {
   return handle;
 }
 
-function startJob({ scratchDir, input, sandbox, limits }) {
+function ensureCudaBinary(dataDir) {
+  const bin = path.join(dataDir, "heat-cuda");
+  if (fs.existsSync(bin)) return bin;
+  if (!ensureDockerImage(CUDA_DEVEL_IMAGE)) return null;
+  fs.mkdirSync(dataDir, { recursive: true });
+  const compile = spawnSync(
+    "docker",
+    [
+      "run",
+      "--rm",
+      "-v",
+      path.dirname(CUDA_SRC) + ":/src:ro",
+      "-v",
+      dataDir + ":/out",
+      CUDA_DEVEL_IMAGE,
+      "nvcc",
+      "-O2",
+      "/src/heat-diffusion.cu",
+      "-o",
+      "/out/heat-cuda",
+    ],
+    { encoding: "utf8", timeout: 180000, windowsHide: true }
+  );
+  return compile.status === 0 && fs.existsSync(bin) ? bin : null;
+}
+
+function packGpuStdin(input, makeGrid) {
+  const n = input.gridSize | 0;
+  const header = Buffer.alloc(12);
+  header.writeInt32LE(n, 0);
+  header.writeInt32LE(input.iterations | 0, 4);
+  header.writeInt32LE(input.sweep.length, 8);
+  const chunks = [header];
+  for (let s = 0; s < input.sweep.length; s++) {
+    const diff = Buffer.alloc(4);
+    diff.writeInt32LE(input.sweep[s].diffusivityMilli | 0, 0);
+    const grid = makeGrid(n, (input.seed + s * 9973) >>> 0, input.hotspots || []);
+    chunks.push(diff, Buffer.from(grid.buffer, grid.byteOffset, grid.byteLength));
+  }
+  return Buffer.concat(chunks);
+}
+
+function runDockerGpu(scratchDir, limits, dataDir, input) {
+  const { makeGrid, outputFromFields } = require("../workload/heat-kernel");
+  const bin = ensureCudaBinary(dataDir);
+  if (!bin || !ensureDockerImage(CUDA_RUNTIME_IMAGE)) {
+    return null;
+  }
+  fs.copyFileSync(bin, path.join(scratchDir, "heat-cuda"));
+  try {
+    fs.chmodSync(path.join(scratchDir, "heat-cuda"), 0o755);
+  } catch {
+    /* windows */
+  }
+  const containerName = "pbd-gpu-" + path.basename(scratchDir).replace(/[^a-zA-Z0-9_.-]/g, "");
+  spawnSync("docker", ["rm", "-f", containerName], { windowsHide: true });
+  const args = [
+    "run",
+    "--rm",
+    "-i",
+    "--name",
+    containerName,
+    "--gpus",
+    "all",
+    "--network=none",
+    "--read-only",
+    "--memory=" + String(limits.memoryMb) + "m",
+    "--memory-swap=" + String(limits.memoryMb) + "m",
+    "--pids-limit=" + String(limits.pidsLimit),
+    "--tmpfs",
+    "/tmp:rw,noexec,nosuid,size=32m",
+    "-v",
+    scratchDir + ":/scratch:rw",
+    "-w",
+    "/scratch",
+    CUDA_RUNTIME_IMAGE,
+    "/scratch/heat-cuda",
+  ];
+  const child = spawn("docker", args, {
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  const handle = new JobHandle({
+    mode: "docker-gpu",
+    scratchDir,
+    pid: child.pid,
+    child,
+    containerName,
+  });
+  attachStdio(handle, child.stderr);
+  const stdoutChunks = [];
+  child.stdout.on("data", (chunk) => stdoutChunks.push(chunk));
+  child.stdin.end(packGpuStdin(input, makeGrid));
+  handle._timeout = setTimeout(() => {
+    handle.timedOut = true;
+    handle.appendLog("wall-clock timeout; killing GPU container");
+    handle.stop();
+  }, limits.timeoutMs);
+  child.on("exit", (code) => {
+    if (code === 0) {
+      try {
+        const raw = Buffer.concat(stdoutChunks);
+        const n = input.gridSize | 0;
+        const count = n * n;
+        const fields = [];
+        for (let s = 0; s < input.sweep.length; s++) {
+          const start = s * count * 4;
+          const slice = raw.subarray(start, start + count * 4);
+          const grid = new Int32Array(slice.buffer, slice.byteOffset, count);
+          fields.push(new Int32Array(grid));
+        }
+        const output = outputFromFields(input, fields);
+        fs.writeFileSync(path.join(scratchDir, "output.json"), JSON.stringify(output));
+        handle.appendLog(JSON.stringify({ event: "done", sha256: output.sha256, lane: "docker-gpu" }));
+      } catch (err) {
+        handle.appendLog("gpu output assemble failed: " + err.message);
+        handle.finish(1);
+        return;
+      }
+    }
+    handle.finish(code == null ? 1 : code);
+  });
+  setTimeout(() => {
+    const inspect = spawnSync(
+      "docker",
+      ["inspect", "-f", "{{.State.Pid}}", containerName],
+      { encoding: "utf8", windowsHide: true }
+    );
+    if (inspect.status === 0) {
+      const pid = Number(String(inspect.stdout).trim());
+      if (pid) handle.pid = pid;
+    }
+  }, 300);
+  return handle;
+}
+
+function startJob({ scratchDir, input, sandbox, limits, computeLane, dataDir }) {
   prepareScratch(scratchDir, input);
-  if (sandbox.mode === "docker") {
+  if (computeLane === "docker-gpu") {
+    const gpuHandle = runDockerGpu(scratchDir, limits, dataDir || path.dirname(scratchDir), input);
+    if (gpuHandle) return { handle: gpuHandle, sandbox };
+  }
+  if (sandbox.mode === "docker" || computeLane === "docker-cpu") {
     if (!ensureDockerImage(sandbox.image || DOCKER_IMAGE)) {
       const local = detectSandbox();
       local.mode = "local";
@@ -351,9 +518,11 @@ function startJob({ scratchDir, input, sandbox, limits }) {
 
 module.exports = {
   detectSandbox,
+  detectDockerGpu,
   startJob,
   readProgress,
   readOutput,
   writeControl,
   DOCKER_IMAGE,
+  CUDA_RUNTIME_IMAGE,
 };

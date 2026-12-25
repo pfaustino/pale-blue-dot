@@ -80,6 +80,8 @@ class Ledger {
       "sha256",
       "credits",
       "usd",
+      "computeLane",
+      "gpuName",
       "hash",
       "prevHash",
     ];
@@ -95,6 +97,8 @@ class Ledger {
         p.sha256 || "",
         p.credits != null ? p.credits : "",
         p.usd != null ? p.usd : "",
+        p.computeLane || "",
+        p.gpuName || "",
         entry.hash,
         entry.prevHash,
       ].map(csvEscape);

@@ -30,11 +30,14 @@ No `npm install` is required. The runner uses only the Node.js standard library.
 ## What you should see
 
 1. Hardware profile for this computer (OS, CPU, cores, RAM).
-2. Sandbox mode:
+2. GPU model, VRAM, live utilization and temperature when the machine exposes them.
+3. Compute Lane: **Auto (GPU preferred)**, **GPU Only**, or **CPU Only**.
+4. Sandbox mode:
    - **Docker `--network=none`** when Docker is installed and running.
    - **Local Process Mode (install Docker for full container isolation)** otherwise.
-3. A live 2D heat-diffusion parameter sweep using real CPU time (demo units are
-   about 10–20 seconds each on a typical laptop).
+5. A live 2D heat-diffusion parameter sweep. Auto uses a GPU lane when one is
+   available: Docker GPU (`docker-gpu`) or the dashboard WebGPU shader (`webgpu`).
+   Chrome or Edge on Windows can light up the GPU with no CUDA toolkit.
 4. Instant **Pause** / **Resume**. Pause freezes the worker immediately.
 5. After the first pass, the same unit is recomputed. Matching hashes mark it
    `verified` and grant simulated Phase 1 credits with a dollar equivalent.
@@ -54,6 +57,18 @@ The container cannot reach the network. Results come back through the runner.
 
 If Docker is missing, the same workload still runs as a bounded child process so
 you can watch real crunching, pause/resume, and hash verification immediately.
+
+## GPU lanes
+
+- `docker-gpu`: `docker run --gpus all --network=none --read-only` with memory
+  and PID limits, when NVIDIA container passthrough works.
+- `webgpu`: a WGSL compute shader in the dashboard. The page fetches
+  `/api/work-units/...`, runs the same integer heat stencil on the GPU, and
+  posts the result plus SHA-256 back to the coordinator.
+- `docker-cpu` / `local-cpu`: the original CPU runner.
+
+GPU and CPU lanes use the same fixed-point milli-unit update, so duplicate
+verification can compare a GPU result with a CPU reference hash.
 
 ## Workload duration
 
