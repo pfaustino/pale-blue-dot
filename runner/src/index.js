@@ -5,6 +5,7 @@ const http = require("http");
 const path = require("path");
 const { spawn } = require("child_process");
 const { Coordinator } = require("./coordinator");
+const { acquireLock } = require("./lock");
 
 const PORT = Number(process.env.PBD_PORT || 4180);
 const HOST = process.env.PBD_HOST || "127.0.0.1";
@@ -12,7 +13,23 @@ const DATA_DIR = process.env.PBD_DATA_DIR || path.join(__dirname, "..", "data");
 const PUBLIC_DIR = path.join(__dirname, "public");
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
-const coordinator = new Coordinator({ dataDir: DATA_DIR });
+
+let lock;
+try {
+  lock = acquireLock(DATA_DIR, { port: PORT });
+} catch (err) {
+  console.error(err && err.message ? err.message : String(err));
+  process.exit(1);
+}
+
+let coordinator;
+try {
+  coordinator = new Coordinator({ dataDir: DATA_DIR, recoverCorrupt: true });
+} catch (err) {
+  if (lock) lock.release();
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+}
 
 function send(res, status, body, headers) {
   const payload = typeof body === "string" || Buffer.isBuffer(body) ? body : JSON.stringify(body);
@@ -174,6 +191,9 @@ server.listen(PORT, HOST, () => {
   console.log("Dashboard: " + url);
   console.log("Sandbox:   " + coordinator.sandbox.label);
   console.log("Data:      " + DATA_DIR);
+  if (coordinator.recoveryNotice) {
+    console.log(coordinator.recoveryNotice.message);
+  }
   openBrowser(url);
 });
 
@@ -190,13 +210,19 @@ async function loop() {
 
 loop();
 
+function releaseLock() {
+  if (lock) lock.release();
+}
+
 function shutdown() {
   if (coordinator.active && coordinator.active.handle) {
     coordinator.active.handle.stop();
   }
+  releaseLock();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 1000);
 }
 
 process.on("SIGINT", shutdown);
 process.on("SIGTERM", shutdown);
+process.on("exit", releaseLock);

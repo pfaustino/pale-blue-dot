@@ -141,8 +141,15 @@ function render(status) {
     ["Cruncher share", Math.round(status.balances.cruncherShare * 100) + "%"],
   ]);
 
+  const notices = [];
   if (status.sandbox.mode !== "docker") {
-    banner.textContent = "Local Process Mode (install Docker for full container isolation)";
+    notices.push("Local Process Mode (install Docker for full container isolation)");
+  }
+  if (status.recoveryNotice && status.recoveryNotice.message) {
+    notices.push(status.recoveryNotice.message);
+  }
+  if (notices.length) {
+    banner.textContent = notices.join(" ");
     banner.classList.remove("hidden");
   } else {
     banner.classList.add("hidden");

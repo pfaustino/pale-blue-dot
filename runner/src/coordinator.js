@@ -69,8 +69,12 @@ class Coordinator {
     this.dataDir = options.dataDir;
     this.scratchRoot = path.join(this.dataDir, "scratch");
     fs.mkdirSync(this.scratchRoot, { recursive: true });
-    this.ledger = new Ledger(path.join(this.dataDir, "ledger.jsonl"));
+    this.recoverCorrupt = Boolean(options.recoverCorrupt);
+    this.recoveryNotice = null;
+    this.logs = [];
+    this.ledgerPath = path.join(this.dataDir, "ledger.jsonl");
     this.statePath = path.join(this.dataDir, "state.json");
+    this.ledger = this.openLedger();
     this.hardware = hardwareProfile();
     this.sandbox = detectSandbox();
     this.gpus = detectGpus();
@@ -87,7 +91,6 @@ class Coordinator {
     this.running = false;
     this.active = null;
     this.units = [];
-    this.logs = [];
     this.loadOrSeed();
     if (this.ledger.entries.length === 0) {
       this.ledger.append("ledger_opened", {
@@ -96,6 +99,12 @@ class Coordinator {
         sandbox: this.sandbox.mode,
         gpuName: this.gpu && this.gpu.name,
       });
+      if (this.recoveryNotice) {
+        this.ledger.append("ledger_recovered", {
+          backup: this.recoveryNotice.backup,
+          reason: this.recoveryNotice.reason,
+        });
+      }
       for (const unit of this.units) {
         this.ledger.append("unit_queued", {
           unitId: unit.unitId,
@@ -125,20 +134,61 @@ class Coordinator {
     });
   }
 
+  openLedger() {
+    try {
+      return new Ledger(this.ledgerPath);
+    } catch (err) {
+      if (!this.recoverCorrupt) throw err;
+      return this.recoverLedger(err);
+    }
+  }
+
+  recoverLedger(err) {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const backupName = "ledger.corrupt-" + stamp + ".jsonl";
+    const backupPath = path.join(this.dataDir, backupName);
+    if (fs.existsSync(this.ledgerPath)) {
+      fs.renameSync(this.ledgerPath, backupPath);
+    }
+    if (fs.existsSync(this.statePath)) {
+      fs.renameSync(this.statePath, path.join(this.dataDir, "state.corrupt-" + stamp + ".json"));
+    }
+    this.recoveryNotice = {
+      backup: backupName,
+      reason: err && err.message ? err.message : String(err),
+      message:
+        "Previous ledger failed validation and was backed up as " +
+        backupName +
+        ". A fresh ledger was started.",
+    };
+    this.pushLog(this.recoveryNotice.message);
+    return new Ledger(this.ledgerPath);
+  }
+
   loadOrSeed() {
     if (fs.existsSync(this.statePath)) {
-      const state = JSON.parse(fs.readFileSync(this.statePath, "utf8"));
-      this.units = state.units || [];
-      this.limits = { ...this.limits, ...(state.limits || {}) };
-      if (state.preference) this.preference = normalizePreference(state.preference);
-      if (typeof state.continuous === "boolean") this.continuous = state.continuous;
-      if (process.env.PBD_CONTINUOUS === "0") this.continuous = false;
-      if (process.env.PBD_CONTINUOUS === "1") this.continuous = true;
-      for (const unit of this.units) {
-        if (unit.status === "assigned") unit.status = "queued";
-        if (unit.status === "verifying") unit.status = "unverified";
+      let state;
+      try {
+        state = JSON.parse(fs.readFileSync(this.statePath, "utf8"));
+      } catch (err) {
+        if (!this.recoverCorrupt) throw err;
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        fs.renameSync(this.statePath, path.join(this.dataDir, "state.corrupt-" + stamp + ".json"));
+        state = null;
       }
-      return;
+      if (state) {
+        this.units = state.units || [];
+        this.limits = { ...this.limits, ...(state.limits || {}) };
+        if (state.preference) this.preference = normalizePreference(state.preference);
+        if (typeof state.continuous === "boolean") this.continuous = state.continuous;
+        if (process.env.PBD_CONTINUOUS === "0") this.continuous = false;
+        if (process.env.PBD_CONTINUOUS === "1") this.continuous = true;
+        for (const unit of this.units) {
+          if (unit.status === "assigned") unit.status = "queued";
+          if (unit.status === "verifying") unit.status = "unverified";
+        }
+        return;
+      }
     }
     const count = Number(process.env.PBD_QUEUE || (presetName() === "test" ? 1 : 3));
     this.units = defaultQueue(count);
@@ -146,8 +196,9 @@ class Coordinator {
   }
 
   save() {
+    const tmp = this.statePath + ".tmp";
     fs.writeFileSync(
-      this.statePath,
+      tmp,
       JSON.stringify(
         {
           units: this.units,
@@ -159,6 +210,7 @@ class Coordinator {
         2
       )
     );
+    fs.renameSync(tmp, this.statePath);
   }
 
   unitById(id) {
@@ -639,6 +691,7 @@ class Coordinator {
       ledgerLength: this.ledger.entries.length,
       ledgerTip: this.ledger.lastHash(),
       coordinatorLogs: this.logs.slice(-40),
+      recoveryNotice: this.recoveryNotice,
     };
   }
 }
