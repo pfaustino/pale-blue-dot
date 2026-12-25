@@ -1,0 +1,13 @@
+# Desired Phase 1 sandbox policy for a container job.
+# Stock docker_wrapper 25 does not read these keys. They document the
+# flags a Pale Blue Dot wrapper must pass to the container engine.
+# See BOINC-VERDICT.md.
+
+network = "none"
+memory = "256m"
+cpus = 1.0
+pids_limit = 64
+read_only_root = true
+scratch_mount = "/scratch"
+wall_clock_seconds = 3600
+gpu = false

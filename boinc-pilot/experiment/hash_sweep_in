@@ -1,0 +1,26 @@
+<input_template>
+    <file_info>
+    </file_info>
+    <file_info>
+    </file_info>
+    <workunit>
+        <file_ref>
+            <open_name>job.xml</open_name>
+            <copy_file/>
+        </file_ref>
+        <file_ref>
+            <open_name>in</open_name>
+            <copy_file/>
+        </file_ref>
+        <rsc_fpops_est>1000000000</rsc_fpops_est>
+        <rsc_fpops_bound>100000000000</rsc_fpops_bound>
+        <rsc_memory_bound>64000000</rsc_memory_bound>
+        <rsc_disk_bound>10000000</rsc_disk_bound>
+        <delay_bound>3600</delay_bound>
+        <min_quorum>2</min_quorum>
+        <target_nresults>2</target_nresults>
+        <max_error_results>4</max_error_results>
+        <max_total_results>6</max_total_results>
+        <max_success_results>4</max_success_results>
+    </workunit>
+</input_template>

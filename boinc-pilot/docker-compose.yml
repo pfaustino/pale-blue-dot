@@ -1,0 +1,106 @@
+services:
+  mariadb:
+    image: mariadb:11.4
+    environment:
+      MARIADB_DATABASE: pbd
+      MARIADB_USER: boinc
+      MARIADB_PASSWORD: boinc-pilot-db
+      MARIADB_ROOT_PASSWORD: boinc-pilot-root
+    volumes:
+      - mariadb:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    networks:
+      - pbd
+
+  boinc-server:
+    build:
+      context: .
+      dockerfile: server/Dockerfile
+    hostname: boinc.local
+    environment:
+      URL_BASE: http://boinc.local
+      DB_HOST: mariadb
+      DB_USER: boinc
+      DB_PASSWD: boinc-pilot-db
+      DB_NAME: pbd
+      PROJECT: pbd
+    ports:
+      - "${BOINC_HOST_PORT:-8080}:80"
+    volumes:
+      - project:/home/boincadm/projects
+    depends_on:
+      mariadb:
+        condition: service_healthy
+    shm_size: 64mb
+    networks:
+      pbd:
+        aliases:
+          - boinc.local
+
+  cruncher-a:
+    build:
+      context: .
+      dockerfile: cruncher/Dockerfile
+    hostname: cruncher-a
+    environment:
+      PROJECT_URL: http://boinc.local/pbd/
+      CRUNCHER_EMAIL: cruncher@palebluedot.local
+      CRUNCHER_PASSWORD: pilot-cruncher
+      CRUNCHER_NAME: pbd-cruncher
+    depends_on:
+      - boinc-server
+    networks:
+      - pbd
+    profiles:
+      - smoke
+
+  cruncher-b:
+    build:
+      context: .
+      dockerfile: cruncher/Dockerfile
+    hostname: cruncher-b
+    environment:
+      PROJECT_URL: http://boinc.local/pbd/
+      CRUNCHER_EMAIL: cruncher@palebluedot.local
+      CRUNCHER_PASSWORD: pilot-cruncher
+      CRUNCHER_NAME: pbd-cruncher
+    depends_on:
+      - boinc-server
+    networks:
+      - pbd
+    profiles:
+      - smoke
+
+  gateway:
+    build:
+      context: .
+      dockerfile: gateway/Dockerfile
+    environment:
+      PYTHONUNBUFFERED: "1"
+    depends_on:
+      - boinc-server
+    networks:
+      - pbd
+    profiles:
+      - smoke
+    command:
+      - --url
+      - http://boinc.local/pbd/
+      - --email
+      - submitter@palebluedot.local
+      - --password
+      - pilot-submitter
+      - --timeout
+      - "300"
+
+volumes:
+  mariadb:
+  project:
+
+networks:
+  pbd:
+    name: pbd-boinc
