@@ -80,10 +80,72 @@ function zipStore(files) {
   return Buffer.concat([...chunks, centralBuf, end]);
 }
 
+function withOffline(flag, fn) {
+  const prev = process.env.PBD_OFFLINE;
+  if (flag) process.env.PBD_OFFLINE = "1";
+  else delete process.env.PBD_OFFLINE;
+  try {
+    return fn();
+  } finally {
+    if (prev == null) delete process.env.PBD_OFFLINE;
+    else process.env.PBD_OFFLINE = prev;
+  }
+}
+
+function buildProject() {
+  const catalog = require("./catalog");
+  const { RESEARCH_CAUSES, CAUSE_ALIASES } = require("./causes");
+  const recordsPath = path.join(ROOT, "..", "runner", "fixtures", "epilepsy", "RECORDS");
+  const recordsText = fs.existsSync(recordsPath) ? fs.readFileSync(recordsPath, "utf8") : "";
+  const catalogs = {};
+  for (const cause of RESEARCH_CAUSES) {
+    const liveRecords = cause.records ? recordsText : "";
+    catalogs[cause.id] = {
+      maxTier: catalog.maxTier(cause.id),
+      tiers: {
+        1: {
+          label: withOffline(false, () => catalog.tierLabel(cause.id, 1)),
+          slices: withOffline(false, () => catalog.slicesFor(cause.id)),
+          offlineSlices: withOffline(true, () => catalog.slicesFor(cause.id)),
+        },
+        2: {
+          label: withOffline(false, () => catalog.tierLabel(cause.id, 2)),
+          slices: withOffline(false, () => catalog.expansionSlices(cause.id, 2, liveRecords)),
+          offlineSlices: withOffline(true, () => catalog.expansionSlices(cause.id, 2, "")),
+          records: cause.records || null,
+        },
+      },
+    };
+  }
+  const shaderPath = path.join(ROOT, "shaders", "heat-diffusion.wgsl");
+  const shaderBytes = fs.readFileSync(shaderPath);
+  return {
+    project: "pale-blue-dot",
+    defaultCause: RESEARCH_CAUSES[0].id,
+    rolloverOrder: RESEARCH_CAUSES.map((cause) => cause.id),
+    aliases: CAUSE_ALIASES,
+    causes: RESEARCH_CAUSES,
+    catalogs,
+    shaders: [
+      {
+        id: "heat-diffusion",
+        file: "shaders/heat-diffusion.wgsl",
+        sha256: crypto.createHash("sha256").update(shaderBytes).digest("hex"),
+        entryPoint: "main",
+        contract: "storage-compute",
+      },
+    ],
+    defaultShader: "heat-diffusion",
+  };
+}
+
 function pack(outDir) {
+  const project = buildProject();
   const files = [];
   collectFiles(path.join(ROOT, "workloads"), "workloads", files);
   collectFiles(path.join(ROOT, "lib"), "lib", files);
+  collectFiles(path.join(ROOT, "shaders"), "shaders", files);
+  files.push({ name: "project.json", data: Buffer.from(JSON.stringify(project)) });
   const zip = zipStore(files);
   fs.mkdirSync(outDir, { recursive: true });
   const bundlePath = path.join(outDir, BUNDLE_NAME);
@@ -96,6 +158,11 @@ function pack(outDir) {
     bytes: zip.length,
     entry: "workloads/run-unit.js",
     downloadPath: "/api/boinc/download/" + BUNDLE_NAME,
+    defaultCause: project.defaultCause,
+    rolloverOrder: project.rolloverOrder,
+    causes: project.causes,
+    shaders: project.shaders,
+    defaultShader: project.defaultShader,
   };
   fs.writeFileSync(path.join(outDir, "boinc-manifest.json"), JSON.stringify(manifest, null, 2));
   return { bundlePath, manifest, sha256 };

@@ -8,6 +8,9 @@ const path = require("path");
 const { runCause } = require("../../boinc-server/workloads");
 const { hashResult } = require("../src/canonical");
 const { sliceAt, catalogSize } = require("../src/catalog");
+const { loadProjectForTests } = require("./load-project");
+
+loadProjectForTests();
 
 process.env.PBD_OFFLINE = "1";
 

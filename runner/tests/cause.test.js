@@ -6,7 +6,11 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
-const { RESEARCH_CAUSES, makeUnit, PRESETS, normalizeCause } = require("../src/workunits");
+const workunits = require("../src/workunits");
+const { makeUnit, PRESETS, normalizeCause } = workunits;
+const { loadProjectForTests } = require("./load-project");
+
+loadProjectForTests();
 
 const ROOT = path.join(__dirname, "..");
 
@@ -26,6 +30,7 @@ async function waitFor(fn, timeoutMs, label) {
 
 describe("research cause catalog", () => {
   it("defines the seven canonical causes with distinct seed offsets", () => {
+    const RESEARCH_CAUSES = workunits.RESEARCH_CAUSES;
     assert.equal(RESEARCH_CAUSES.length, 7);
     const ids = RESEARCH_CAUSES.map((c) => c.id);
     assert.deepEqual(ids, [

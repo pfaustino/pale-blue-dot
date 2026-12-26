@@ -119,15 +119,10 @@ document.getElementById("laneForm").addEventListener("submit", async (ev) => {
   await refresh();
 });
 
-const CAUSE_COLORS = {
-  "lung-cancer": "#ff4f8b",
-  parkinsons: "#8b6cff",
-  alzheimers: "#2ec8ff",
-  epilepsy: "#ffb020",
-  "climate-oceans": "#1fe0a8",
-  "antimicrobial-resistance": "#ff7a3d",
-  "clean-energy": "#b6f04a",
-};
+function causeColor(status, causeId) {
+  const cause = (status.researchCauses || []).find((item) => item.id === causeId);
+  return (cause && cause.accent) || "#4f9cc7";
+}
 
 function sliceState(unit) {
   if (!unit) return "idle";
@@ -148,7 +143,10 @@ function unitForSlice(units, causeId, sliceId) {
 }
 
 function renderProgress(status) {
-  document.body.dataset.cause = status.researchCause || "lung-cancer";
+  document.body.dataset.cause = status.researchCause || "";
+  const activeCause = (status.researchCauses || []).find((cause) => cause.id === status.researchCause);
+  if (activeCause && activeCause.accent) document.body.style.setProperty("--cause", activeCause.accent);
+  if (activeCause && activeCause.accent2) document.body.style.setProperty("--cause-2", activeCause.accent2);
   const catalogs = status.catalogs || [];
   const activeCatalog = catalogs.find((c) => c.id === status.researchCause) || { size: 0, slices: [], cause: "Research" };
   const causeUnits = (status.units || []).filter((u) => u.researchCause === status.researchCause);
@@ -158,7 +156,7 @@ function renderProgress(status) {
   }).length;
   const total = activeCatalog.size || 0;
   const pct = total ? Math.round((verified / total) * 1000) / 10 : 0;
-  const noun = status.researchCause === "epilepsy" ? "recordings" : "slices";
+  const noun = (activeCause && activeCause.noun) || "slices";
   document.getElementById("heroTitle").textContent = (activeCatalog.cause || "Research") + " progress";
   document.getElementById("heroMeta").textContent =
     (status.catalogTier || activeCatalog.tierLabel || "Tier 1") + " · " +
@@ -180,7 +178,7 @@ function renderProgress(status) {
       }).length;
       if (!done && catalog.id !== status.researchCause && !(status.causeCursors && status.causeCursors[catalog.id])) return "";
       const share = catalog.size ? (done / catalog.size) * 100 : 0;
-      const color = CAUSE_COLORS[catalog.id] || "#4f9cc7";
+      const color = causeColor(status, catalog.id);
       return (
         "<div class='cause-bar'><span>" + catalog.cause + "</span>" +
         "<div class='track'><div class='fill' style='width:" + share + "%;background:" + color + "'></div></div>" +
@@ -217,7 +215,7 @@ function renderProgress(status) {
   const bars = recent.map((u, i) => {
     const h = Math.max(4, Math.round((u.compute.elapsedMs / maxMs) * 88));
     const x = 12 + i * 26;
-    const color = CAUSE_COLORS[u.researchCause] || "#4f9cc7";
+    const color = causeColor(status, u.researchCause);
     return "<rect x='" + x + "' y='" + (104 - h) + "' width='18' height='" + h + "' rx='3' fill='" + color + "'><title>" +
       u.unitId + " · " + fmtDuration(u.compute.elapsedMs) + "</title></rect>";
   }).join("");
@@ -278,7 +276,7 @@ function render(status) {
   if (document.activeElement !== causeSelect && status.researchCause) causeSelect.value = status.researchCause;
   if (document.activeElement !== causeSelectBanner && status.researchCause) causeSelectBanner.value = status.researchCause;
   const currentCause = (status.researchCauses || []).find((c) => c.id === status.researchCause) || {};
-  const missionLead = currentCause.missionLead || "Finding a cure for";
+  const missionLead = currentCause.missionLead || "";
   const missionName = currentCause.missionName || currentCause.cause || "Research";
   document.getElementById("researchLead").textContent = missionLead;
   document.getElementById("researchCauseName").textContent = missionName;

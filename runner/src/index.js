@@ -116,6 +116,12 @@ const server = http.createServer(async (req, res) => {
     if (req.method === "GET" && url.pathname === "/api/status") {
       return send(res, 200, coordinator.status());
     }
+    const shaderMatch = url.pathname.match(/^\/api\/boinc\/shaders\/([^/]+)$/);
+    if (req.method === "GET" && shaderMatch) {
+      const shader = coordinator.readShader(decodeURIComponent(shaderMatch[1]));
+      if (!shader) return send(res, 404, { error: "shader not found" });
+      return send(res, 200, shader.source, { "Content-Type": "text/plain; charset=utf-8" });
+    }
     if (req.method === "POST" && url.pathname === "/api/pause") {
       coordinator.pause();
       return send(res, 200, coordinator.status());

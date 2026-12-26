@@ -126,6 +126,7 @@ module.exports = {
   DEFAULT_MANIFEST_URL,
   WAITING,
   ensureWorkloadBundle,
+  extractWorkloadBundle: extractZip,
   requestWork,
   reportResult,
   manifestUrl,

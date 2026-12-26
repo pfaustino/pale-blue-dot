@@ -10,115 +10,27 @@ const EXPERIMENT = {
   deterministic: true,
 };
 
-const RESEARCH_CAUSES = [
-  {
-    id: "lung-cancer",
-    cause: "Lung Cancer",
-    missionLead: "Finding a cure for",
-    missionName: "Lung Cancer",
-    studyTitle: "EGFR rigid docking of ChEMBL compounds (PDB 1M17)",
-    dataset: "RCSB PDB 1M17 · ChEMBL_37 · PubChem",
-    license: "CC0 / CC BY-SA 3.0",
-    lab: "Phase 1 Pilot",
-    seedOffset: 0,
-  },
-  {
-    id: "parkinsons",
-    cause: "Parkinson's",
-    missionLead: "Finding a cure for",
-    missionName: "Parkinson's",
-    studyTitle: "Gait dynamics and voice biomarkers",
-    dataset: "PhysioNet gaitpdb · UCI 174",
-    license: "ODC-BY 1.0 / CC BY 4.0",
-    lab: "Phase 1 Pilot",
-    seedOffset: 100000,
-  },
-  {
-    id: "alzheimers",
-    cause: "Alzheimer's",
-    missionLead: "Finding a cure for",
-    missionName: "Alzheimer's",
-    studyTitle: "Resting EEG spectral slowing (OpenNeuro ds004504)",
-    dataset: "OpenNeuro ds004504",
-    license: "CC0",
-    lab: "Phase 1 Pilot",
-    seedOffset: 500000,
-  },
-  {
-    id: "epilepsy",
-    cause: "Epilepsy",
-    missionLead: "Finding a cure for",
-    missionName: "Epilepsy",
-    studyTitle: "CHB-MIT scalp EEG seizure detection",
-    dataset: "PhysioNet CHB-MIT",
-    license: "ODC-BY 1.0",
-    lab: "Phase 1 Pilot",
-    seedOffset: 600000,
-  },
-  {
-    id: "climate-oceans",
-    cause: "Climate & Oceans",
-    missionLead: "Protecting",
-    missionName: "Earth's Oceans & Climate",
-    studyTitle: "NOAA buoy SST trends and marine heatwaves",
-    dataset: "NOAA NDBC historical stdmet",
-    license: "US Government work, public domain",
-    lab: "Phase 1 Pilot",
-    seedOffset: 200000,
-  },
-  {
-    id: "antimicrobial-resistance",
-    cause: "Antimicrobial Resistance",
-    missionLead: "Stopping",
-    missionName: "Drug-Resistant Superbugs",
-    missionContext: "Antimicrobial Resistance",
-    studyTitle: "A. baumannii CO-ADD similarity screen",
-    dataset: "ChEMBL CHEMBL4296188",
-    license: "CC BY-SA 3.0",
-    lab: "Phase 1 Pilot",
-    seedOffset: 300000,
-  },
-  {
-    id: "clean-energy",
-    cause: "Clean Energy Materials",
-    missionLead: "Unlocking",
-    missionName: "Next-Gen Clean Energy",
-    studyTitle: "JARVIS-DFT battery and photovoltaic screen",
-    dataset: "NIST JARVIS-DFT jdft_3d-12-12-2022",
-    license: "NIST / US Government work, public domain",
-    lab: "Phase 1 Pilot",
-    seedOffset: 400000,
-  },
-];
+const project = require("./project");
 
-const DEFAULT_CAUSE_ID = "lung-cancer";
+function researchCauses() {
+  return project.causes();
+}
 
-const CAUSE_ALIASES = {
-  lung: "lung-cancer",
-  "lung-cancer": "lung-cancer",
-  "lung cancer": "lung-cancer",
-  parkinson: "parkinsons",
-  parkinsons: "parkinsons",
-  "parkinson's": "parkinsons",
-  alzheimer: "alzheimers",
-  alzheimers: "alzheimers",
-  "alzheimer's": "alzheimers",
-  epilepsy: "epilepsy",
-  climate: "climate-oceans",
-  "climate-oceans": "climate-oceans",
-  "climate & oceans": "climate-oceans",
-  oceans: "climate-oceans",
-  amr: "antimicrobial-resistance",
-  "antimicrobial-resistance": "antimicrobial-resistance",
-  "antimicrobial resistance": "antimicrobial-resistance",
-  "clean-energy": "clean-energy",
-  "clean energy": "clean-energy",
-  "clean energy materials": "clean-energy",
-};
+function defaultCauseId() {
+  return project.defaultCauseId();
+}
 
 function causeById(id) {
   const normalized = normalizeCause(id);
-  return RESEARCH_CAUSES.find((c) => c.id === normalized) || RESEARCH_CAUSES[0];
+  return project.causeById(normalized) || {
+    id: normalized || "research",
+    cause: "Research",
+    studyTitle: "Research",
+    dataset: "",
+    license: "",
+    lab: "Phase 1 Pilot",
+    seedOffset: 0,
+  };
 }
 
 function normalizeCause(id) {
@@ -126,11 +38,12 @@ function normalizeCause(id) {
     .trim()
     .toLowerCase()
     .replace(/[_]+/g, "-");
-  if (CAUSE_ALIASES[raw]) return CAUSE_ALIASES[raw];
+  const aliases = project.aliases();
+  if (aliases[raw]) return aliases[raw];
   const compact = raw.replace(/['’]/g, "");
-  if (CAUSE_ALIASES[compact]) return CAUSE_ALIASES[compact];
-  const found = RESEARCH_CAUSES.find((c) => c.id === raw);
-  return found ? found.id : DEFAULT_CAUSE_ID;
+  if (aliases[compact]) return aliases[compact];
+  const found = researchCauses().find((c) => c.id === raw);
+  return found ? found.id : defaultCauseId();
 }
 
 function causeFields(causeId) {
@@ -144,7 +57,7 @@ function causeFields(causeId) {
 }
 
 function decorateUnit(unit) {
-  const fields = causeFields(normalizeCause(unit.researchCause || DEFAULT_CAUSE_ID));
+  const fields = causeFields(normalizeCause(unit.researchCause || defaultCauseId()));
   return { ...unit, ...fields };
 }
 
@@ -180,7 +93,7 @@ function presetName() {
 
 function makeUnit(index, preset, causeId) {
   const unitId = "wu-" + String(index).padStart(4, "0");
-  const cause = causeById(causeId || DEFAULT_CAUSE_ID);
+  const cause = causeById(causeId || defaultCauseId());
   return {
     unitId,
     experimentId: cause.id,
@@ -217,6 +130,7 @@ function inputFor(unit) {
     slice: unit.slice || null,
     gridSize: unit.gridSize,
     iterations: unit.iterations,
+    shaderId: (project.currentProject() && project.currentProject().defaultShader) || null,
   };
 }
 
@@ -246,13 +160,19 @@ function makeFreshUnits(units, count, causeId) {
 
 module.exports = {
   EXPERIMENT,
-  RESEARCH_CAUSES,
-  DEFAULT_CAUSE_ID,
+  get RESEARCH_CAUSES() {
+    return researchCauses();
+  },
+  get DEFAULT_CAUSE_ID() {
+    return defaultCauseId();
+  },
   PRESETS,
   presetName,
   causeById,
   normalizeCause,
-  CAUSE_ALIASES,
+  get CAUSE_ALIASES() {
+    return project.aliases();
+  },
   causeFields,
   decorateUnit,
   makeUnit,

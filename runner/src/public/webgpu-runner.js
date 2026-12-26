@@ -107,19 +107,8 @@
     const info = adapter.info || {};
     state.adapterName = info.device || info.description || info.vendor || "WebGPU adapter";
     state.device = await adapter.requestDevice();
-    state.shader = await fetch("/heat-diffusion.wgsl").then((r) => r.text());
-    const module = state.device.createShaderModule({ code: state.shader });
-    if (module.getCompilationInfo) {
-      const info = await module.getCompilationInfo();
-      const errors = (info.messages || []).filter((m) => m.type === "error");
-      if (errors.length) {
-        throw new Error(errors.map((m) => m.message).join("; "));
-      }
-    }
-    state.pipeline = state.device.createComputePipeline({
-      layout: "auto",
-      compute: { module, entryPoint: "main" },
-    });
+    state.pipeline = null;
+    state.shaderId = null;
     state.device.lost.then((lost) => {
       state.available = false;
       state.lastError = "WebGPU device lost: " + (lost && lost.message ? lost.message : "unknown");
@@ -139,7 +128,72 @@
     });
   }
 
+  async function loadShader(shaderId) {
+    const id = shaderId || "heat-diffusion";
+    if (state.pipeline && state.shaderId === id) return state.pipeline;
+    const response = await fetch("/api/boinc/shaders/" + encodeURIComponent(id));
+    if (!response.ok) throw new Error("BOINC shader " + id + " is not available");
+    const code = await response.text();
+    const module = state.device.createShaderModule({ code });
+    if (module.getCompilationInfo) {
+      const info = await module.getCompilationInfo();
+      const errors = (info.messages || []).filter((m) => m.type === "error");
+      if (errors.length) throw new Error(errors.map((m) => m.message).join("; "));
+    }
+    state.shaderId = id;
+    state.shader = code;
+    state.pipeline = state.device.createComputePipeline({
+      layout: "auto",
+      compute: { module, entryPoint: "main" },
+    });
+    return state.pipeline;
+  }
+
+  async function runCompute(spec) {
+    const device = state.device;
+    await loadShader(spec.shaderId);
+    const inputBytes = spec.input;
+    const outputSize = spec.outputBytes || inputBytes.byteLength;
+    const inputBuffer = device.createBuffer({
+      size: inputBytes.byteLength,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+    });
+    const outputBuffer = device.createBuffer({
+      size: outputSize,
+      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
+    });
+    device.queue.writeBuffer(inputBuffer, 0, inputBytes);
+    const bind = device.createBindGroup({
+      layout: state.pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: inputBuffer } },
+        { binding: 1, resource: { buffer: outputBuffer } },
+      ],
+    });
+    const encoder = device.createCommandEncoder();
+    const pass = encoder.beginComputePass();
+    pass.setPipeline(state.pipeline);
+    pass.setBindGroup(0, bind);
+    const dispatch = spec.dispatch || [1, 1, 1];
+    pass.dispatchWorkgroups(dispatch[0] || 1, dispatch[1] || 1, dispatch[2] || 1);
+    pass.end();
+    const read = device.createBuffer({
+      size: outputSize,
+      usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+    });
+    encoder.copyBufferToBuffer(outputBuffer, 0, read, 0, outputSize);
+    device.queue.submit([encoder.finish()]);
+    await read.mapAsync(GPUMapMode.READ);
+    const bytes = read.getMappedRange().slice(0);
+    read.unmap();
+    inputBuffer.destroy();
+    outputBuffer.destroy();
+    read.destroy();
+    return bytes;
+  }
+
   async function runSweep(input, hooks) {
+    await loadShader(input.shaderId);
     const n = input.gridSize | 0;
     const iterations = input.iterations | 0;
     const device = state.device;
@@ -268,6 +322,25 @@
       claimedId = status.active.unitId;
       const unitRes = await fetch("/api/work-units/" + claimedId);
       const unit = await unitRes.json();
+      if (unit.input && unit.input.webgpu) {
+        const bytes = await runCompute({
+          shaderId: unit.input.webgpu.shaderId || unit.input.shaderId,
+          input: Uint8Array.from(unit.input.webgpu.input || []),
+          outputBytes: unit.input.webgpu.outputBytes,
+          dispatch: unit.input.webgpu.dispatch,
+        });
+        await fetch("/api/work-units/" + claimedId + "/result", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            role: status.active.role,
+            computeLane: "webgpu",
+            gpuName: state.adapterName,
+            output: { shaderId: unit.input.webgpu.shaderId, bytes: Array.from(new Uint8Array(bytes)) },
+          }),
+        });
+        return;
+      }
       const totalSteps = (unit.input.iterations | 0) * unit.input.sweep.length;
       await postProgress(claimedId, {
         completedSteps: 0,
@@ -333,5 +406,7 @@
     hello,
     pump,
     runSweep,
+    runCompute,
+    loadShader,
   };
 })();

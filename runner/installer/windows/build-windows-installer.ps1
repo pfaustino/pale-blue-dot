@@ -58,9 +58,9 @@ foreach ($Path in $Forbidden) {
   if (Test-Path $Path) { throw "Installer stage must not contain research workloads: $Path" }
 }
 $Bundled = Get-ChildItem -Path $Stage -Recurse -File | Where-Object {
-  $_.FullName -match '[\\/](workload|src[\\/]workloads)[\\/]'
+  $_.FullName -match '[\\/](workload|src[\\/]workloads)[\\/]' -or $_.Extension -eq ".wgsl"
 }
-if ($Bundled) { throw "Installer stage contains research workload files." }
+if ($Bundled) { throw "Installer stage contains research workload or shader files." }
 
 $IsccCandidates = @(
   "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",

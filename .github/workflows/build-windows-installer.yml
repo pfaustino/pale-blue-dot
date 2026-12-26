@@ -35,8 +35,8 @@ jobs:
           $stage = "runner/installer/windows/stage"
           if (Test-Path "$stage/workload") { throw "PaleBlueDot-Setup.exe stage contains workload/" }
           if (Test-Path "$stage/src/workloads") { throw "PaleBlueDot-Setup.exe stage contains src/workloads/" }
-          $hits = Get-ChildItem -Path $stage -Recurse -File | Where-Object { $_.FullName -match '[\\/](workload|src[\\/]workloads)[\\/]' }
-          if ($hits) { throw "PaleBlueDot-Setup.exe stage contains research workload files." }
+          $hits = Get-ChildItem -Path $stage -Recurse -File | Where-Object { $_.FullName -match '[\\/](workload|src[\\/]workloads)[\\/]' -or $_.Extension -eq ".wgsl" }
+          if ($hits) { throw "PaleBlueDot-Setup.exe stage contains research workload or shader files." }
           if (-not (Test-Path "dist/PaleBlueDot-Setup.exe")) { throw "PaleBlueDot-Setup.exe was not built." }
           if (-not (Test-Path "dist/boinc/boinc-manifest.json")) { throw "boinc-manifest.json was not packed." }
           if (-not (Test-Path "dist/boinc/pale-blue-dot-workloads.zip")) { throw "workload bundle was not packed." }

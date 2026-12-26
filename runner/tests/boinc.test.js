@@ -70,6 +70,68 @@ describe("BOINC workload distribution", () => {
     else process.env.PBD_OFFLINE = offline;
   });
 
+  it("loads a dynamically added cause and shader from the BOINC manifest", async () => {
+    const mockDir = fs.mkdtempSync(path.join(os.tmpdir(), "pbd-boinc-mock-"));
+    const packed = pack(mockDir);
+    const { extractWorkloadBundle } = require("../src/boinc");
+    const projectDir = path.join(mockDir, "extracted");
+    fs.mkdirSync(projectDir, { recursive: true });
+    extractWorkloadBundle(packed.bundlePath, projectDir);
+    const loaded = JSON.parse(fs.readFileSync(path.join(projectDir, "project.json"), "utf8"));
+    loaded.causes.push({
+      id: "rare-disease",
+      cause: "Rare Disease",
+      missionLead: "Finding a cure for",
+      missionName: "Rare Disease",
+      studyTitle: "Mock rare disease screen",
+      dataset: "mock",
+      license: "CC0",
+      lab: "Phase 1 Pilot",
+      seedOffset: 900000,
+      accent: "#ffffff",
+      accent2: "#dddddd",
+      noun: "slices",
+    });
+    loaded.rolloverOrder.push("rare-disease");
+    loaded.catalogs["rare-disease"] = {
+      maxTier: 1,
+      tiers: {
+        1: {
+          label: "Tier 1 · Mock rare disease",
+          slices: [{ index: 0, total: 1, id: "mock-1", label: "mock-1", progress: "Slice 1 of 1 · mock-1" }],
+          offlineSlices: [{ index: 0, total: 1, id: "mock-1", label: "mock-1", progress: "Slice 1 of 1 · mock-1" }],
+        },
+      },
+    };
+    const shaderSource = "@compute @workgroup_size(1) fn main() {}\n";
+    fs.mkdirSync(path.join(projectDir, "shaders"), { recursive: true });
+    fs.writeFileSync(path.join(projectDir, "shaders", "rare-disease.wgsl"), shaderSource);
+    loaded.shaders.push({
+      id: "rare-disease",
+      file: "shaders/rare-disease.wgsl",
+      sha256: require("crypto").createHash("sha256").update(shaderSource).digest("hex"),
+      entryPoint: "main",
+    });
+    fs.writeFileSync(path.join(projectDir, "project.json"), JSON.stringify(loaded));
+    const { loadProjectFile, causes, shaderById } = require("../src/project");
+    loadProjectFile(path.join(projectDir, "project.json"));
+    assert.equal(causes().some((cause) => cause.id === "rare-disease"), true);
+    assert.equal(shaderById("rare-disease").file, "shaders/rare-disease.wgsl");
+    const { slicesFor } = require("../src/catalog");
+    assert.equal(slicesFor("rare-disease")[0].id, "mock-1");
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pbd-boinc-dyn-"));
+    fs.mkdirSync(path.join(dataDir, "projects", "pale-blue-dot"), { recursive: true });
+    fs.cpSync(projectDir, path.join(dataDir, "projects", "pale-blue-dot"), { recursive: true });
+    process.env.PBD_OFFLINE = "1";
+    process.env.PBD_CONTINUOUS = "0";
+    process.env.PBD_QUEUE = "0";
+    const { Coordinator } = require("../src/coordinator");
+    const coordinator = new Coordinator({ dataDir, recoverCorrupt: true });
+    const shader = coordinator.readShader("rare-disease");
+    assert.equal(shader.source, shaderSource);
+    assert.equal(coordinator.status().researchCauses.some((cause) => cause.id === "rare-disease"), true);
+  });
+
   it("waits when the BOINC scheduling server is unreachable", async () => {
     const prevUrl = process.env.PBD_BOINC_SERVER_URL;
     const offline = process.env.PBD_OFFLINE;
@@ -86,7 +148,7 @@ describe("BOINC workload distribution", () => {
     const status = coordinator.status();
     assert.equal(status.boincWaiting, true);
     assert.equal(status.boincStatus, WAITING);
-    assert.equal(status.catalogComplete.epilepsy, false);
+    assert.notEqual(status.catalogComplete.epilepsy, true);
     assert.equal(coordinator.causeCursors.epilepsy || 0, cursorBefore);
     if (prevUrl == null) delete process.env.PBD_BOINC_SERVER_URL;
     else process.env.PBD_BOINC_SERVER_URL = prevUrl;

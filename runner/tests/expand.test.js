@@ -5,8 +5,12 @@ const assert = require("node:assert/strict");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { expansionSlices, slicesFor, EPILEPSY_FILES } = require("../src/catalog");
+const { expansionSlices, slicesFor } = require("../src/catalog");
+const { EPILEPSY_FILES } = require("../../boinc-server/catalog");
 const { Coordinator } = require("../src/coordinator");
+const { loadProjectForTests } = require("./load-project");
+
+loadProjectForTests();
 
 function makeCoordinator(extra) {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pbd-expand-"));

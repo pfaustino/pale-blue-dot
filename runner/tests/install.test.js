@@ -33,5 +33,8 @@ describe("installed runner paths and process launch", () => {
     const sandbox = fs.readFileSync(path.join(__dirname, "..", "src", "sandbox.js"), "utf8");
     assert.doesNotMatch(sandbox, /copyFileSync\(WORKLOAD_SRC/);
     assert.equal(fs.existsSync(path.join(__dirname, "..", "src", "workloads")), false);
+    assert.equal(fs.existsSync(path.join(__dirname, "..", "src", "catalog.js")) && fs.readFileSync(path.join(__dirname, "..", "src", "catalog.js"), "utf8").includes("chb01_03.edf"), false);
+    assert.equal(fs.existsSync(path.join(__dirname, "..", "src", "public", "heat-diffusion.wgsl")), false);
+    assert.match(build, /\.wgsl/);
   });
 });

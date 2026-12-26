@@ -7,10 +7,9 @@ const { hashResult } = require("./canonical");
 const { hardwareProfile } = require("./hardware");
 const { detectSandbox, startJob, readProgress } = require("./sandbox");
 const { ensureWorkloadBundle, requestWork, reportResult, WAITING } = require("./boinc");
+const workunits = require("./workunits");
 const {
   EXPERIMENT,
-  RESEARCH_CAUSES,
-  DEFAULT_CAUSE_ID,
   defaultQueue,
   inputFor,
   presetName,
@@ -18,9 +17,10 @@ const {
   normalizeCause,
   decorateUnit,
   causeById,
-} = require("./workunits");
+} = workunits;
 const { detectGpus, primaryGpu } = require("./gpu");
-const { sliceAt, catalogSize, slicesFor, expansionSlices, tierLabel, maxTier } = require("./catalog");
+const { sliceAt, catalogSize, slicesFor, expansionSlices, tierLabel, maxTier, recordsSpec } = require("./catalog");
+const { loadProjectFile } = require("./project");
 const { getDataset } = require("./datasets");
 const { normalizePreference, selectComputeLane, isGpuLane, cpuLane } = require("./lanes");
 
@@ -99,7 +99,7 @@ class Coordinator {
       pidsLimit: Number(process.env.PBD_PIDS || 64),
     };
     this.preference = normalizePreference(process.env.PBD_COMPUTE_LANE || "auto");
-    this.researchCause = normalizeCause(process.env.PBD_RESEARCH_CAUSE || DEFAULT_CAUSE_ID);
+    this.researchCause = process.env.PBD_RESEARCH_CAUSE || "";
     this.continuous = process.env.PBD_CONTINUOUS === "0" ? false : true;
     this.webgpu = { available: false, adapterName: null, lastSeen: 0 };
     this.paused = false;
@@ -113,6 +113,7 @@ class Coordinator {
     this.boincWaiting = false;
     this.boincError = null;
     this.workloadRunner = null;
+    this.bootstrapProjectSync();
     this.loadOrSeed();
     if (this.ledger.entries.length === 0) {
       this.ledger.append("ledger_opened", {
@@ -190,7 +191,38 @@ class Coordinator {
     return new Ledger(this.ledgerPath);
   }
 
+  bootstrapProjectSync() {
+    const cached = path.join(this.dataDir, "projects", "pale-blue-dot", "project.json");
+    if (fs.existsSync(cached)) {
+      loadProjectFile(cached);
+      this.projectDir = path.dirname(cached);
+      this.projectReady = true;
+      if (!this.researchCause) this.researchCause = normalizeCause(process.env.PBD_RESEARCH_CAUSE || workunits.DEFAULT_CAUSE_ID);
+      return;
+    }
+    if (process.env.PBD_OFFLINE === "1" && !process.env.PBD_BOINC_SERVER_URL) {
+      const packPath = path.join(__dirname, "..", "..", "boinc-server", "pack.js");
+      if (!fs.existsSync(packPath)) return;
+      const { pack } = require(packPath);
+      const packedDir = path.join(this.dataDir, "boinc-cache");
+      const packed = pack(packedDir);
+      const projectDir = path.join(this.dataDir, "projects", "pale-blue-dot");
+      fs.mkdirSync(projectDir, { recursive: true });
+      const { extractWorkloadBundle } = require("./boinc");
+      extractWorkloadBundle(packed.bundlePath, projectDir);
+      loadProjectFile(path.join(projectDir, "project.json"));
+      this.projectDir = projectDir;
+      this.workloadRunner = path.join(projectDir, "workloads", "run-unit.js");
+      this.projectReady = true;
+      if (!this.researchCause) this.researchCause = normalizeCause(process.env.PBD_RESEARCH_CAUSE || workunits.DEFAULT_CAUSE_ID);
+    }
+  }
+
   loadOrSeed() {
+    if (!require("./project").currentProject()) {
+      this.units = [];
+      return;
+    }
     if (fs.existsSync(this.statePath)) {
       let state;
       try {
@@ -232,7 +264,7 @@ class Coordinator {
   ensureSlices() {
     const seen = {};
     for (const unit of this.units) {
-      const cause = unit.researchCause || DEFAULT_CAUSE_ID;
+      const cause = unit.researchCause || workunits.DEFAULT_CAUSE_ID;
       if (unit.slice && unit.slice.id) {
         seen[cause] = Math.max(seen[cause] || 0, (unit.slice.index || 0) + 1);
         continue;
@@ -257,7 +289,7 @@ class Coordinator {
     const cause = causeId || this.researchCause;
     return new Set(
       this.units
-        .filter((unit) => (unit.researchCause || DEFAULT_CAUSE_ID) === cause && unit.status === "verified" && unit.slice && unit.slice.id && fs.existsSync(path.join(this.dataDir, "results", unit.unitId + ".json")))
+        .filter((unit) => (unit.researchCause || workunits.DEFAULT_CAUSE_ID) === cause && unit.status === "verified" && unit.slice && unit.slice.id && fs.existsSync(path.join(this.dataDir, "results", unit.unitId + ".json")))
         .map((unit) => unit.slice.id)
     );
   }
@@ -281,7 +313,7 @@ class Coordinator {
   hasOpenWork(causeId) {
     const cause = causeId || this.researchCause;
     return this.units.some((unit) => {
-      if ((unit.researchCause || DEFAULT_CAUSE_ID) !== cause) return false;
+      if ((unit.researchCause || workunits.DEFAULT_CAUSE_ID) !== cause) return false;
       return unit.status === "queued" || unit.status === "assigned" || unit.status === "unverified" || unit.status === "verifying";
     });
   }
@@ -297,7 +329,7 @@ class Coordinator {
     const catalog = this.activeSlices(cause);
     const used = new Set(
       this.units
-        .filter((unit) => (unit.researchCause || DEFAULT_CAUSE_ID) === cause && unit.slice && unit.slice.id)
+        .filter((unit) => (unit.researchCause || workunits.DEFAULT_CAUSE_ID) === cause && unit.slice && unit.slice.id)
         .map((unit) => unit.slice.id)
     );
     const slice = catalog.find((item) => !used.has(item.id));
@@ -320,7 +352,7 @@ class Coordinator {
     const now = Date.now();
     let changed = 0;
     for (const unit of this.units) {
-      if ((unit.researchCause || DEFAULT_CAUSE_ID) !== cause) continue;
+      if ((unit.researchCause || workunits.DEFAULT_CAUSE_ID) !== cause) continue;
       if (unit.status !== "quarantined") continue;
       const retries = Number(unit.retryCount || 0);
       if (retries >= 2) continue;
@@ -344,16 +376,16 @@ class Coordinator {
     return changed;
   }
 
-  async loadEpilepsyRecords() {
-    const fallback = path.join(__dirname, "..", "fixtures", "epilepsy", "RECORDS");
+  async loadCauseRecords(causeId, records) {
+    const fallback = path.join(__dirname, "..", "fixtures", records.fixture || "");
     try {
       const got = await getDataset({
         dataDir: this.dataDir,
-        causeId: "epilepsy",
-        fileName: "RECORDS",
-        url: "https://physionet.org/files/chbmit/1.0.0/RECORDS",
-        license: "ODC-BY 1.0",
-        source: "PhysioNet CHB-MIT",
+        causeId,
+        fileName: records.fileName,
+        url: records.url,
+        license: records.license,
+        source: records.source,
         offline: process.env.PBD_OFFLINE === "1",
         fixturePath: fallback,
       });
@@ -368,7 +400,8 @@ class Coordinator {
     const tier = Number(this.causeTiers[cause] || 1);
     if (tier >= maxTier(cause)) return false;
     let recordsText = "";
-    if (cause === "epilepsy") recordsText = await this.loadEpilepsyRecords();
+    const records = recordsSpec(cause);
+    if (records) recordsText = await this.loadCauseRecords(cause, records);
     const nextTier = tier + 1;
     const slices = expansionSlices(cause, nextTier, recordsText);
     if (!slices.length) return false;
@@ -387,10 +420,10 @@ class Coordinator {
   }
 
   causeHasWork(causeId) {
-    if (this.units.some((unit) => (unit.researchCause || DEFAULT_CAUSE_ID) === causeId && (unit.status === "queued" || unit.status === "assigned" || unit.status === "unverified" || unit.status === "verifying"))) {
+    if (this.units.some((unit) => (unit.researchCause || workunits.DEFAULT_CAUSE_ID) === causeId && (unit.status === "queued" || unit.status === "assigned" || unit.status === "unverified" || unit.status === "verifying"))) {
       return true;
     }
-    if (this.units.some((unit) => (unit.researchCause || DEFAULT_CAUSE_ID) === causeId && unit.status === "quarantined" && Number(unit.retryCount || 0) < 2)) {
+    if (this.units.some((unit) => (unit.researchCause || workunits.DEFAULT_CAUSE_ID) === causeId && unit.status === "quarantined" && Number(unit.retryCount || 0) < 2)) {
       return true;
     }
     const verified = this.verifiedSliceIds(causeId);
@@ -411,7 +444,7 @@ class Coordinator {
       this.queueUnits(1);
       return Boolean(this.nextAssignment());
     }
-    const causes = require("./workunits").RESEARCH_CAUSES.map((cause) => cause.id);
+    const causes = require("./project").rolloverOrder();
     const start = Math.max(0, causes.indexOf(this.researchCause));
     for (let step = 1; step <= causes.length; step++) {
       const next = causes[(start + step) % causes.length];
@@ -438,7 +471,7 @@ class Coordinator {
     const cause = causeId || this.researchCause;
     const catalog = this.activeSlices(cause);
     const used = new Set(
-      this.units.filter((unit) => (unit.researchCause || DEFAULT_CAUSE_ID) === cause && unit.slice).map((unit) => unit.slice.id)
+      this.units.filter((unit) => (unit.researchCause || workunits.DEFAULT_CAUSE_ID) === cause && unit.slice).map((unit) => unit.slice.id)
     );
     return catalog.find((slice) => !used.has(slice.id)) || null;
   }
@@ -501,7 +534,7 @@ class Coordinator {
       (unit.slice && (unit.slice.id || unit.slice.progress)) ||
       unit.inputLabel ||
       unit.unitId;
-    return [unit.researchCause || DEFAULT_CAUSE_ID, sliceKey, unit.sha256 || ""].join("|");
+    return [unit.researchCause || workunits.DEFAULT_CAUSE_ID, sliceKey, unit.sha256 || ""].join("|");
   }
 
   alreadyCredited(unit) {
@@ -581,6 +614,21 @@ class Coordinator {
     try {
       const ready = await ensureWorkloadBundle(this.dataDir);
       this.workloadRunner = ready.runner;
+      this.projectDir = ready.projectDir;
+      loadProjectFile(path.join(ready.projectDir, "project.json"));
+      if (!this.researchCause) this.researchCause = normalizeCause(process.env.PBD_RESEARCH_CAUSE || workunits.DEFAULT_CAUSE_ID);
+      else this.researchCause = normalizeCause(this.researchCause);
+      if (!this.projectReady) {
+        this.projectReady = true;
+        if (!this.units.length) {
+          const count = Number(process.env.PBD_QUEUE || (presetName() === "test" ? 1 : 3));
+          this.units = defaultQueue(count, this.researchCause);
+          this.ensureSlices();
+          this.save();
+        } else {
+          this.ensureSlices();
+        }
+      }
       this.boincWaiting = false;
       this.boincError = null;
       await requestWork(this.researchCause);
@@ -621,7 +669,7 @@ class Coordinator {
       unitId: unit.unitId,
       reason: "execution_error",
       error: err && err.message ? err.message : String(err),
-      researchCause: unit.researchCause || DEFAULT_CAUSE_ID,
+      researchCause: unit.researchCause || workunits.DEFAULT_CAUSE_ID,
     });
     this.pushLog(unit.unitId + " quarantined after execution error");
   }
@@ -649,8 +697,8 @@ class Coordinator {
       sandbox: this.sandbox.mode,
       computeLane,
       gpuName,
-      researchCause: unit.researchCause || DEFAULT_CAUSE_ID,
-      researchLabel: unit.researchLabel || causeById(DEFAULT_CAUSE_ID).cause,
+      researchCause: unit.researchCause || workunits.DEFAULT_CAUSE_ID,
+      researchLabel: unit.researchLabel || causeById(workunits.DEFAULT_CAUSE_ID).cause,
     });
     this.save();
 
@@ -807,8 +855,8 @@ class Coordinator {
       computeLane: unit.compute.computeLane,
       verifyLane: computeLane,
       gpuName: unit.compute.gpuName,
-      researchCause: unit.researchCause || DEFAULT_CAUSE_ID,
-      researchLabel: unit.researchLabel || causeById(DEFAULT_CAUSE_ID).cause,
+      researchCause: unit.researchCause || workunits.DEFAULT_CAUSE_ID,
+      researchLabel: unit.researchLabel || causeById(workunits.DEFAULT_CAUSE_ID).cause,
     });
 
     const duplicate = this.alreadyCredited(unit);
@@ -837,11 +885,11 @@ class Coordinator {
     });
     this.pushLog(unit.unitId + " verified " + computedHash);
     this.saveResult(unit, result.output);
-    this.refreshCatalogComplete(unit.researchCause || DEFAULT_CAUSE_ID);
+    this.refreshCatalogComplete(unit.researchCause || workunits.DEFAULT_CAUSE_ID);
     try {
       await reportResult({
         unitId: unit.unitId,
-        researchCause: unit.researchCause || DEFAULT_CAUSE_ID,
+        researchCause: unit.researchCause || workunits.DEFAULT_CAUSE_ID,
         sha256: computedHash,
         slice: unit.slice || null,
       });
@@ -861,6 +909,19 @@ class Coordinator {
     unit.resultSummary = output.summary || null;
     unit.inputLabel = output.inputLabel || null;
     unit.resultPath = file;
+  }
+
+  readShader(shaderId) {
+    const { shaderById } = require("./project");
+    const shader = shaderById(shaderId);
+    const projectDir = this.projectDir || path.join(this.dataDir, "projects", "pale-blue-dot");
+    if (!shader) return null;
+    const file = path.join(projectDir, shader.file);
+    if (!file.startsWith(projectDir) || !fs.existsSync(file)) return null;
+    const source = fs.readFileSync(file);
+    const digest = require("crypto").createHash("sha256").update(source).digest("hex");
+    if (shader.sha256 && digest !== shader.sha256) return null;
+    return { id: shader.id, sha256: digest, source: source.toString("utf8"), entryPoint: shader.entryPoint || "main" };
   }
 
   readResult(unitId) {
@@ -1056,16 +1117,16 @@ class Coordinator {
         ? {
             unitId: this.active.unitId,
             experimentName: this.active.experimentName,
-            researchCause: (this.unitById(this.active.unitId) || {}).researchCause || DEFAULT_CAUSE_ID,
+            researchCause: (this.unitById(this.active.unitId) || {}).researchCause || workunits.DEFAULT_CAUSE_ID,
             researchLabel:
               (this.unitById(this.active.unitId) || {}).researchLabel ||
-              causeById(DEFAULT_CAUSE_ID).cause,
+              causeById(workunits.DEFAULT_CAUSE_ID).cause,
             studyTitle:
               (this.unitById(this.active.unitId) || {}).studyTitle ||
-              causeById(DEFAULT_CAUSE_ID).studyTitle,
+              causeById(workunits.DEFAULT_CAUSE_ID).studyTitle,
             workload:
               (this.unitById(this.active.unitId) || {}).workload ||
-              causeById(DEFAULT_CAUSE_ID).studyTitle,
+              causeById(workunits.DEFAULT_CAUSE_ID).studyTitle,
             dataset: (this.unitById(this.active.unitId) || {}).dataset || causeById(this.researchCause).dataset,
             license: (this.unitById(this.active.unitId) || {}).license || causeById(this.researchCause).license,
             inputLabel: (this.unitById(this.active.unitId) || {}).inputLabel || null,
@@ -1084,20 +1145,22 @@ class Coordinator {
           }
         : null,
       researchCause: this.researchCause,
-      researchCauses: RESEARCH_CAUSES,
+      researchCauses: workunits.RESEARCH_CAUSES,
       boincWaiting: Boolean(this.boincWaiting),
       boincStatus: this.boincWaiting ? WAITING : "BOINC workloads ready",
       boincError: this.boincError,
+      defaultShader: require("./project").currentProject() && require("./project").currentProject().defaultShader,
+      shaders: require("./project").shaders(),
       causeCursors: this.causeCursors,
       catalogComplete: Object.fromEntries(
-        RESEARCH_CAUSES.map((cause) => [cause.id, this.catalogFinished(cause.id)])
+        workunits.RESEARCH_CAUSES.map((cause) => [cause.id, this.catalogFinished(cause.id)])
       ),
       catalogTier: tierLabel(this.researchCause, this.causeTiers[this.researchCause] || 1),
       catalogProgress: this.catalogFinished(this.researchCause)
         ? "Catalog complete: " + this.verifiedCount(this.researchCause) + "/" + this.activeSlices(this.researchCause).length + " slices processed"
         : tierLabel(this.researchCause, this.causeTiers[this.researchCause] || 1) + " · " +
           this.verifiedCount(this.researchCause) + " of " + this.activeSlices(this.researchCause).length + " verified",
-      catalogs: RESEARCH_CAUSES.map((cause) => {
+      catalogs: workunits.RESEARCH_CAUSES.map((cause) => {
         const slices = this.activeSlices(cause.id);
         return {
           id: cause.id,

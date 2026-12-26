@@ -14,14 +14,6 @@
   --cause-2: #9fd0ea;
 }
 
-body[data-cause="lung-cancer"] { --cause: #ff4f8b; --cause-2: #ff9ec0; }
-body[data-cause="parkinsons"] { --cause: #8b6cff; --cause-2: #c4b5ff; }
-body[data-cause="alzheimers"] { --cause: #2ec8ff; --cause-2: #9ae6ff; }
-body[data-cause="epilepsy"] { --cause: #ffb020; --cause-2: #ffd27a; }
-body[data-cause="climate-oceans"] { --cause: #1fe0a8; --cause-2: #8af0d0; }
-body[data-cause="antimicrobial-resistance"] { --cause: #ff7a3d; --cause-2: #ffb089; }
-body[data-cause="clean-energy"] { --cause: #b6f04a; --cause-2: #ddf7a0; }
-
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; }
 body {
