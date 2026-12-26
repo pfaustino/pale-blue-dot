@@ -9,7 +9,15 @@ const { spawn } = require("child_process");
 const { pack } = require("../../boinc-server/pack");
 const { extractWorkloadBundle } = require("../src/boinc");
 const { readEdf, prepareLineLengthJob, finishLineLengthJob } = require("../../boinc-server/workloads/epilepsy");
-const { cpuLineSums, windowPlan, selectChannels, packEeg } = require("../../boinc-server/lib/line-length");
+const {
+  cpuLineSums,
+  windowPlan,
+  selectChannels,
+  packEeg,
+  planEegChunks,
+  chunkedCpuLineSums,
+  EEG_CHUNK_BUDGET_BYTES,
+} = require("../../boinc-server/lib/line-length");
 const { Coordinator } = require("../src/coordinator");
 const { loadProjectForTests } = require("./load-project");
 
@@ -65,6 +73,58 @@ describe("epilepsy line-length shader and Universal Loader", () => {
     for (let i = 1; i < Math.min(8, packed.length); i++) {
       assert.equal(Number.isInteger(packed[i]), true);
     }
+  });
+
+  it("chunks multi-hour EEG buffers under 64 MB and matches CPU line sums", () => {
+    const samples = 14400 * 256;
+    const plan = {
+      srate: 256,
+      window: 1024,
+      step: 512,
+      samples,
+      windows: Math.floor((samples - 1024) / 512) + 1,
+      channels: 18,
+    };
+    const fullBytes = plan.channels * plan.samples * 4;
+    assert.equal(fullBytes > 128 * 1024 * 1024, true);
+    const chunks = planEegChunks(plan, {
+      maxStorageBufferBindingSize: 128 * 1024 * 1024,
+      maxBufferSize: 256 * 1024 * 1024,
+      maxComputeWorkgroupsPerDimension: 65535,
+    });
+    assert.ok(chunks.length > 1);
+    for (const chunk of chunks) {
+      assert.equal(chunk.inputBytes <= EEG_CHUNK_BUDGET_BYTES, true);
+      assert.equal(chunk.inputBytes <= 128 * 1024 * 1024, true);
+      assert.equal(chunk.dispatch[0] <= 65535, true);
+    }
+    const packed = new Int32Array(plan.channels * Math.min(plan.samples, 4096));
+    const shortPlan = {
+      ...plan,
+      samples: 4096,
+      windows: Math.floor((4096 - 1024) / 512) + 1,
+    };
+    for (let i = 0; i < packed.length; i++) packed[i] = ((i * 17) % 2000) - 1000;
+    const reference = cpuLineSums(packed, shortPlan);
+    const chunked = chunkedCpuLineSums(packed, shortPlan, { maxBytes: 16 * 1024 });
+    assert.deepEqual(Array.from(chunked), Array.from(reference));
+
+    const huge = new Int32Array(plan.channels * plan.samples);
+    for (let c = 0; c < plan.channels; c++) {
+      huge[c * plan.samples] = 100 + c;
+      huge[c * plan.samples + 1] = 140 + c;
+      huge[(c + 1) * plan.samples - 1] = 90 + c;
+    }
+    const hugeRef = cpuLineSums(huge, plan);
+    const hugeChunked = chunkedCpuLineSums(huge, plan);
+    assert.equal(hugeChunked.length, hugeRef.length);
+    assert.deepEqual(Array.from(hugeChunked), Array.from(hugeRef));
+
+    const loader = fs.readFileSync(path.join(ROOT, "src", "public", "webgpu-runner.js"), "utf8");
+    assert.match(loader, /planEegChunks/);
+    assert.match(loader, /64 \* 1024 \* 1024/);
+    assert.match(loader, /runEpilepsyLineLength/);
+    assert.match(loader, /maxStorageBufferBindingSize/);
   });
 
   it("routes epilepsy compute to webgpu when WebGPU is connected and local-cpu otherwise", async () => {
@@ -178,6 +238,53 @@ describe("epilepsy WebGPU coordinator path", () => {
       assert.equal(done.units[0].compute.computeLane, "webgpu");
       assert.equal(done.units[0].verify.computeLane, "local-cpu");
       assert.equal(done.units[0].compute.sha256, done.units[0].verify.sha256);
+    } finally {
+      clearInterval(timer);
+    }
+  });
+
+  it("records the exact WebGPU error in the quarantine payload", async () => {
+    const hello = async () => {
+      await fetch("http://127.0.0.1:" + port + "/api/webgpu/hello", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ available: true, adapterName: "Test WebGPU Adapter" }),
+      });
+    };
+    await hello();
+    const timer = setInterval(hello, 1000);
+    try {
+      await fetch("http://127.0.0.1:" + port + "/api/queue", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ count: 1 }),
+      });
+      const active = await waitFor(async () => {
+        const status = await fetch("http://127.0.0.1:" + port + "/api/status").then((r) => r.json());
+        return status.active && status.active.computeLane === "webgpu" ? status : false;
+      }, 10000, "epilepsy webgpu assignment for error");
+      const message = "WebGPU input buffer 265420800 bytes exceeds device limits (binding 134217728, buffer 268435456)";
+      const submitted = await fetch("http://127.0.0.1:" + port + "/api/work-units/" + active.active.unitId + "/result", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          role: "compute",
+          computeLane: "webgpu",
+          gpuName: "Test WebGPU Adapter",
+          error: message,
+        }),
+      });
+      assert.equal(submitted.status, 200);
+      const quarantined = await waitFor(async () => {
+        const status = await fetch("http://127.0.0.1:" + port + "/api/status").then((r) => r.json());
+        const unit = status.units.find((item) => item.unitId === active.active.unitId);
+        return unit && unit.status === "quarantined" ? unit : false;
+      }, 10000, "webgpu error quarantine");
+      assert.equal(quarantined.status, "quarantined");
+      const ledger = await fetch("http://127.0.0.1:" + port + "/api/ledger").then((r) => r.json());
+      const entry = ledger.entries.find((item) => item.type === "unit_quarantined" && item.payload.unitId === active.active.unitId);
+      assert.equal(entry.payload.reason, "webgpu_error");
+      assert.equal(entry.payload.error, message);
     } finally {
       clearInterval(timer);
     }

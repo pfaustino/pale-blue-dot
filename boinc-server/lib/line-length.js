@@ -43,10 +43,112 @@ function cpuLineSums(packed, plan) {
     const start = w * plan.step;
     for (let c = 0; c < plan.channels; c++) {
       const base = c * plan.samples + start;
+      // Match WGSL i32 accumulation: wrap with |0 after each add so overflow stays bit-identical.
       let sum = 0;
-      for (let i = 1; i < plan.window; i++) sum += Math.abs(packed[base + i] - packed[base + i - 1]);
+      for (let i = 1; i < plan.window; i++) {
+        const delta = (packed[base + i] - packed[base + i - 1]) | 0;
+        sum = (sum + Math.abs(delta)) | 0;
+      }
       out[w * plan.channels + c] = sum;
     }
+  }
+  return out;
+}
+
+const EEG_CHUNK_BUDGET_BYTES = 64 * 1024 * 1024;
+const DEFAULT_MAX_WORKGROUPS = 65535;
+
+function eegChunkBudget(limits) {
+  const opts = limits || {};
+  const requested = Number(opts.maxBytes) > 0 ? Number(opts.maxBytes) : EEG_CHUNK_BUDGET_BYTES;
+  const bind = Number(opts.maxStorageBufferBindingSize) > 0 ? Number(opts.maxStorageBufferBindingSize) : requested;
+  const buffer = Number(opts.maxBufferSize) > 0 ? Number(opts.maxBufferSize) : requested;
+  return Math.max(4, Math.min(requested, bind, buffer));
+}
+
+function planEegChunks(plan, limits) {
+  const channels = Math.max(0, plan.channels | 0);
+  const samples = Math.max(0, plan.samples | 0);
+  const windows = Math.max(0, plan.windows | 0);
+  const window = Math.max(2, plan.window | 0);
+  const step = Math.max(1, plan.step | 0);
+  const budget = eegChunkBudget(limits);
+  const maxWorkgroups = Math.max(1, Number((limits && limits.maxComputeWorkgroupsPerDimension) || DEFAULT_MAX_WORKGROUPS));
+  const chunks = [];
+  if (!channels || !samples || !windows) return chunks;
+
+  let channelStart = 0;
+  while (channelStart < channels) {
+    const bytesPerChannel = samples * 4;
+    let channelCount = 1;
+    if (bytesPerChannel <= budget) {
+      channelCount = Math.max(1, Math.min(channels - channelStart, Math.floor(budget / bytesPerChannel)));
+    }
+    const maxOutputs = maxWorkgroups * 64;
+    const maxWindowsByDispatch = Math.max(1, Math.floor(maxOutputs / channelCount));
+    let windowStart = 0;
+    while (windowStart < windows) {
+      let windowCount = Math.min(windows - windowStart, maxWindowsByDispatch);
+      let sampleStart = windowStart * step;
+      let sampleEnd = Math.min(samples, (windowStart + windowCount - 1) * step + window);
+      while (windowCount > 1 && channelCount * (sampleEnd - sampleStart) * 4 > budget) {
+        windowCount -= 1;
+        sampleEnd = Math.min(samples, (windowStart + windowCount - 1) * step + window);
+      }
+      if (channelCount * (sampleEnd - sampleStart) * 4 > budget && channelCount > 1) {
+        channelCount = 1;
+        sampleStart = windowStart * step;
+        sampleEnd = Math.min(samples, (windowStart + windowCount - 1) * step + window);
+        continue;
+      }
+      chunks.push({
+        channelStart,
+        channelCount,
+        windowStart,
+        windowCount,
+        sampleStart,
+        sampleCount: sampleEnd - sampleStart,
+        inputBytes: channelCount * (sampleEnd - sampleStart) * 4,
+        outputCount: windowCount * channelCount,
+        dispatch: [Math.max(1, Math.ceil((windowCount * channelCount) / 64)), 1, 1],
+      });
+      windowStart += windowCount;
+    }
+    channelStart += channelCount;
+  }
+  return chunks;
+}
+
+function extractEegChunk(packed, plan, chunk) {
+  const out = new Int32Array(chunk.channelCount * chunk.sampleCount);
+  for (let c = 0; c < chunk.channelCount; c++) {
+    const src = (chunk.channelStart + c) * plan.samples + chunk.sampleStart;
+    out.set(packed.subarray(src, src + chunk.sampleCount), c * chunk.sampleCount);
+  }
+  return out;
+}
+
+function assembleChunkLineSums(target, plan, chunk, chunkSums) {
+  for (let w = 0; w < chunk.windowCount; w++) {
+    for (let c = 0; c < chunk.channelCount; c++) {
+      target[(chunk.windowStart + w) * plan.channels + (chunk.channelStart + c)] = chunkSums[w * chunk.channelCount + c];
+    }
+  }
+  return target;
+}
+
+function chunkedCpuLineSums(packed, plan, limits) {
+  const out = new Int32Array(plan.windows * plan.channels);
+  for (const chunk of planEegChunks(plan, limits)) {
+    const slice = extractEegChunk(packed, plan, chunk);
+    const chunkPlan = {
+      channels: chunk.channelCount,
+      samples: chunk.sampleCount,
+      window: plan.window,
+      step: plan.step,
+      windows: chunk.windowCount,
+    };
+    assembleChunkLineSums(out, plan, chunk, cpuLineSums(slice, chunkPlan));
   }
   return out;
 }
@@ -70,4 +172,9 @@ module.exports = {
   packEeg,
   cpuLineSums,
   windowLineLengths,
+  EEG_CHUNK_BUDGET_BYTES,
+  planEegChunks,
+  extractEegChunk,
+  assembleChunkLineSums,
+  chunkedCpuLineSums,
 };

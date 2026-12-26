@@ -318,6 +318,41 @@ class Coordinator {
     });
   }
 
+  permanentlyQuarantinedSliceIds(causeId) {
+    const cause = causeId || this.researchCause;
+    return new Set(
+      this.units
+        .filter((unit) => {
+          if ((unit.researchCause || workunits.DEFAULT_CAUSE_ID) !== cause) return false;
+          return unit.status === "quarantined" && Number(unit.retryCount || 0) >= 2 && unit.slice && unit.slice.id;
+        })
+        .map((unit) => unit.slice.id)
+    );
+  }
+
+  hasRetryableQuarantine(causeId) {
+    const cause = causeId || this.researchCause;
+    return this.units.some((unit) => {
+      if ((unit.researchCause || workunits.DEFAULT_CAUSE_ID) !== cause) return false;
+      return unit.status === "quarantined" && Number(unit.retryCount || 0) < 2;
+    });
+  }
+
+  tierExhausted(causeId) {
+    const cause = causeId || this.researchCause;
+    if (this.hasOpenWork(cause) || this.hasRetryableQuarantine(cause)) return false;
+    const catalog = this.activeSlices(cause);
+    if (!catalog.length) return false;
+    const verified = this.verifiedSliceIds(cause);
+    const quarantined = this.permanentlyQuarantinedSliceIds(cause);
+    return catalog.every((slice) => verified.has(slice.id) || quarantined.has(slice.id));
+  }
+
+  tierReadyToAdvance(causeId) {
+    const cause = causeId || this.researchCause;
+    return this.catalogFinished(cause) || this.tierExhausted(cause);
+  }
+
   activeSlices(causeId) {
     const cause = causeId || this.researchCause;
     if (this.expandedSlices[cause] && this.expandedSlices[cause].length) return this.expandedSlices[cause];
@@ -420,15 +455,21 @@ class Coordinator {
   }
 
   causeHasWork(causeId) {
-    if (this.units.some((unit) => (unit.researchCause || workunits.DEFAULT_CAUSE_ID) === causeId && (unit.status === "queued" || unit.status === "assigned" || unit.status === "unverified" || unit.status === "verifying"))) {
+    if (this.hasOpenWork(causeId) || this.hasRetryableQuarantine(causeId)) return true;
+    if (this.nextSlicePeek(causeId)) return true;
+    if (this.tierReadyToAdvance(causeId) && Number(this.causeTiers[causeId] || 1) < maxTier(causeId)) return true;
+    return false;
+  }
+
+  continuousWorkAvailable() {
+    if (!this.continuous) return false;
+    if (this.hasOpenWork(this.researchCause) || this.hasRetryableQuarantine(this.researchCause)) return true;
+    if (this.nextSlicePeek(this.researchCause)) return true;
+    if (this.tierReadyToAdvance(this.researchCause) && Number(this.causeTiers[this.researchCause] || 1) < maxTier(this.researchCause)) {
       return true;
     }
-    if (this.units.some((unit) => (unit.researchCause || workunits.DEFAULT_CAUSE_ID) === causeId && unit.status === "quarantined" && Number(unit.retryCount || 0) < 2)) {
-      return true;
-    }
-    const verified = this.verifiedSliceIds(causeId);
-    if (this.activeSlices(causeId).some((slice) => !verified.has(slice.id))) return true;
-    return Number(this.causeTiers[causeId] || 1) < maxTier(causeId);
+    const causes = require("./project").rolloverOrder();
+    return causes.some((cause) => cause !== this.researchCause && this.causeHasWork(cause));
   }
 
   async advanceContinuous() {
@@ -439,7 +480,7 @@ class Coordinator {
       this.queueUnits(1);
       return Boolean(this.nextAssignment());
     }
-    if (!this.catalogFinished(this.researchCause)) return false;
+    if (!this.tierReadyToAdvance(this.researchCause)) return false;
     if (await this.expandCause(this.researchCause)) {
       this.queueUnits(1);
       return Boolean(this.nextAssignment());
@@ -605,7 +646,10 @@ class Coordinator {
   }
 
   queueDrained() {
-    return this.units.length > 0 && this.units.every((u) => u.status === "verified" || u.status === "quarantined");
+    const drained = this.units.length > 0 && this.units.every((u) => u.status === "verified" || u.status === "quarantined");
+    if (!drained) return false;
+    if (this.continuousWorkAvailable()) return false;
+    return true;
   }
 
   async tick() {
@@ -850,6 +894,13 @@ class Coordinator {
       this.ledger.append("unit_quarantined", {
         unitId: unit.unitId,
         reason: "duplicate_mismatch",
+        error:
+          "compute SHA-256 " +
+          ((unit.compute && unit.compute.sha256) || "missing") +
+          " did not match CPU verify SHA-256 " +
+          computedHash,
+        computeLane: unit.compute && unit.compute.computeLane,
+        verifyLane: computeLane,
       });
       this.pushLog(unit.unitId + " hash mismatch; quarantined");
       return;
@@ -1021,6 +1072,20 @@ class Coordinator {
     };
   }
 
+  webgpuErrorMessage(result) {
+    const logs = (result && result.logs) || [];
+    for (let i = logs.length - 1; i >= 0; i--) {
+      const line = logs[i] && logs[i].line ? String(logs[i].line) : "";
+      try {
+        const parsed = JSON.parse(line);
+        if (parsed && parsed.error) return String(parsed.error);
+      } catch {
+        if (/error/i.test(line)) return line;
+      }
+    }
+    return null;
+  }
+
   epilepsyEegBuffer(unitId) {
     if (!this.active || this.active.unitId !== unitId || !this.active.webgpuJob) return null;
     return this.active.webgpuJob.packed;
@@ -1066,13 +1131,17 @@ class Coordinator {
       },
     };
     this.pushLog("Assigned " + unit.unitId + " (compute) lane=webgpu Universal Loader shader=epilepsy-line-length");
-    const timer = setTimeout(() => handle.finish(1, null), timeoutMs);
+    const timer = setTimeout(() => {
+      handle.appendLog(JSON.stringify({ event: "error", error: "WebGPU compute timed out", lane: "webgpu" }));
+      handle.finish(1, null);
+    }, timeoutMs);
     const result = await handle.wait();
     clearTimeout(timer);
     const output = result.output;
     const computedHash = output ? hashResult(output) : null;
     const claimed = output && output.sha256;
     const hashOk = Boolean(computedHash && claimed && computedHash === claimed);
+    const webgpuError = this.webgpuErrorMessage(result);
     unit.compute = {
       clientId,
       role,
@@ -1085,16 +1154,18 @@ class Coordinator {
       claimedSha256: claimed || null,
       hashOk,
       exitCode: result.code,
-      timedOut: false,
+      timedOut: Boolean(webgpuError && /timed out/i.test(webgpuError)),
+      error: webgpuError,
     };
     if (!hashOk || result.code !== 0) {
       unit.status = "quarantined";
       this.ledger.append("unit_quarantined", {
         unitId: unit.unitId,
-        reason: "hash_or_exit_failure",
+        reason: webgpuError ? "webgpu_error" : "hash_or_exit_failure",
+        error: webgpuError || "WebGPU compute failed without a result hash",
         computeLane: "webgpu",
       });
-      this.pushLog(unit.unitId + " quarantined after compute");
+      this.pushLog(unit.unitId + " quarantined after compute" + (webgpuError ? ": " + webgpuError : ""));
       return;
     }
     unit.status = "unverified";

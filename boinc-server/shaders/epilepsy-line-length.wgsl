@@ -24,6 +24,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let channel = index % params.channels;
   let start = windowIndex * params.step;
   let base = channel * params.samples + start;
+  // i32 accumulation matches the CPU Int32 line-length reference, including wrap.
   var sum = 0;
   for (var i = 1u; i < params.window; i = i + 1u) {
     let delta = eeg[base + i] - eeg[base + i - 1u];

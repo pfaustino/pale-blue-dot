@@ -133,7 +133,8 @@ describe("catalog expansion and rollover", () => {
       unitId: "wu-" + String(index + 1).padStart(4, "0"),
       researchCause: "epilepsy",
       status: "quarantined",
-      retryCount: 2,
+      retryCount: 0,
+      retryAfter: Date.now() + 60_000,
       slice,
     }));
     coordinator.causeCursors.epilepsy = coordinator.expandedSlices.epilepsy.length;
@@ -141,10 +142,75 @@ describe("catalog expansion and rollover", () => {
     const status = coordinator.status();
     assert.equal(status.catalogComplete.epilepsy, false);
     assert.doesNotMatch(status.catalogProgress, /Catalog complete/);
+    assert.equal(coordinator.verifiedCount("epilepsy"), 0);
     const advanced = await coordinator.advanceContinuous();
     assert.equal(advanced, false);
     assert.equal(coordinator.researchCause, "epilepsy");
     assert.equal(coordinator.ledger.entries.some((entry) => entry.type === "cause_auto_advanced"), false);
     assert.equal(coordinator.causeTiers.epilepsy, 2);
+  });
+
+  it("expands and rolls over after permanently quarantined slices without inflating verified counts", async () => {
+    process.env.PBD_OFFLINE = "1";
+    const coordinator = makeCoordinator({ PBD_OFFLINE: "1", PBD_RESEARCH_CAUSE: "epilepsy" });
+    coordinator.researchCause = "epilepsy";
+    coordinator.continuous = true;
+    const tier1 = slicesFor("epilepsy");
+    coordinator.units = tier1.map((slice, index) => {
+      const unitId = "wu-" + String(index + 1).padStart(4, "0");
+      if (index === 0) {
+        fs.mkdirSync(path.join(coordinator.dataDir, "results"), { recursive: true });
+        fs.writeFileSync(path.join(coordinator.dataDir, "results", unitId + ".json"), JSON.stringify({ ok: true, slice: slice.id }));
+        return { unitId, researchCause: "epilepsy", status: "verified", slice, sha256: "hash-0" };
+      }
+      return {
+        unitId,
+        researchCause: "epilepsy",
+        status: "quarantined",
+        retryCount: 2,
+        slice,
+      };
+    });
+    coordinator.causeCursors.epilepsy = tier1.length;
+    assert.equal(coordinator.catalogFinished("epilepsy"), false);
+    assert.equal(coordinator.tierExhausted("epilepsy"), true);
+    assert.equal(coordinator.verifiedCount("epilepsy"), 1);
+    assert.equal(coordinator.queueDrained(), false);
+    const expanded = await coordinator.advanceContinuous();
+    assert.equal(expanded, true);
+    assert.equal(coordinator.causeTiers.epilepsy, 2);
+    assert.equal(coordinator.verifiedCount("epilepsy"), 1);
+    assert.equal(coordinator.status().catalogComplete.epilepsy, false);
+    assert.doesNotMatch(coordinator.status().catalogProgress, /Catalog complete/);
+    assert.ok(coordinator.nextSlicePeek("epilepsy") || coordinator.units.some((unit) => unit.status === "queued" || unit.status === "assigned"));
+
+    const tier2 = coordinator.activeSlices("epilepsy");
+    coordinator.units = coordinator.units.filter((unit) => unit.status === "verified" || unit.status === "quarantined");
+    for (const slice of tier2) {
+      if (coordinator.units.some((unit) => unit.slice && unit.slice.id === slice.id)) continue;
+      const unitId = "wu-t2-" + slice.index;
+      if (slice.id === tier1[0].id) {
+        fs.writeFileSync(path.join(coordinator.dataDir, "results", unitId + ".json"), JSON.stringify({ ok: true, slice: slice.id }));
+        coordinator.units.push({ unitId, researchCause: "epilepsy", status: "verified", slice, sha256: "hash-t2" });
+      } else {
+        coordinator.units.push({
+          unitId,
+          researchCause: "epilepsy",
+          status: "quarantined",
+          retryCount: 2,
+          slice,
+        });
+      }
+    }
+    coordinator.causeCursors.epilepsy = tier2.length;
+    assert.equal(coordinator.verifiedCount("epilepsy"), 1);
+    assert.equal(coordinator.tierExhausted("epilepsy"), true);
+    assert.equal(coordinator.queueDrained(), false);
+    const rolled = await coordinator.advanceContinuous();
+    assert.equal(rolled, true);
+    assert.notEqual(coordinator.researchCause, "epilepsy");
+    assert.equal(coordinator.verifiedCount("epilepsy"), 1);
+    assert.equal(coordinator.status().catalogComplete.epilepsy, false);
+    assert.ok(coordinator.ledger.entries.some((entry) => entry.type === "cause_auto_advanced"));
   });
 });

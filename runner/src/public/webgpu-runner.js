@@ -165,6 +165,24 @@
     await loadShader(spec.shaderId);
     const inputBytes = spec.input;
     const outputSize = spec.outputBytes || inputBytes.byteLength;
+    const limits = device.limits || {};
+    const maxBind = limits.maxStorageBufferBindingSize || 128 * 1024 * 1024;
+    const maxBuffer = limits.maxBufferSize || 256 * 1024 * 1024;
+    if (inputBytes.byteLength > maxBind || inputBytes.byteLength > maxBuffer) {
+      throw new Error(
+        "WebGPU input buffer " + inputBytes.byteLength + " bytes exceeds device limits (binding " + maxBind + ", buffer " + maxBuffer + ")"
+      );
+    }
+    if (outputSize > maxBind || outputSize > maxBuffer) {
+      throw new Error(
+        "WebGPU output buffer " + outputSize + " bytes exceeds device limits (binding " + maxBind + ", buffer " + maxBuffer + ")"
+      );
+    }
+    const dispatch = spec.dispatch || [1, 1, 1];
+    const maxWorkgroups = limits.maxComputeWorkgroupsPerDimension || 65535;
+    if ((dispatch[0] || 1) > maxWorkgroups || (dispatch[1] || 1) > maxWorkgroups || (dispatch[2] || 1) > maxWorkgroups) {
+      throw new Error("WebGPU dispatch exceeds maxComputeWorkgroupsPerDimension " + maxWorkgroups);
+    }
     const inputBuffer = device.createBuffer({
       size: inputBytes.byteLength,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
@@ -195,7 +213,6 @@
     const pass = encoder.beginComputePass();
     pass.setPipeline(state.pipeline);
     pass.setBindGroup(0, bind);
-    const dispatch = spec.dispatch || [1, 1, 1];
     pass.dispatchWorkgroups(dispatch[0] || 1, dispatch[1] || 1, dispatch[2] || 1);
     pass.end();
     const read = device.createBuffer({
@@ -331,6 +348,118 @@
     });
   }
 
+  const EEG_CHUNK_BUDGET_BYTES = 64 * 1024 * 1024;
+
+  function planEegChunks(plan, limits) {
+    const channels = Math.max(0, plan.channels | 0);
+    const samples = Math.max(0, plan.samples | 0);
+    const windows = Math.max(0, plan.windows | 0);
+    const window = Math.max(2, plan.window | 0);
+    const step = Math.max(1, plan.step | 0);
+    const opts = limits || {};
+    const requested = EEG_CHUNK_BUDGET_BYTES;
+    const bind = Number(opts.maxStorageBufferBindingSize) > 0 ? Number(opts.maxStorageBufferBindingSize) : requested;
+    const buffer = Number(opts.maxBufferSize) > 0 ? Number(opts.maxBufferSize) : requested;
+    const budget = Math.max(4, Math.min(requested, bind, buffer));
+    const maxWorkgroups = Math.max(1, Number(opts.maxComputeWorkgroupsPerDimension || 65535));
+    const chunks = [];
+    if (!channels || !samples || !windows) return chunks;
+    let channelStart = 0;
+    while (channelStart < channels) {
+      const bytesPerChannel = samples * 4;
+      let channelCount = 1;
+      if (bytesPerChannel <= budget) {
+        channelCount = Math.max(1, Math.min(channels - channelStart, Math.floor(budget / bytesPerChannel)));
+      }
+      const maxOutputs = maxWorkgroups * 64;
+      const maxWindowsByDispatch = Math.max(1, Math.floor(maxOutputs / channelCount));
+      let windowStart = 0;
+      while (windowStart < windows) {
+        let windowCount = Math.min(windows - windowStart, maxWindowsByDispatch);
+        let sampleStart = windowStart * step;
+        let sampleEnd = Math.min(samples, (windowStart + windowCount - 1) * step + window);
+        while (windowCount > 1 && channelCount * (sampleEnd - sampleStart) * 4 > budget) {
+          windowCount -= 1;
+          sampleEnd = Math.min(samples, (windowStart + windowCount - 1) * step + window);
+        }
+        if (channelCount * (sampleEnd - sampleStart) * 4 > budget && channelCount > 1) {
+          channelCount = 1;
+          sampleStart = windowStart * step;
+          sampleEnd = Math.min(samples, (windowStart + windowCount - 1) * step + window);
+          continue;
+        }
+        chunks.push({
+          channelStart,
+          channelCount,
+          windowStart,
+          windowCount,
+          sampleStart,
+          sampleCount: sampleEnd - sampleStart,
+          inputBytes: channelCount * (sampleEnd - sampleStart) * 4,
+          outputCount: windowCount * channelCount,
+          dispatch: [Math.max(1, Math.ceil((windowCount * channelCount) / 64)), 1, 1],
+        });
+        windowStart += windowCount;
+      }
+      channelStart += channelCount;
+    }
+    return chunks;
+  }
+
+  function extractEegChunk(packed, plan, chunk) {
+    const out = new Int32Array(chunk.channelCount * chunk.sampleCount);
+    for (let c = 0; c < chunk.channelCount; c++) {
+      const src = (chunk.channelStart + c) * plan.samples + chunk.sampleStart;
+      out.set(packed.subarray(src, src + chunk.sampleCount), c * chunk.sampleCount);
+    }
+    return out;
+  }
+
+  async function runEpilepsyLineLength(eegBytes, job) {
+    const packed = new Int32Array(eegBytes);
+    const plan = {
+      channels: job.channels,
+      samples: job.samples,
+      window: job.window,
+      step: job.step,
+      windows: job.windows,
+    };
+    const limits = (state.device && state.device.limits) || {};
+    const chunks = planEegChunks(plan, limits);
+    const lineSums = new Int32Array(job.outputCount);
+    if (!chunks.length) return lineSums;
+    for (const chunk of chunks) {
+      if (chunk.inputBytes > EEG_CHUNK_BUDGET_BYTES) {
+        throw new Error("EEG chunk " + chunk.inputBytes + " bytes exceeds the 64 MB WebGPU budget");
+      }
+      const slice = extractEegChunk(packed, plan, chunk);
+      const uniform = new ArrayBuffer(32);
+      const words = new Uint32Array(uniform);
+      words[0] = chunk.channelCount;
+      words[1] = chunk.sampleCount;
+      words[2] = job.window;
+      words[3] = job.step;
+      words[4] = chunk.windowCount;
+      const bytes = await UniversalLoader.run({
+        shaderId: job.shaderId,
+        input: new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength),
+        outputBytes: chunk.outputCount * 4,
+        dispatch: chunk.dispatch,
+        uniform,
+      });
+      const chunkSums = new Int32Array(bytes);
+      if (chunkSums.length !== chunk.outputCount) {
+        throw new Error("EEG chunk line-length size mismatch");
+      }
+      for (let w = 0; w < chunk.windowCount; w++) {
+        for (let c = 0; c < chunk.channelCount; c++) {
+          lineSums[(chunk.windowStart + w) * plan.channels + (chunk.channelStart + c)] = chunkSums[w * chunk.channelCount + c];
+        }
+      }
+    }
+    return lineSums;
+  }
+
   async function pump(getStatus) {
     if (!state.available || state.busy) return;
     state.busy = true;
@@ -348,20 +477,7 @@
       if (unit.input && unit.input.webgpu && unit.input.webgpu.shaderId === "epilepsy-line-length") {
         const eeg = await fetch("/api/work-units/" + claimedId + "/eeg").then((r) => r.arrayBuffer());
         const job = unit.input.webgpu;
-        const uniform = new ArrayBuffer(32);
-        const words = new Uint32Array(uniform);
-        words[0] = job.channels;
-        words[1] = job.samples;
-        words[2] = job.window;
-        words[3] = job.step;
-        words[4] = job.windows;
-        const bytes = await UniversalLoader.run({
-          shaderId: job.shaderId,
-          input: new Uint8Array(eeg),
-          outputBytes: job.outputCount * 4,
-          dispatch: job.dispatch,
-          uniform,
-        });
+        const lineSums = await runEpilepsyLineLength(eeg, job);
         await fetch("/api/work-units/" + claimedId + "/result", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -369,7 +485,7 @@
             role: status.active.role,
             computeLane: "webgpu",
             gpuName: state.adapterName,
-            output: { shaderId: job.shaderId, lineSums: Array.from(new Int32Array(bytes)) },
+            output: { shaderId: job.shaderId, lineSums: Array.from(lineSums) },
           }),
         });
         return;
@@ -461,5 +577,7 @@
     runCompute,
     loadShader,
     UniversalLoader,
+    planEegChunks,
+    runEpilepsyLineLength,
   };
 })();
