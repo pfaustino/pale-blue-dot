@@ -173,6 +173,15 @@ const server = http.createServer(async (req, res) => {
         return send(res, result.ok ? 200 : 409, result);
       }
     }
+    const resultMatch = url.pathname.match(/^\/api\/results\/([^/]+)$/);
+    if (req.method === "GET" && resultMatch) {
+      const unitId = decodeURIComponent(resultMatch[1]);
+      const result = coordinator.readResult(unitId);
+      if (!result) return send(res, 404, { error: "result not found" });
+      return send(res, 200, result, {
+        "Content-Disposition": "inline; filename=" + unitId + ".json",
+      });
+    }
     if (req.method === "GET" && url.pathname === "/api/ledger") {
       return send(res, 200, coordinator.ledger.toJSON());
     }

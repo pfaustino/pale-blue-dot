@@ -496,8 +496,36 @@ function runDockerGpu(scratchDir, limits, dataDir, input) {
   return handle;
 }
 
-function startJob({ scratchDir, input, sandbox, limits, computeLane, dataDir }) {
+function runScience(scratchDir, limits) {
+  const runner = path.join(__dirname, "workloads", "run-unit.js");
+  const child = spawn(process.execPath, [runner, "input.json", "output.json"], {
+    cwd: scratchDir,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+    env: { ...process.env, NODE_OPTIONS: "" },
+  });
+  const handle = new JobHandle({
+    mode: "local",
+    scratchDir,
+    pid: child.pid,
+    child,
+  });
+  attachStdio(handle, child.stdout);
+  attachStdio(handle, child.stderr);
+  handle._timeout = setTimeout(() => {
+    handle.timedOut = true;
+    handle.appendLog("wall-clock timeout; killing science worker");
+    handle.stop();
+  }, limits.timeoutMs);
+  child.on("exit", (code) => handle.finish(code == null ? 1 : code));
+  return handle;
+}
+
+function startJob({ scratchDir, input, sandbox, limits, computeLane, dataDir, science }) {
   prepareScratch(scratchDir, input);
+  if (science) {
+    return { handle: runScience(scratchDir, limits), sandbox: { mode: "local", docker: false } };
+  }
   if (computeLane === "docker-gpu") {
     const gpuHandle = runDockerGpu(scratchDir, limits, dataDir || path.dirname(scratchDir), input);
     if (gpuHandle) return { handle: gpuHandle, sandbox };

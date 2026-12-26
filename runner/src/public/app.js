@@ -87,11 +87,19 @@ document.getElementById("limitsForm").addEventListener("submit", async (ev) => {
   await refresh();
 });
 
-document.getElementById("causeSelect").addEventListener("change", async () => {
-  await post("/api/research-cause", {
-    researchCause: document.getElementById("causeSelect").value,
-  });
+async function changeResearch(causeId) {
+  await post("/api/research-cause", { causeId });
   await refresh();
+}
+
+document.getElementById("causeSelect").addEventListener("change", async () => {
+  await changeResearch(document.getElementById("causeSelect").value);
+});
+document.getElementById("changeResearchBtn").addEventListener("click", async () => {
+  await changeResearch(document.getElementById("causeSelectBanner").value);
+});
+document.getElementById("causeSelectBanner").addEventListener("change", async () => {
+  await changeResearch(document.getElementById("causeSelectBanner").value);
 });
 
 document.getElementById("laneForm").addEventListener("submit", async (ev) => {
@@ -129,14 +137,21 @@ function render(status) {
   const laneSelect = document.getElementById("laneSelect");
   if (document.activeElement !== laneSelect && lane.preference) laneSelect.value = lane.preference;
   const causeSelect = document.getElementById("causeSelect");
+  const causeSelectBanner = document.getElementById("causeSelectBanner");
   if (status.researchCauses && causeSelect.options.length !== status.researchCauses.length) {
-    causeSelect.innerHTML = status.researchCauses
+    const options = status.researchCauses
       .map((c) => "<option value='" + c.id + "'>" + c.cause + "</option>")
       .join("");
+    causeSelect.innerHTML = options;
+    causeSelectBanner.innerHTML = options;
   }
-  if (document.activeElement !== causeSelect && status.researchCause) {
-    causeSelect.value = status.researchCause;
-  }
+  if (document.activeElement !== causeSelect && status.researchCause) causeSelect.value = status.researchCause;
+  if (document.activeElement !== causeSelectBanner && status.researchCause) causeSelectBanner.value = status.researchCause;
+  const currentCause = (status.researchCauses || []).find((c) => c.id === status.researchCause) || {};
+  document.getElementById("researchCauseName").textContent = currentCause.cause || "Research";
+  document.getElementById("researchStudy").textContent = currentCause.studyTitle || "";
+  document.getElementById("researchDataset").textContent = currentCause.dataset || "";
+  document.getElementById("researchLicense").textContent = currentCause.license || "";
 
   kv(document.getElementById("sandbox"), [
     ["Mode", status.sandbox.mode === "docker" ? "Docker --network=none" : "Local Process"],
@@ -204,7 +219,9 @@ function render(status) {
     activeBody.classList.remove("hidden");
     kv(document.getElementById("activeMeta"), [
       ["Research", (a.researchLabel || "Lung Cancer") + " — " + (a.studyTitle || "Phase 1 Pilot")],
-      ["Workload", a.workload || "2D Heat Diffusion Parameter Sweep (Phase 1 Pilot)"],
+      ["Workload", a.workload || a.studyTitle || "—"],
+      ["Input", a.inputLabel || a.dataset || "—"],
+      ["Result", a.resultSummary || (a.progress && a.progress.note) || "running"],
       ["Unit", a.unitId],
       ["Role", a.role],
       ["Elapsed", fmtMs(a.elapsedMs)],
@@ -230,6 +247,10 @@ function render(status) {
         "<tr>" +
         "<td>" + u.unitId + "</td>" +
         "<td>" + (u.researchLabel || "Lung Cancer") + "</td>" +
+        "<td>" + (u.inputLabel || u.studyTitle || "—") + "</td>" +
+        "<td>" + (u.resultSummary || "—") +
+          (u.status === "verified" ? " <a href='/api/results/" + u.unitId + "' target='_blank'>View / Download Result</a>" : "") +
+          "</td>" +
         "<td class='status-" + u.status + "'>" + u.status + "</td>" +
         "<td class='duration'>" + unitDuration(u, status.active) + "</td>" +
         "<td class='hash'>" + (u.sha256 || "—") + "</td>" +

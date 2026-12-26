@@ -35,6 +35,7 @@ function startServer(env) {
       ...env,
       PBD_NO_OPEN: "1",
       PBD_FORCE_LOCAL: "1",
+      PBD_OFFLINE: "1",
       PBD_SKIP_DOCKER_GPU: "1",
       PBD_COMPUTE_LANE: env.PBD_COMPUTE_LANE || "cpu",
       PBD_CONTINUOUS: env.PBD_CONTINUOUS || "0",

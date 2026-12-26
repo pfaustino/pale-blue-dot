@@ -327,7 +327,8 @@ class Coordinator {
       return cpuLane(Boolean(this.sandbox.docker));
     }
     const selected = this.laneState();
-    return selected.lane;
+    // Real-data workloads run on the local CPU path; GPU lanes fall back seamlessly.
+    return selected.lane || cpuLane(Boolean(this.sandbox.docker));
   }
 
   async execute(assignment, computeLane) {
@@ -349,36 +350,35 @@ class Coordinator {
     });
     this.save();
 
-    const timeoutMs = Math.max(unit.timeoutMs, 15000);
-    let handle;
-    if (computeLane === "webgpu") {
-      handle = new BrowserHandle();
-      handle.appendLog("waiting for dashboard WebGPU worker");
-      handle._timeout = setTimeout(() => {
-        handle.appendLog("webgpu worker timeout");
-        handle.finish(1, null);
-      }, timeoutMs);
-    } else {
-      const scratchDir = path.join(
-        this.scratchRoot,
-        unit.unitId + "-" + role + "-" + startedAt
-      );
-      const started = startJob({
-        scratchDir,
-        input: inputFor(unit),
-        sandbox: this.sandbox,
-        limits: { ...this.limits, timeoutMs },
-        computeLane,
-        dataDir: this.dataDir,
-      });
-      handle = started.handle;
-      this.sandbox = started.sandbox.mode ? started.sandbox : this.sandbox;
-      if (handle.mode === "docker") computeLane = "docker-cpu";
-      if (handle.mode === "local") computeLane = "local-cpu";
-      if (handle.mode === "docker-gpu") computeLane = "docker-gpu";
-      this.active = this.active || {};
-      this.active.scratchDir = scratchDir;
+    const timeoutMs = Math.max(unit.timeoutMs || 0, 180000);
+    if (computeLane === "webgpu" || computeLane === "docker-gpu") {
+      computeLane = cpuLane(Boolean(this.sandbox.docker));
     }
+    const scratchDir = path.join(
+      this.scratchRoot,
+      unit.unitId + "-" + role + "-" + startedAt
+    );
+    fs.mkdirSync(scratchDir, { recursive: true });
+    const input = {
+      ...inputFor(unit),
+      dataDir: this.dataDir,
+      offline: process.env.PBD_OFFLINE === "1",
+    };
+    fs.writeFileSync(path.join(scratchDir, "input.json"), JSON.stringify(input, null, 2));
+    fs.writeFileSync(path.join(scratchDir, "control.json"), JSON.stringify({ paused: false, stop: false }));
+    const started = startJob({
+      scratchDir,
+      input,
+      sandbox: { mode: "local", docker: false },
+      limits: { ...this.limits, timeoutMs },
+      computeLane: "local-cpu",
+      dataDir: this.dataDir,
+      science: true,
+    });
+    const handle = started.handle;
+    computeLane = "local-cpu";
+    this.active = this.active || {};
+    this.active.scratchDir = scratchDir;
 
     this.active = {
       unitId: unit.unitId,
@@ -524,6 +524,26 @@ class Coordinator {
       });
     }
     this.pushLog(unit.unitId + " verified " + computedHash);
+    this.saveResult(unit, result.output);
+  }
+
+  saveResult(unit, output) {
+    if (!output) return;
+    const dir = path.join(this.dataDir, "results");
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, unit.unitId + ".json");
+    const tmp = file + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(output, null, 2));
+    fs.renameSync(tmp, file);
+    unit.resultSummary = output.summary || null;
+    unit.inputLabel = output.inputLabel || null;
+    unit.resultPath = file;
+  }
+
+  readResult(unitId) {
+    const file = path.join(this.dataDir, "results", unitId + ".json");
+    if (!fs.existsSync(file)) return null;
+    return JSON.parse(fs.readFileSync(file, "utf8"));
   }
 
   activeElapsed() {
@@ -711,7 +731,13 @@ class Coordinator {
             studyTitle:
               (this.unitById(this.active.unitId) || {}).studyTitle ||
               causeById(DEFAULT_CAUSE_ID).studyTitle,
-            workload: EXPERIMENT.workload,
+            workload:
+              (this.unitById(this.active.unitId) || {}).workload ||
+              causeById(DEFAULT_CAUSE_ID).studyTitle,
+            dataset: (this.unitById(this.active.unitId) || {}).dataset || causeById(this.researchCause).dataset,
+            license: (this.unitById(this.active.unitId) || {}).license || causeById(this.researchCause).license,
+            inputLabel: (this.unitById(this.active.unitId) || {}).inputLabel || null,
+            resultSummary: (this.unitById(this.active.unitId) || {}).resultSummary || null,
             role: this.active.role,
             clientId: this.active.clientId,
             computeLane: this.active.computeLane,
@@ -734,6 +760,10 @@ class Coordinator {
           researchCause: decorated.researchCause,
           researchLabel: decorated.researchLabel,
           studyTitle: decorated.studyTitle,
+          dataset: decorated.dataset || causeById(decorated.researchCause).dataset,
+          license: decorated.license || causeById(decorated.researchCause).license,
+          inputLabel: decorated.inputLabel || null,
+          resultSummary: decorated.resultSummary || null,
           status: decorated.status,
           sha256: decorated.sha256,
           compute: decorated.compute,

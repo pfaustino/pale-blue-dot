@@ -58,6 +58,21 @@ h2 { margin: 0 0 12px; font-size: 16px; font-weight: 600; }
 .btn.pause { background: var(--pause); color: #1a0c06; min-width: 110px; }
 .btn.resume { background: var(--ok); color: #062016; min-width: 110px; }
 
+a { color: #8ec8ff; }
+td { white-space: normal; }
+.research-banner {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  align-items: center;
+  background: #102433;
+  border: 1px solid #2b5570;
+  border-radius: 14px;
+  padding: 16px 18px;
+  margin-bottom: 16px;
+}
+.research-banner h2 { margin: 0 0 6px; font-size: 28px; }
+.research-change { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
 .banner {
   background: #3a2a12;
   color: #f3d7a1;

@@ -82,6 +82,7 @@ describe("research cause API", () => {
         PBD_QUEUE: "1",
         PBD_NO_OPEN: "1",
         PBD_FORCE_LOCAL: "1",
+      PBD_OFFLINE: "1",
         PBD_SKIP_DOCKER_GPU: "1",
         PBD_COMPUTE_LANE: "cpu",
         PBD_CONTINUOUS: "0",
@@ -121,7 +122,7 @@ describe("research cause API", () => {
     }).then((r) => r.json());
     assert.equal(queued.queued[0].researchCause, "parkinsons");
     assert.equal(queued.queued[0].researchLabel, "Parkinson's");
-    assert.match(queued.queued[0].studyTitle, /Deep-Brain Thermal Safety/);
+    assert.match(queued.queued[0].studyTitle, /Gait dynamics/);
 
     const verified = await waitFor(async () => {
       const status = await fetch("http://127.0.0.1:" + port + "/api/status").then((r) => r.json());
@@ -179,6 +180,7 @@ describe("CORS and private network access", () => {
         PBD_QUEUE: "1",
         PBD_NO_OPEN: "1",
         PBD_FORCE_LOCAL: "1",
+      PBD_OFFLINE: "1",
         PBD_SKIP_DOCKER_GPU: "1",
         PBD_COMPUTE_LANE: "cpu",
         PBD_CONTINUOUS: "0",

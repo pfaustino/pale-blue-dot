@@ -30,6 +30,22 @@
 
     <div id="banner" class="banner hidden"></div>
 
+    <section id="researchBanner" class="research-banner">
+      <div>
+        <p class="eyebrow">Currently Running Research</p>
+        <h2 id="researchCauseName">Lung Cancer</h2>
+        <p id="researchStudy" class="sub">EGFR rigid docking of ChEMBL compounds (PDB 1M17)</p>
+        <p id="researchDataset" class="hint">RCSB PDB 1M17 · ChEMBL_37 · PubChem</p>
+        <span id="researchLicense" class="pill">CC0 / CC BY-SA 3.0</span>
+      </div>
+      <div class="research-change">
+        <label class="cause-picker">Change Research
+          <select id="causeSelectBanner"></select>
+        </label>
+        <button id="changeResearchBtn" class="btn" type="button">Change</button>
+      </div>
+    </section>
+
     <section class="grid">
       <article class="card">
         <h2>This machine</h2>
@@ -90,6 +106,8 @@
             <tr>
               <th>Unit</th>
               <th>Research</th>
+              <th>Workload / Input</th>
+              <th>Result</th>
               <th>Status</th>
               <th>Duration</th>
               <th>SHA-256</th>
