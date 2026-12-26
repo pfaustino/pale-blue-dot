@@ -14,6 +14,8 @@ const RESEARCH_CAUSES = [
   {
     id: "lung-cancer",
     cause: "Lung Cancer",
+    missionLead: "Finding a cure for",
+    missionName: "Lung Cancer",
     studyTitle: "EGFR rigid docking of ChEMBL compounds (PDB 1M17)",
     dataset: "RCSB PDB 1M17 · ChEMBL_37 · PubChem",
     license: "CC0 / CC BY-SA 3.0",
@@ -23,6 +25,8 @@ const RESEARCH_CAUSES = [
   {
     id: "parkinsons",
     cause: "Parkinson's",
+    missionLead: "Finding a cure for",
+    missionName: "Parkinson's",
     studyTitle: "Gait dynamics and voice biomarkers",
     dataset: "PhysioNet gaitpdb · UCI 174",
     license: "ODC-BY 1.0 / CC BY 4.0",
@@ -32,6 +36,8 @@ const RESEARCH_CAUSES = [
   {
     id: "alzheimers",
     cause: "Alzheimer's",
+    missionLead: "Finding a cure for",
+    missionName: "Alzheimer's",
     studyTitle: "Resting EEG spectral slowing (OpenNeuro ds004504)",
     dataset: "OpenNeuro ds004504",
     license: "CC0",
@@ -41,6 +47,8 @@ const RESEARCH_CAUSES = [
   {
     id: "epilepsy",
     cause: "Epilepsy",
+    missionLead: "Finding a cure for",
+    missionName: "Epilepsy",
     studyTitle: "CHB-MIT scalp EEG seizure detection",
     dataset: "PhysioNet CHB-MIT",
     license: "ODC-BY 1.0",
@@ -50,6 +58,8 @@ const RESEARCH_CAUSES = [
   {
     id: "climate-oceans",
     cause: "Climate & Oceans",
+    missionLead: "Protecting",
+    missionName: "Earth's Oceans & Climate",
     studyTitle: "NOAA buoy SST trends and marine heatwaves",
     dataset: "NOAA NDBC historical stdmet",
     license: "US Government work, public domain",
@@ -59,6 +69,9 @@ const RESEARCH_CAUSES = [
   {
     id: "antimicrobial-resistance",
     cause: "Antimicrobial Resistance",
+    missionLead: "Stopping",
+    missionName: "Drug-Resistant Superbugs",
+    missionContext: "Antimicrobial Resistance",
     studyTitle: "A. baumannii CO-ADD similarity screen",
     dataset: "ChEMBL CHEMBL4296188",
     license: "CC BY-SA 3.0",
@@ -68,6 +81,8 @@ const RESEARCH_CAUSES = [
   {
     id: "clean-energy",
     cause: "Clean Energy Materials",
+    missionLead: "Unlocking",
+    missionName: "Next-Gen Clean Energy",
     studyTitle: "JARVIS-DFT battery and photovoltaic screen",
     dataset: "NIST JARVIS-DFT jdft_3d-12-12-2022",
     license: "NIST / US Government work, public domain",

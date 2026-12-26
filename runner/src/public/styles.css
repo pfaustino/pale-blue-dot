@@ -81,8 +81,26 @@ td { white-space: normal; }
   padding: 16px 18px;
   margin-bottom: 16px;
 }
-.research-banner h2 { color: var(--cause-2); }
-.research-banner h2 { margin: 0 0 6px; font-size: 28px; }
+.research-banner h2 {
+  margin: 0 0 6px;
+  font-size: clamp(28px, 4vw, 42px);
+  line-height: 1.1;
+  font-weight: 650;
+  color: var(--text);
+}
+.mission-cause {
+  display: inline;
+  color: var(--cause);
+  font-weight: 800;
+  text-shadow: 0 0 18px color-mix(in srgb, var(--cause) 45%, transparent);
+}
+.mission-context {
+  margin: 0 0 6px;
+  color: var(--cause-2);
+  font-size: 14px;
+  letter-spacing: 0.04em;
+}
+.mission-context:empty { display: none; }
 .research-change { display: flex; gap: 8px; align-items: end; flex-wrap: wrap; }
 .banner {
   background: #3a2a12;
@@ -315,6 +333,7 @@ td.duration { white-space: nowrap; font-variant-numeric: tabular-nums; }
   body { padding: 16px; }
   .grid { grid-template-columns: 1fr; }
   .top { flex-direction: column; }
+  .research-banner { flex-direction: column; align-items: flex-start; }
   .progress-hero { flex-direction: column; align-items: flex-start; }
   .cause-bar { grid-template-columns: 1fr; }
 }

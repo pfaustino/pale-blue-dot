@@ -278,7 +278,12 @@ function render(status) {
   if (document.activeElement !== causeSelect && status.researchCause) causeSelect.value = status.researchCause;
   if (document.activeElement !== causeSelectBanner && status.researchCause) causeSelectBanner.value = status.researchCause;
   const currentCause = (status.researchCauses || []).find((c) => c.id === status.researchCause) || {};
-  document.getElementById("researchCauseName").textContent = currentCause.cause || "Research";
+  const missionLead = currentCause.missionLead || "Finding a cure for";
+  const missionName = currentCause.missionName || currentCause.cause || "Research";
+  document.getElementById("researchLead").textContent = missionLead;
+  document.getElementById("researchCauseName").textContent = missionName;
+  document.getElementById("researchContext").textContent = currentCause.missionContext || "";
+  document.title = missionLead + " " + missionName + " · Pale Blue Dot";
   document.getElementById("researchStudy").textContent = currentCause.studyTitle || "";
   document.getElementById("researchDataset").textContent = currentCause.dataset || "";
   document.getElementById("researchLicense").textContent = currentCause.license || "";
