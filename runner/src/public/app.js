@@ -8,6 +8,15 @@ function fmtMs(ms) {
   return m + "m " + String(r).padStart(2, "0") + "s";
 }
 
+function fmtComputeTime(ms) {
+  const value = Math.max(0, Number(ms) || 0);
+  if (value < 1000) return Math.round(value) + "ms";
+  const totalSec = Math.round(value / 1000);
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return m + "m " + String(s).padStart(2, "0") + "s";
+}
+
 function fmtDuration(ms) {
   if (ms == null || !Number.isFinite(Number(ms))) return "—";
   const value = Math.max(0, Number(ms));
@@ -167,11 +176,19 @@ function render(status) {
   if (document.activeElement !== cpusInput) cpusInput.value = status.limits.cpus;
   if (document.activeElement !== memoryInput) memoryInput.value = status.limits.memoryMb;
 
+  const estimated = Number(status.balances.estimatedPaidTierUsd || 0);
+  const estimateLabel =
+    estimated > 0 && estimated < 0.0001
+      ? "$" + estimated.toFixed(6) + " est."
+      : estimated > 0 && estimated < 0.01
+        ? "$" + estimated.toFixed(4) + " est."
+        : "$" + estimated.toFixed(2) + " est.";
+  const slices = Number(status.balances.verifiedUniqueSlices || 0);
   kv(document.getElementById("credits"), [
-    ["Credits", status.balances.credits],
-    ["USD equiv.", "$" + status.balances.usd.toFixed(6)],
-    ["Posted rate", "$" + status.balances.postedUsdPerHour.toFixed(2) + " / hour"],
-    ["Cruncher share", Math.round(status.balances.cruncherShare * 100) + "%"],
+    ["Real Payout", "$" + Number(status.balances.realUsd || 0).toFixed(2)],
+    ["Verified Unique Slices", slices + (slices === 1 ? " slice" : " slices")],
+    ["Verified Compute Time", fmtComputeTime(status.balances.verifiedComputeMs || 0)],
+    ["Estimated Paid-Tier Value (Simulated)", estimateLabel],
   ]);
 
   const notices = [];

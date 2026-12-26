@@ -294,17 +294,36 @@ class Coordinator {
   }
 
   creditsFor(elapsedMs) {
-    const hours = elapsedMs / 3600000;
+    const hours = Math.max(0, Number(elapsedMs) || 0) / 3600000;
     const researcherUsd = POSTED_USD_PER_HOUR * hours;
     const cruncherUsd = researcherUsd * CRUNCHER_SHARE;
-    const credits = Math.round((cruncherUsd / CREDIT_USD) * 1000) / 1000;
+    const credits = cruncherUsd / CREDIT_USD;
     return {
       hours,
       researcherUsd: roundUsd(researcherUsd),
       cruncherUsd: roundUsd(cruncherUsd),
       platformUsd: roundUsd(researcherUsd - cruncherUsd),
-      credits,
+      credits: roundUsd(credits),
     };
+  }
+
+  creditKey(unit) {
+    const sliceKey =
+      (unit.slice && (unit.slice.id || unit.slice.progress)) ||
+      unit.inputLabel ||
+      unit.unitId;
+    return [unit.researchCause || DEFAULT_CAUSE_ID, sliceKey, unit.sha256 || ""].join("|");
+  }
+
+  alreadyCredited(unit) {
+    const key = this.creditKey(unit);
+    return this.units.some(
+      (other) =>
+        other !== unit &&
+        other.status === "verified" &&
+        other.creditKey === key &&
+        Number(other.creditedUsd || 0) > 0
+    );
   }
 
   queueUnits(count) {
@@ -571,23 +590,30 @@ class Coordinator {
       researchLabel: unit.researchLabel || causeById(DEFAULT_CAUSE_ID).cause,
     });
 
-    for (const pass of [unit.compute, unit.verify]) {
-      const pay = this.creditsFor(pass.elapsedMs);
-      this.ledger.append("credit_granted", {
-        unitId: unit.unitId,
-        role: pass.role,
-        clientId: pass.clientId,
-        credits: pay.credits,
-        usd: pay.cruncherUsd,
-        researcherUsd: pay.researcherUsd,
-        platformUsd: pay.platformUsd,
-        sha256: computedHash,
-        computeLane: pass.computeLane,
-        gpuName: pass.gpuName,
-        simulated: true,
-        phase: 1,
-      });
-    }
+    const duplicate = this.alreadyCredited(unit);
+    const computeMs = unit.compute && unit.compute.elapsedMs ? unit.compute.elapsedMs : 0;
+    const pay = duplicate ? this.creditsFor(0) : this.creditsFor(computeMs);
+    unit.creditKey = this.creditKey(unit);
+    unit.creditedUsd = pay.cruncherUsd;
+    unit.creditedComputeMs = duplicate ? 0 : computeMs;
+    this.ledger.append("credit_granted", {
+      unitId: unit.unitId,
+      role: "compute",
+      clientId: unit.compute.clientId,
+      credits: pay.credits,
+      usd: pay.cruncherUsd,
+      researcherUsd: pay.researcherUsd,
+      platformUsd: pay.platformUsd,
+      computeDurationMs: duplicate ? 0 : computeMs,
+      duplicateSlice: duplicate,
+      creditKey: unit.creditKey,
+      sha256: computedHash,
+      computeLane: unit.compute.computeLane,
+      gpuName: unit.compute.gpuName,
+      simulated: true,
+      realUsd: 0,
+      phase: 1,
+    });
     this.pushLog(unit.unitId + " verified " + computedHash);
     this.saveResult(unit, result.output);
   }
@@ -738,19 +764,28 @@ class Coordinator {
   }
 
   balances() {
-    let credits = 0;
-    let usd = 0;
-    for (const entry of this.ledger.entries) {
-      if (entry.type === "credit_granted") {
-        credits += Number(entry.payload.credits || 0);
-        usd += Number(entry.payload.usd || 0);
-      }
+    const seen = new Set();
+    let uniqueSlices = 0;
+    let computeMs = 0;
+    for (const unit of this.units) {
+      if (unit.status !== "verified" || !unit.compute) continue;
+      const key = unit.creditKey || this.creditKey(unit);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      uniqueSlices += 1;
+      computeMs += Number(unit.compute.elapsedMs || 0);
     }
+    const pay = this.creditsFor(computeMs);
     return {
-      credits: Math.round(credits * 1000) / 1000,
-      usd: roundUsd(usd),
+      credits: pay.credits,
+      usd: pay.cruncherUsd,
+      estimatedPaidTierUsd: pay.cruncherUsd,
+      realUsd: 0,
+      verifiedUniqueSlices: uniqueSlices,
+      verifiedComputeMs: computeMs,
       postedUsdPerHour: POSTED_USD_PER_HOUR,
       cruncherShare: CRUNCHER_SHARE,
+      paidTierUsdPerHour: POSTED_USD_PER_HOUR * CRUNCHER_SHARE,
       creditUsd: CREDIT_USD,
       simulated: true,
     };
