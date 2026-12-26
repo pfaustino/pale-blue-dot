@@ -465,7 +465,7 @@ function slicesFor(causeId) {
     return files.map((file, index) => slice(index, files.length, file, file.split("/").pop(), { file, caseId: file.split("/")[0] }));
   }
   if (causeId === "parkinsons") {
-    const files = off ? ["GaCo01_01.txt", "GaPt03_01.txt", "GaCo02_01.txt", "GaPt04_01.txt"] : GAIT_FILES;
+    const files = off ? ["GaCo01_01.txt", "GaPt03_01.txt", "GaCo02_01.txt", "GaPt04_01.txt"] : GAIT_FILES.filter((file) => /_01\.txt$/.test(file));
     return files.map((file, index) => slice(index, files.length, file, file, { file }));
   }
   if (causeId === "alzheimers") {
@@ -524,4 +524,75 @@ function sliceAt(causeId, index) {
   return slicesFor(causeId)[index] || null;
 }
 
-module.exports = { slicesFor, catalogSize, sliceAt, EPILEPSY_FILES };
+function tierLabel(causeId, tier) {
+  const n = Number(tier) || 1;
+  if (causeId === "epilepsy") {
+    return n >= 2 ? "Tier 2 · Full CHB-MIT (686 recordings)" : "Tier 1 · Seizure-annotated CHB-MIT (141 recordings)";
+  }
+  if (causeId === "lung-cancer") return n >= 2 ? "Tier 2 · Deeper ChEMBL_37 EGFR compounds" : "Tier 1 · First ChEMBL EGFR ligands";
+  if (causeId === "parkinsons") return n >= 2 ? "Tier 2 · Remaining gaitpdb recordings" : "Tier 1 · Primary gait recordings";
+  if (causeId === "alzheimers") return n >= 2 ? "Tier 2 · Raw OpenNeuro ds004504 EEG" : "Tier 1 · Preprocessed ds004504 derivatives";
+  if (causeId === "climate-oceans") return n >= 2 ? "Tier 2 · Additional NOAA NDBC buoys" : "Tier 1 · Long-running NOAA buoys";
+  if (causeId === "antimicrobial-resistance") return n >= 2 ? "Tier 2 · Radius-3 CO-ADD similarity screen" : "Tier 1 · CO-ADD similarity screen";
+  if (causeId === "clean-energy") return n >= 2 ? "Tier 2 · JARVIS photovoltaic ranking pass" : "Tier 1 · JARVIS-DFT materials screen";
+  return "Tier " + n;
+}
+
+function expansionSlices(causeId, tier, recordsText) {
+  const off = offline();
+  const n = Number(tier) || 1;
+  if (n <= 1) return slicesFor(causeId);
+  if (causeId === "epilepsy") {
+    const text = recordsText || "";
+    const files = text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.endsWith(".edf"));
+    const list = files.length ? files : off ? ["chb01/chb01_03.edf", "chb01/chb01_04.edf", "chb01/chb01_01.edf", "chb01/chb01_02.edf"] : [];
+    return list.map((file, index) => slice(index, list.length, file, file.split("/").pop(), { file, caseId: file.split("/")[0], tier: 2 }));
+  }
+  if (causeId === "parkinsons") {
+    const files = off ? ["GaCo01_01.txt", "GaPt03_01.txt", "GaCo02_01.txt", "GaPt04_01.txt", "GaCo02_02.txt", "GaCo03_02.txt"] : GAIT_FILES;
+    return files.map((file, index) => slice(index, files.length, file, file, { file, tier: 2 }));
+  }
+  if (causeId === "alzheimers") {
+    const subjects = off ? ["sub-001", "sub-002", "sub-003", "sub-004"] : AD_SUBJECTS;
+    return subjects.map((id, index) => slice(index, subjects.length, "raw/" + id, id + " raw", { subject: id, subset: "raw", tier: 2 }));
+  }
+  if (causeId === "climate-oceans") {
+    const stations = off
+      ? ["46042", "46025", "44025", "41010", "46026", "46011"]
+      : BUOYS.concat(["46012", "46013", "46014", "46015", "46022", "46023", "46027", "46028", "46029", "46047", "46050", "46053", "46054", "46059", "46069", "46086"]);
+    return stations.map((station, index) => slice(index, stations.length, station, "NOAA buoy " + station, { station, tier: 2 }));
+  }
+  if (causeId === "lung-cancer") {
+    const total = off ? 10 : 500;
+    return Array.from({ length: total }, (_, index) =>
+      slice(index, total, "ligand-" + index, "EGFR ligand slice " + (index + 1), { ligandIndex: index, tier: 2 })
+    );
+  }
+  if (causeId === "antimicrobial-resistance") {
+    const size = off ? 5 : 1000;
+    const totalMols = off ? 20 : 21505;
+    const total = Math.ceil(totalMols / size);
+    return Array.from({ length: total }, (_, index) => {
+      const start = index * size;
+      const end = Math.min(totalMols, start + size);
+      return slice(index, total, "r3-mols-" + start + "-" + end, "radius-3 molecules " + start + "–" + end, { start, end, size, radius: 3, tier: 2 });
+    });
+  }
+  if (causeId === "clean-energy") {
+    const size = off ? 4 : 2000;
+    const totalMats = off ? 12 : 75993;
+    const total = Math.ceil(totalMats / size);
+    return Array.from({ length: total }, (_, index) => {
+      const start = index * size;
+      const end = Math.min(totalMats, start + size);
+      return slice(index, total, "pv-" + start + "-" + end, "PV pass batch #" + (index + 1), { start, end, size, pass: "pv", tier: 2 });
+    });
+  }
+  return slicesFor(causeId);
+}
+
+function maxTier(causeId) {
+  return 2;
+}
+
+module.exports = { slicesFor, catalogSize, sliceAt, expansionSlices, tierLabel, maxTier, EPILEPSY_FILES };

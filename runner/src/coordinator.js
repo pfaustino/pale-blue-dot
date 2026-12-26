@@ -19,7 +19,8 @@ const {
   causeById,
 } = require("./workunits");
 const { detectGpus, primaryGpu } = require("./gpu");
-const { sliceAt, catalogSize, slicesFor } = require("./catalog");
+const { sliceAt, catalogSize, slicesFor, expansionSlices, tierLabel, maxTier } = require("./catalog");
+const { getDataset } = require("./datasets");
 const { normalizePreference, selectComputeLane, isGpuLane, cpuLane } = require("./lanes");
 
 const POSTED_USD_PER_HOUR = 0.2;
@@ -106,6 +107,8 @@ class Coordinator {
     this.units = [];
     this.causeCursors = {};
     this.catalogComplete = {};
+    this.causeTiers = {};
+    this.expandedSlices = {};
     this.loadOrSeed();
     if (this.ledger.entries.length === 0) {
       this.ledger.append("ledger_opened", {
@@ -205,11 +208,14 @@ class Coordinator {
         this.units = this.units.map((unit) => decorateUnit(unit));
         this.causeCursors = state.causeCursors || {};
         this.catalogComplete = state.catalogComplete || {};
+        this.causeTiers = state.causeTiers || {};
+        this.expandedSlices = state.expandedSlices || {};
         for (const unit of this.units) {
           if (unit.status === "assigned") unit.status = "queued";
           if (unit.status === "verifying") unit.status = "unverified";
         }
         this.ensureSlices();
+        this.save();
         return;
       }
     }
@@ -243,17 +249,162 @@ class Coordinator {
     }
   }
 
+  activeSlices(causeId) {
+    const cause = causeId || this.researchCause;
+    if (this.expandedSlices[cause] && this.expandedSlices[cause].length) return this.expandedSlices[cause];
+    return slicesFor(cause);
+  }
+
   nextSlice(causeId) {
     const cause = causeId || this.researchCause;
-    const index = this.causeCursors[cause] || 0;
-    const slice = sliceAt(cause, index);
+    const catalog = this.activeSlices(cause);
+    const used = new Set(
+      this.units
+        .filter((unit) => (unit.researchCause || DEFAULT_CAUSE_ID) === cause && unit.slice && unit.slice.id)
+        .map((unit) => unit.slice.id)
+    );
+    const slice = catalog.find((item) => !used.has(item.id));
     if (!slice) {
       this.catalogComplete[cause] = true;
+      this.causeCursors[cause] = catalog.length;
       return null;
     }
-    this.causeCursors[cause] = index + 1;
-    this.catalogComplete[cause] = this.causeCursors[cause] >= catalogSize(cause);
+    this.causeCursors[cause] = catalog.findIndex((item) => item.id === slice.id) + 1;
+    this.catalogComplete[cause] = used.size + 1 >= catalog.length;
     return slice;
+  }
+
+  retryBackoffMs() {
+    return Number(process.env.PBD_RETRY_BACKOFF_MS || 15000);
+  }
+
+  requeueQuarantines(causeId) {
+    const cause = causeId || this.researchCause;
+    const now = Date.now();
+    let changed = 0;
+    for (const unit of this.units) {
+      if ((unit.researchCause || DEFAULT_CAUSE_ID) !== cause) continue;
+      if (unit.status !== "quarantined") continue;
+      const retries = Number(unit.retryCount || 0);
+      if (retries >= 2) continue;
+      if (unit.retryAfter && now < unit.retryAfter) continue;
+      unit.retryCount = retries + 1;
+      unit.retryAfter = now + this.retryBackoffMs() * unit.retryCount;
+      unit.status = "queued";
+      unit.compute = null;
+      unit.verify = null;
+      unit.sha256 = null;
+      changed++;
+      this.ledger.append("unit_requeued", {
+        unitId: unit.unitId,
+        researchCause: cause,
+        retryCount: unit.retryCount,
+        slice: unit.slice || null,
+      });
+      this.pushLog("Retrying quarantined " + unit.unitId + " attempt " + unit.retryCount);
+    }
+    if (changed) this.save();
+    return changed;
+  }
+
+  async loadEpilepsyRecords() {
+    const fallback = path.join(__dirname, "..", "fixtures", "epilepsy", "RECORDS");
+    try {
+      const got = await getDataset({
+        dataDir: this.dataDir,
+        causeId: "epilepsy",
+        fileName: "RECORDS",
+        url: "https://physionet.org/files/chbmit/1.0.0/RECORDS",
+        license: "ODC-BY 1.0",
+        source: "PhysioNet CHB-MIT",
+        offline: process.env.PBD_OFFLINE === "1",
+        fixturePath: fallback,
+      });
+      return fs.readFileSync(got.path, "utf8");
+    } catch {
+      return fs.readFileSync(fallback, "utf8");
+    }
+  }
+
+  async expandCause(causeId) {
+    const cause = causeId || this.researchCause;
+    const tier = Number(this.causeTiers[cause] || 1);
+    if (tier >= maxTier(cause)) return false;
+    let recordsText = "";
+    if (cause === "epilepsy") recordsText = await this.loadEpilepsyRecords();
+    const nextTier = tier + 1;
+    const slices = expansionSlices(cause, nextTier, recordsText);
+    if (!slices.length) return false;
+    this.causeTiers[cause] = nextTier;
+    this.expandedSlices[cause] = slices;
+    this.catalogComplete[cause] = false;
+    this.ledger.append("catalog_expanded", {
+      researchCause: cause,
+      tier: nextTier,
+      slices: slices.length,
+      label: tierLabel(cause, nextTier),
+    });
+    this.pushLog("Expanded " + cause + " to " + tierLabel(cause, nextTier));
+    this.save();
+    return true;
+  }
+
+  causeHasWork(causeId) {
+    if (this.units.some((unit) => (unit.researchCause || DEFAULT_CAUSE_ID) === causeId && (unit.status === "queued" || unit.status === "assigned" || unit.status === "unverified" || unit.status === "verifying"))) {
+      return true;
+    }
+    if (this.units.some((unit) => (unit.researchCause || DEFAULT_CAUSE_ID) === causeId && unit.status === "quarantined" && Number(unit.retryCount || 0) < 2)) {
+      return true;
+    }
+    const catalog = this.activeSlices(causeId);
+    const used = new Set(
+      this.units.filter((unit) => (unit.researchCause || DEFAULT_CAUSE_ID) === causeId && unit.slice).map((unit) => unit.slice.id)
+    );
+    if (catalog.some((slice) => !used.has(slice.id))) return true;
+    return Number(this.causeTiers[causeId] || 1) < maxTier(causeId);
+  }
+
+  async advanceContinuous() {
+    this.requeueQuarantines(this.researchCause);
+    if (this.nextAssignment()) return true;
+    if (this.nextSlicePeek(this.researchCause)) {
+      this.queueUnits(1);
+      return Boolean(this.nextAssignment());
+    }
+    if (await this.expandCause(this.researchCause)) {
+      this.queueUnits(1);
+      return Boolean(this.nextAssignment());
+    }
+    const causes = require("./workunits").RESEARCH_CAUSES.map((cause) => cause.id);
+    const start = Math.max(0, causes.indexOf(this.researchCause));
+    for (let step = 1; step <= causes.length; step++) {
+      const next = causes[(start + step) % causes.length];
+      if (next === this.researchCause) continue;
+      if (!this.causeHasWork(next)) continue;
+      const previous = this.researchCause;
+      this.researchCause = next;
+      this.ledger.append("cause_auto_advanced", {
+        from: previous,
+        to: next,
+        researchCause: next,
+      });
+      this.pushLog("Continuous Mode advanced from " + previous + " to " + next);
+      this.save();
+      this.requeueQuarantines(next);
+      if (!this.nextSlicePeek(next)) await this.expandCause(next);
+      this.queueUnits(1);
+      return Boolean(this.nextAssignment());
+    }
+    return false;
+  }
+
+  nextSlicePeek(causeId) {
+    const cause = causeId || this.researchCause;
+    const catalog = this.activeSlices(cause);
+    const used = new Set(
+      this.units.filter((unit) => (unit.researchCause || DEFAULT_CAUSE_ID) === cause && unit.slice).map((unit) => unit.slice.id)
+    );
+    return catalog.find((slice) => !used.has(slice.id)) || null;
   }
 
   save() {
@@ -269,6 +420,8 @@ class Coordinator {
           continuous: this.continuous,
           causeCursors: this.causeCursors,
           catalogComplete: this.catalogComplete,
+          causeTiers: this.causeTiers,
+          expandedSlices: this.expandedSlices,
         },
         null,
         2
@@ -387,10 +540,7 @@ class Coordinator {
     if (this.running || this.paused) return;
     let assignment = this.nextAssignment();
     if (!assignment && this.continuous) {
-      if (this.catalogComplete[this.researchCause]) {
-        return;
-      }
-      this.queueUnits(1);
+      await this.advanceContinuous();
       assignment = this.nextAssignment();
     }
     if (!assignment) return;
@@ -855,20 +1005,27 @@ class Coordinator {
       researchCauses: RESEARCH_CAUSES,
       causeCursors: this.causeCursors,
       catalogComplete: this.catalogComplete,
+      catalogTier: tierLabel(this.researchCause, this.causeTiers[this.researchCause] || 1),
       catalogProgress: this.catalogComplete[this.researchCause]
-        ? "Catalog complete: " + catalogSize(this.researchCause) + "/" + catalogSize(this.researchCause) + " slices processed"
-        : "Slice " + ((this.causeCursors[this.researchCause] || 0)) + " of " + catalogSize(this.researchCause) + " assigned",
-      catalogs: RESEARCH_CAUSES.map((cause) => ({
-        id: cause.id,
-        cause: cause.cause,
-        size: catalogSize(cause.id),
-        slices: slicesFor(cause.id).map((slice) => ({
-          index: slice.index,
-          id: slice.id,
-          label: slice.label,
-          progress: slice.progress,
-        })),
-      })),
+        ? "Catalog complete: " + this.activeSlices(this.researchCause).length + "/" + this.activeSlices(this.researchCause).length + " slices processed"
+        : tierLabel(this.researchCause, this.causeTiers[this.researchCause] || 1) + " · " +
+          "Slice " + ((this.causeCursors[this.researchCause] || 0)) + " of " + this.activeSlices(this.researchCause).length + " assigned",
+      catalogs: RESEARCH_CAUSES.map((cause) => {
+        const slices = this.activeSlices(cause.id);
+        return {
+          id: cause.id,
+          cause: cause.cause,
+          tier: Number(this.causeTiers[cause.id] || 1),
+          tierLabel: tierLabel(cause.id, this.causeTiers[cause.id] || 1),
+          size: slices.length,
+          slices: slices.map((slice) => ({
+            index: slice.index,
+            id: slice.id,
+            label: slice.label,
+            progress: slice.progress,
+          })),
+        };
+      }),
       units: this.units.map((u) => {
         const decorated = decorateUnit(u);
         return {

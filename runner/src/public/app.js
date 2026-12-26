@@ -161,7 +161,9 @@ function renderProgress(status) {
   const noun = status.researchCause === "epilepsy" ? "recordings" : "slices";
   document.getElementById("heroTitle").textContent = (activeCatalog.cause || "Research") + " progress";
   document.getElementById("heroMeta").textContent =
+    (status.catalogTier || activeCatalog.tierLabel || "Tier 1") + " · " +
     verified + " of " + total + " " + noun + " · " + pct.toFixed(1) + "%";
+  document.getElementById("sliceMap").classList.toggle("dense", total > 300);
   document.getElementById("heroBar").style.width = pct + "%";
   const ring = document.getElementById("ringValue");
   const circ = 2 * Math.PI * 46;

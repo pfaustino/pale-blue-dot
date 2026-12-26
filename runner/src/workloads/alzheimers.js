@@ -168,11 +168,12 @@ async function run(unit, ctx) {
     fixturePath: fixture("participants.tsv"),
   });
   const setName = sub + "_task-eyesclosed_eeg.set";
+  const raw = unit.slice && unit.slice.subset === "raw";
   const setFile = await getDataset({
     dataDir: ctx.dataDir,
     causeId: "alzheimers",
-    fileName: setName,
-    url: "https://s3.amazonaws.com/openneuro.org/ds004504/derivatives/" + sub + "/eeg/" + setName,
+    fileName: (raw ? "raw-" : "") + setName,
+    url: "https://s3.amazonaws.com/openneuro.org/ds004504/" + (raw ? "" : "derivatives/") + sub + "/eeg/" + setName,
     license: "CC0",
     source: "OpenNeuro ds004504 derivatives",
     offline: ctx.offline,

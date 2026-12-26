@@ -225,6 +225,11 @@ td { white-space: normal; }
   gap: 4px;
   margin: 8px 0 14px;
 }
+.slice-map.dense {
+  grid-template-columns: repeat(auto-fill, minmax(9px, 1fr));
+  gap: 2px;
+}
+.slice-map.dense .slice-tile { border-radius: 2px; }
 .slice-tile {
   aspect-ratio: 1;
   border: 0;

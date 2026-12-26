@@ -68,7 +68,8 @@ function fnv1a(str) {
   return h >>> 0;
 }
 
-function fingerprint(smiles, bits) {
+function fingerprint(smiles, bits, radius) {
+  const maxRadius = radius || 2;
   const mol = parseSmiles(smiles);
   const fp = new Uint8Array(bits);
   const adj = mol.atoms.map(() => []);
@@ -80,7 +81,7 @@ function fingerprint(smiles, bits) {
     let frontier = [[i]];
     const seen = new Set([String(i)]);
     fp[fnv1a(mol.atoms[i]) % bits] = 1;
-    for (let r = 0; r < 2; r++) {
+    for (let r = 0; r < maxRadius; r++) {
       const next = [];
       for (const pathIdx of frontier) {
         const last = pathIdx[pathIdx.length - 1];
@@ -160,7 +161,8 @@ async function run(unit, ctx) {
   const actives = mols.filter((m) => m.inhibition >= 20);
   ctx.progress("Computing Morgan-like fingerprints and Tanimoto similarity", 55);
   const fps = new Map();
-  for (const m of mols) fps.set(m.id, fingerprint(m.smiles, 2048));
+  const radius = unit.slice && unit.slice.radius ? unit.slice.radius : 2;
+  for (const m of mols) fps.set(m.id, fingerprint(m.smiles, 2048, radius));
   const scored = [];
   for (const m of mols) {
     let best = 0;

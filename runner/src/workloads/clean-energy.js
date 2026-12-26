@@ -139,6 +139,7 @@ async function run(unit, ctx) {
     pvCandidates: pv.slice(0, 10),
     summary: electrolytes.length + " solid-electrolyte candidates",
     slice: unit.slice ? unit.slice.progress : null,
+    pass: unit.slice && unit.slice.pass ? unit.slice.pass : "screen",
     inputLabel: (unit.slice && unit.slice.progress ? unit.slice.progress : "JARVIS-DFT batch") + (slice[0] ? " · " + slice[0].jid : ""),
   });
 }

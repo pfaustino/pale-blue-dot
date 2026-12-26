@@ -132,7 +132,24 @@ async function run(unit, ctx) {
   const parsed = parsePdb(fs.readFileSync(pdb.path, "utf8"));
   const crystalC = centroid(parsed.ligand);
   const pocket = parsed.protein.filter((atom) => parsed.ligand.some((lig) => dist(atom, lig) <= 12));
-  const activities = JSON.parse(fs.readFileSync(chembl.path, "utf8")).activities || [];
+  let activities = JSON.parse(fs.readFileSync(chembl.path, "utf8")).activities || [];
+  const needed = unit.slice && unit.slice.ligandIndex != null ? unit.slice.ligandIndex + 1 : 1;
+  if (!offline) {
+    for (let offset = 100; activities.length < needed * 4 && offset < 2000; offset += 100) {
+      const page = await getDataset({
+        dataDir: ctx.dataDir,
+        causeId: "lung-cancer",
+        fileName: "chembl-egfr-ic50-" + offset + ".json",
+        url: "https://www.ebi.ac.uk/chembl/api/data/activity.json?target_chembl_id=CHEMBL203&standard_type=IC50&limit=100&offset=" + offset,
+        license: "CC BY-SA 3.0",
+        source: "ChEMBL_37",
+        offline: false,
+      });
+      const more = JSON.parse(fs.readFileSync(page.path, "utf8")).activities || [];
+      if (!more.length) break;
+      activities = activities.concat(more);
+    }
+  }
   const ligands = [];
   const seen = new Set();
   for (const row of activities) {
