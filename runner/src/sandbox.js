@@ -83,9 +83,13 @@ function ensureDockerImage(image) {
   return pull.status === 0;
 }
 
-function prepareScratch(scratchDir, input) {
+function prepareScratch(scratchDir, input, science) {
   fs.mkdirSync(scratchDir, { recursive: true });
-  fs.copyFileSync(WORKLOAD_SRC, path.join(scratchDir, "heat-diffusion.js"));
+  if (fs.existsSync(WORKLOAD_SRC)) {
+    fs.copyFileSync(WORKLOAD_SRC, path.join(scratchDir, "heat-diffusion.js"));
+  } else if (!science) {
+    throw new Error("Legacy heat-diffusion workload is missing: " + WORKLOAD_SRC);
+  }
   fs.writeFileSync(path.join(scratchDir, "input.json"), JSON.stringify(input, null, 2));
   fs.writeFileSync(
     path.join(scratchDir, "control.json"),
@@ -522,7 +526,7 @@ function runScience(scratchDir, limits) {
 }
 
 function startJob({ scratchDir, input, sandbox, limits, computeLane, dataDir, science }) {
-  prepareScratch(scratchDir, input);
+  prepareScratch(scratchDir, input, science);
   if (science) {
     return { handle: runScience(scratchDir, limits), sandbox: { mode: "local", docker: false } };
   }

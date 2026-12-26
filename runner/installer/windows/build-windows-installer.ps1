@@ -39,6 +39,8 @@ Copy-Item (Join-Path $NodeHome.FullName "node.exe") (Join-Path $Stage "runtime\n
 
 Copy-Item (Join-Path $Runner "src") (Join-Path $Stage "src") -Recurse
 Copy-Item (Join-Path $Runner "fixtures") (Join-Path $Stage "fixtures") -Recurse
+Copy-Item (Join-Path $Runner "workload") (Join-Path $Stage "workload") -Recurse
+Copy-Item (Join-Path $Runner "package.json") (Join-Path $Stage "package.json")
 Copy-Item (Join-Path $Runner "src\public") (Join-Path $Stage "public") -Recurse
 Copy-Item (Join-Path $PSScriptRoot "Stop-PaleBlueDot.ps1") (Join-Path $Stage "Stop-PaleBlueDot.ps1")
 

@@ -31,6 +31,8 @@ Name: "startup"; Description: "Start Pale Blue Dot when Windows starts"; GroupDe
 
 [Files]
 Source: "stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "stage\workload\*"; DestDir: "{app}\workload"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "stage\package.json"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Pale Blue Dot"; Filename: "{app}\PaleBlueDot.exe"; WorkingDir: "{app}"

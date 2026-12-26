@@ -103,4 +103,34 @@ describe("catalog expansion and rollover", () => {
     assert.notEqual(coordinator.researchCause, "epilepsy");
     assert.ok(coordinator.ledger.entries.some((entry) => entry.type === "cause_auto_advanced"));
   });
+
+  it("does not complete or roll over a catalog when slices are unverified", async () => {
+    process.env.PBD_OFFLINE = "1";
+    const coordinator = makeCoordinator({ PBD_OFFLINE: "1", PBD_RESEARCH_CAUSE: "epilepsy" });
+    coordinator.researchCause = "epilepsy";
+    coordinator.continuous = true;
+    coordinator.causeTiers.epilepsy = 2;
+    coordinator.expandedSlices.epilepsy = expansionSlices(
+      "epilepsy",
+      2,
+      "chb01/chb01_03.edf\nchb01/chb01_04.edf\n"
+    );
+    coordinator.units = coordinator.expandedSlices.epilepsy.map((slice, index) => ({
+      unitId: "wu-" + String(index + 1).padStart(4, "0"),
+      researchCause: "epilepsy",
+      status: "quarantined",
+      retryCount: 2,
+      slice,
+    }));
+    coordinator.causeCursors.epilepsy = coordinator.expandedSlices.epilepsy.length;
+    coordinator.catalogComplete.epilepsy = true;
+    const status = coordinator.status();
+    assert.equal(status.catalogComplete.epilepsy, false);
+    assert.doesNotMatch(status.catalogProgress, /Catalog complete/);
+    const advanced = await coordinator.advanceContinuous();
+    assert.equal(advanced, false);
+    assert.equal(coordinator.researchCause, "epilepsy");
+    assert.equal(coordinator.ledger.entries.some((entry) => entry.type === "cause_auto_advanced"), false);
+    assert.equal(coordinator.causeTiers.epilepsy, 2);
+  });
 });

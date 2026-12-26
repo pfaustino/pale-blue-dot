@@ -236,7 +236,7 @@ class Coordinator {
       const index = seen[cause] || 0;
       const slice = sliceAt(cause, index);
       if (!slice) {
-        this.catalogComplete[cause] = true;
+        this.refreshCatalogComplete(cause);
         continue;
       }
       unit.slice = slice;
@@ -245,8 +245,41 @@ class Coordinator {
     }
     for (const cause of Object.keys(seen)) {
       this.causeCursors[cause] = Math.max(this.causeCursors[cause] || 0, seen[cause]);
-      this.catalogComplete[cause] = this.causeCursors[cause] >= catalogSize(cause);
+      this.refreshCatalogComplete(cause);
     }
+  }
+
+  verifiedSliceIds(causeId) {
+    const cause = causeId || this.researchCause;
+    return new Set(
+      this.units
+        .filter((unit) => (unit.researchCause || DEFAULT_CAUSE_ID) === cause && unit.status === "verified" && unit.slice && unit.slice.id)
+        .map((unit) => unit.slice.id)
+    );
+  }
+
+  verifiedCount(causeId) {
+    const verified = this.verifiedSliceIds(causeId);
+    return this.activeSlices(causeId).filter((slice) => verified.has(slice.id)).length;
+  }
+
+  catalogFinished(causeId) {
+    const catalog = this.activeSlices(causeId);
+    return catalog.length > 0 && this.verifiedCount(causeId) >= catalog.length;
+  }
+
+  refreshCatalogComplete(causeId) {
+    const cause = causeId || this.researchCause;
+    this.catalogComplete[cause] = this.catalogFinished(cause);
+    return this.catalogComplete[cause];
+  }
+
+  hasOpenWork(causeId) {
+    const cause = causeId || this.researchCause;
+    return this.units.some((unit) => {
+      if ((unit.researchCause || DEFAULT_CAUSE_ID) !== cause) return false;
+      return unit.status === "queued" || unit.status === "assigned" || unit.status === "unverified" || unit.status === "verifying";
+    });
   }
 
   activeSlices(causeId) {
@@ -265,12 +298,12 @@ class Coordinator {
     );
     const slice = catalog.find((item) => !used.has(item.id));
     if (!slice) {
-      this.catalogComplete[cause] = true;
       this.causeCursors[cause] = catalog.length;
+      this.refreshCatalogComplete(cause);
       return null;
     }
     this.causeCursors[cause] = catalog.findIndex((item) => item.id === slice.id) + 1;
-    this.catalogComplete[cause] = used.size + 1 >= catalog.length;
+    this.refreshCatalogComplete(cause);
     return slice;
   }
 
@@ -356,21 +389,20 @@ class Coordinator {
     if (this.units.some((unit) => (unit.researchCause || DEFAULT_CAUSE_ID) === causeId && unit.status === "quarantined" && Number(unit.retryCount || 0) < 2)) {
       return true;
     }
-    const catalog = this.activeSlices(causeId);
-    const used = new Set(
-      this.units.filter((unit) => (unit.researchCause || DEFAULT_CAUSE_ID) === causeId && unit.slice).map((unit) => unit.slice.id)
-    );
-    if (catalog.some((slice) => !used.has(slice.id))) return true;
+    const verified = this.verifiedSliceIds(causeId);
+    if (this.activeSlices(causeId).some((slice) => !verified.has(slice.id))) return true;
     return Number(this.causeTiers[causeId] || 1) < maxTier(causeId);
   }
 
   async advanceContinuous() {
     this.requeueQuarantines(this.researchCause);
     if (this.nextAssignment()) return true;
+    if (this.hasOpenWork(this.researchCause)) return false;
     if (this.nextSlicePeek(this.researchCause)) {
       this.queueUnits(1);
       return Boolean(this.nextAssignment());
     }
+    if (!this.catalogFinished(this.researchCause)) return false;
     if (await this.expandCause(this.researchCause)) {
       this.queueUnits(1);
       return Boolean(this.nextAssignment());
@@ -491,9 +523,12 @@ class Coordinator {
       fresh.push(unit);
     }
     if (!fresh.length) {
-      const total = catalogSize(this.researchCause);
-      this.catalogComplete[this.researchCause] = true;
-      this.pushLog("Catalog complete: " + total + "/" + total + " slices processed");
+      const total = this.activeSlices(this.researchCause).length;
+      const verified = this.verifiedCount(this.researchCause);
+      this.refreshCatalogComplete(this.researchCause);
+      if (this.catalogComplete[this.researchCause]) {
+        this.pushLog("Catalog complete: " + verified + "/" + total + " slices processed");
+      }
       this.save();
       return [];
     }
@@ -538,6 +573,7 @@ class Coordinator {
 
   async tick() {
     if (this.running || this.paused) return;
+    if (this.fatalBackoffUntil && Date.now() < this.fatalBackoffUntil) return;
     let assignment = this.nextAssignment();
     if (!assignment && this.continuous) {
       await this.advanceContinuous();
@@ -549,11 +585,28 @@ class Coordinator {
     this.running = true;
     try {
       await this.execute(assignment, lane);
+    } catch (err) {
+      this.quarantineFailedUnit(assignment, err);
+      this.fatalBackoffUntil = Date.now() + this.retryBackoffMs();
+      this.pushLog("tick error: " + err.message);
     } finally {
       this.running = false;
       this.active = null;
       this.save();
     }
+  }
+
+  quarantineFailedUnit(assignment, err) {
+    const unit = assignment && assignment.unit;
+    if (!unit) return;
+    unit.status = "quarantined";
+    this.ledger.append("unit_quarantined", {
+      unitId: unit.unitId,
+      reason: "execution_error",
+      error: err && err.message ? err.message : String(err),
+      researchCause: unit.researchCause || DEFAULT_CAUSE_ID,
+    });
+    this.pushLog(unit.unitId + " quarantined after execution error");
   }
 
   laneFor(role) {
@@ -1004,12 +1057,14 @@ class Coordinator {
       researchCause: this.researchCause,
       researchCauses: RESEARCH_CAUSES,
       causeCursors: this.causeCursors,
-      catalogComplete: this.catalogComplete,
+      catalogComplete: Object.fromEntries(
+        RESEARCH_CAUSES.map((cause) => [cause.id, this.catalogFinished(cause.id)])
+      ),
       catalogTier: tierLabel(this.researchCause, this.causeTiers[this.researchCause] || 1),
-      catalogProgress: this.catalogComplete[this.researchCause]
-        ? "Catalog complete: " + this.activeSlices(this.researchCause).length + "/" + this.activeSlices(this.researchCause).length + " slices processed"
+      catalogProgress: this.catalogFinished(this.researchCause)
+        ? "Catalog complete: " + this.verifiedCount(this.researchCause) + "/" + this.activeSlices(this.researchCause).length + " slices processed"
         : tierLabel(this.researchCause, this.causeTiers[this.researchCause] || 1) + " · " +
-          "Slice " + ((this.causeCursors[this.researchCause] || 0)) + " of " + this.activeSlices(this.researchCause).length + " assigned",
+          this.verifiedCount(this.researchCause) + " of " + this.activeSlices(this.researchCause).length + " verified",
       catalogs: RESEARCH_CAUSES.map((cause) => {
         const slices = this.activeSlices(cause.id);
         return {

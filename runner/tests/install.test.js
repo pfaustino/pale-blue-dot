@@ -23,4 +23,15 @@ describe("installed runner paths and process launch", () => {
     assert.match(sandbox, /spawn\(process\.execPath, \[runner, "input\.json", "output\.json"\]/);
     assert.doesNotMatch(sandbox, /spawn\(\s*["']node["']/);
   });
+
+  it("bundles the workload folder and package.json in the Windows installer", () => {
+    const build = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "build-windows-installer.ps1"), "utf8");
+    const iss = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "pale-blue-dot.iss"), "utf8");
+    assert.match(build, /workload/);
+    assert.match(build, /package\.json/);
+    assert.match(iss, /workload/);
+    assert.match(iss, /package\.json/);
+    const sandbox = fs.readFileSync(path.join(__dirname, "..", "src", "sandbox.js"), "utf8");
+    assert.match(sandbox, /existsSync\(WORKLOAD_SRC\)/);
+  });
 });
