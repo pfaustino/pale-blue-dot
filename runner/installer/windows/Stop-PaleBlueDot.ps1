@@ -1,4 +1,5 @@
 $ErrorActionPreference = "SilentlyContinue"
+Get-Process PaleBlueDot -ErrorAction SilentlyContinue | Stop-Process -Force
 $dataDir = Join-Path $env:LOCALAPPDATA "PaleBlueDot\data"
 $lockPath = Join-Path $dataDir "runner.lock"
 if (Test-Path $lockPath) {

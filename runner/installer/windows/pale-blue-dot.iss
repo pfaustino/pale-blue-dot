@@ -17,7 +17,7 @@ OutputBaseFilename=PaleBlueDot-Setup
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
-UninstallDisplayIcon={app}\runtime\node.exe
+UninstallDisplayIcon={app}\PaleBlueDot.exe
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=no
@@ -33,13 +33,13 @@ Name: "startup"; Description: "Start Pale Blue Dot when Windows starts"; GroupDe
 Source: "stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{group}\Pale Blue Dot"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\PaleBlueDot-Launcher.vbs"""; WorkingDir: "{app}"
+Name: "{group}\Pale Blue Dot"; Filename: "{app}\PaleBlueDot.exe"; WorkingDir: "{app}"
 Name: "{group}\Stop Pale Blue Dot Runner"; Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Stop-PaleBlueDot.ps1"""; WorkingDir: "{app}"
-Name: "{autodesktop}\Pale Blue Dot"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\PaleBlueDot-Launcher.vbs"""; WorkingDir: "{app}"; Tasks: desktopicon
-Name: "{userstartup}\Pale Blue Dot"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\PaleBlueDot-Launcher.vbs"""; WorkingDir: "{app}"; Tasks: startup
+Name: "{autodesktop}\Pale Blue Dot"; Filename: "{app}\PaleBlueDot.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{userstartup}\Pale Blue Dot"; Filename: "{app}\PaleBlueDot.exe"; WorkingDir: "{app}"; Tasks: startup
 
 [Run]
-Filename: "{sys}\wscript.exe"; Parameters: """{app}\PaleBlueDot-Launcher.vbs"""; Description: "Launch Pale Blue Dot"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\PaleBlueDot.exe"; Description: "Launch Pale Blue Dot"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Stop-PaleBlueDot.ps1"""; Flags: runhidden; RunOnceId: "StopPaleBlueDot"

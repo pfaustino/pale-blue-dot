@@ -43,3 +43,6 @@ coverage/
 # Local runner runtime
 runner/data/
 runner/installer/windows/stage/
+runner/installer/windows/desktop-host/bin/
+runner/installer/windows/desktop-host/obj/
+runner/installer/windows/desktop-host/publish/

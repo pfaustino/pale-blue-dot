@@ -1,0 +1,286 @@
+using System.Diagnostics;
+using System.Net.Http;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+namespace PaleBlueDot;
+
+internal sealed class MainForm : Form
+{
+    private const string DashboardUrl = "http://localhost:4180";
+    private readonly EventWaitHandle showEvent;
+    private readonly Label loadingLabel;
+    private readonly WebView2 webView;
+    private readonly NotifyIcon tray;
+    private Process? runner;
+    private bool quitting;
+    private bool hideNoticeShown;
+    private readonly CancellationTokenSource lifetime = new();
+
+    public MainForm(EventWaitHandle showEvent)
+    {
+        this.showEvent = showEvent;
+        Text = "Pale Blue Dot";
+        Width = 1280;
+        Height = 860;
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Color.FromArgb(7, 16, 24);
+        MinimumSize = new Size(960, 640);
+
+        loadingLabel = new Label
+        {
+            Dock = DockStyle.Fill,
+            Text = "Starting Pale Blue Dot…",
+            ForeColor = Color.FromArgb(231, 241, 246),
+            BackColor = Color.FromArgb(7, 16, 24),
+            TextAlign = ContentAlignment.MiddleCenter,
+            Font = new Font("Segoe UI", 16f, FontStyle.Regular),
+        };
+
+        webView = new WebView2
+        {
+            Dock = DockStyle.Fill,
+            Visible = false,
+        };
+
+        Controls.Add(webView);
+        Controls.Add(loadingLabel);
+
+        tray = new NotifyIcon
+        {
+            Text = "Pale Blue Dot",
+            Visible = true,
+            Icon = SystemIcons.Application,
+        };
+        var menu = new ContextMenuStrip();
+        menu.Items.Add("Open Pale Blue Dot", null, (_, _) => RestoreWindow());
+        menu.Items.Add("Quit & Stop Runner", null, (_, _) => QuitAndStop());
+        tray.ContextMenuStrip = menu;
+        tray.DoubleClick += (_, _) => RestoreWindow();
+
+        Shown += async (_, _) => await StartAsync();
+        FormClosing += OnFormClosing;
+
+        var waiter = new Thread(WaitForShowSignal) { IsBackground = true };
+        waiter.Start();
+    }
+
+    private async Task StartAsync()
+    {
+        try
+        {
+            if (!await DashboardReadyAsync())
+            {
+                StartRunner();
+            }
+            if (!await WaitForDashboardAsync())
+            {
+                loadingLabel.Text = "Pale Blue Dot could not start the local runner.";
+                return;
+            }
+            await ShowDashboardAsync();
+        }
+        catch (Exception ex)
+        {
+            loadingLabel.Text = "Pale Blue Dot failed to start.\n" + ex.Message;
+        }
+    }
+
+    private void StartRunner()
+    {
+        var root = AppContext.BaseDirectory;
+        var node = Path.Combine(root, "runtime", "node.exe");
+        var script = Path.Combine(root, "src", "index.js");
+        if (!File.Exists(node) || !File.Exists(script))
+        {
+            throw new FileNotFoundException("Bundled Node.js runtime or runner source is missing.");
+        }
+
+        var dataDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "PaleBlueDot",
+            "data");
+        Directory.CreateDirectory(dataDir);
+
+        var start = new ProcessStartInfo
+        {
+            FileName = node,
+            Arguments = "\"" + script + "\"",
+            WorkingDirectory = root,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        start.Environment["PBD_INSTALLED"] = "1";
+        start.Environment["PBD_NO_OPEN"] = "1";
+        start.Environment["PBD_DATA_DIR"] = dataDir;
+        runner = Process.Start(start);
+    }
+
+    private async Task<bool> WaitForDashboardAsync()
+    {
+        for (var i = 0; i < 60; i++)
+        {
+            if (await DashboardReadyAsync()) return true;
+            await Task.Delay(250, lifetime.Token);
+        }
+        return false;
+    }
+
+    private static async Task<bool> DashboardReadyAsync()
+    {
+        try
+        {
+            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(1) };
+            using var response = await client.GetAsync(DashboardUrl + "/api/status");
+            return response.IsSuccessStatusCode;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private async Task ShowDashboardAsync()
+    {
+        try
+        {
+            var userData = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "PaleBlueDot",
+                "webview2");
+            Directory.CreateDirectory(userData);
+            var environment = await CoreWebView2Environment.CreateAsync(null, userData);
+            await webView.EnsureCoreWebView2Async(environment);
+            webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
+            webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
+            webView.Source = new Uri(DashboardUrl);
+            webView.Visible = true;
+            loadingLabel.Visible = false;
+        }
+        catch
+        {
+            LaunchAppWindowFallback();
+        }
+    }
+
+    private void LaunchAppWindowFallback()
+    {
+        var candidates = new[]
+        {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Microsoft", "Edge", "Application", "msedge.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Microsoft", "Edge", "Application", "msedge.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Google", "Chrome", "Application", "chrome.exe"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Google", "Chrome", "Application", "chrome.exe"),
+        };
+        var browser = candidates.FirstOrDefault(File.Exists);
+        if (browser == null)
+        {
+            loadingLabel.Text = "WebView2 Runtime is not installed, and Edge or Chrome was not found.";
+            return;
+        }
+        Process.Start(new ProcessStartInfo
+        {
+            FileName = browser,
+            Arguments = "--app=" + DashboardUrl,
+            UseShellExecute = false,
+        });
+        loadingLabel.Text = "Opened Pale Blue Dot in a standalone app window.";
+    }
+
+    private void WaitForShowSignal()
+    {
+        while (!lifetime.IsCancellationRequested)
+        {
+            if (showEvent.WaitOne(500))
+            {
+                try
+                {
+                    BeginInvoke(RestoreWindow);
+                }
+                catch
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    private void RestoreWindow()
+    {
+        Show();
+        WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    private void OnFormClosing(object? sender, FormClosingEventArgs e)
+    {
+        if (quitting) return;
+        e.Cancel = true;
+        Hide();
+        if (!hideNoticeShown)
+        {
+            hideNoticeShown = true;
+            tray.ShowBalloonTip(4000, "Pale Blue Dot", "Pale Blue Dot is still crunching in the background.", ToolTipIcon.Info);
+        }
+    }
+
+    private void QuitAndStop()
+    {
+        quitting = true;
+        lifetime.Cancel();
+        StopRunner();
+        tray.Visible = false;
+        Close();
+        Application.Exit();
+    }
+
+    private void StopRunner()
+    {
+        try
+        {
+            if (runner != null && !runner.HasExited)
+            {
+                runner.Kill(entireProcessTree: true);
+                runner.WaitForExit(3000);
+            }
+        }
+        catch
+        {
+            /* already stopped */
+        }
+
+        var dataDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "PaleBlueDot",
+            "data");
+        var lockPath = Path.Combine(dataDir, "runner.lock");
+        try
+        {
+            if (!File.Exists(lockPath)) return;
+            var json = File.ReadAllText(lockPath);
+            var marker = "\"pid\":";
+            var index = json.IndexOf(marker, StringComparison.Ordinal);
+            if (index < 0) return;
+            var digits = new string(json[(index + marker.Length)..].SkipWhile(c => !char.IsDigit(c)).TakeWhile(char.IsDigit).ToArray());
+            if (int.TryParse(digits, out var pid))
+            {
+                Process.GetProcessById(pid).Kill(entireProcessTree: true);
+            }
+        }
+        catch
+        {
+            /* runner already exited */
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            lifetime.Cancel();
+            tray.Dispose();
+            webView.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}
