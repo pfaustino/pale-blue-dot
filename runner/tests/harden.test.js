@@ -136,9 +136,9 @@ describe("single-instance lockfile", () => {
         second.on("exit", resolve);
         setTimeout(() => resolve("timeout"), 5000);
       });
-      assert.equal(code, 1);
-      assert.match(second.getLog(), /already running \(PID /);
-      assert.match(second.getLog(), /Close the other window first/);
+      assert.equal(code, 0);
+      assert.match(second.getLog(), /already running/);
+      assert.match(second.getLog(), /Opening http:\/\/localhost:/);
     } finally {
       first.kill("SIGTERM");
     }

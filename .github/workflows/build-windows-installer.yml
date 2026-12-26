@@ -1,0 +1,23 @@
+name: Build Windows installer
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "runner/**"
+      - ".github/workflows/build-windows-installer.yml"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build PaleBlueDot-Setup.exe
+        shell: powershell
+        run: .\runner\installer\windows\build-windows-installer.ps1
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: PaleBlueDot-Setup
+          path: dist/PaleBlueDot-Setup.exe
+          if-no-files-found: error

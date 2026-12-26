@@ -42,3 +42,4 @@ coverage/
 
 # Local runner runtime
 runner/data/
+runner/installer/windows/stage/

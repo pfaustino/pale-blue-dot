@@ -6,10 +6,11 @@ const path = require("path");
 const { spawn } = require("child_process");
 const { Coordinator } = require("./coordinator");
 const { acquireLock } = require("./lock");
+const { resolveDataDir } = require("./paths");
 
 const PORT = Number(process.env.PBD_PORT || 4180);
 const HOST = process.env.PBD_HOST || "127.0.0.1";
-const DATA_DIR = process.env.PBD_DATA_DIR || path.join(__dirname, "..", "data");
+const DATA_DIR = resolveDataDir(process.env, path.join(__dirname, ".."));
 const PUBLIC_DIR = path.join(__dirname, "public");
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -18,6 +19,13 @@ let lock;
 try {
   lock = acquireLock(DATA_DIR, { port: PORT });
 } catch (err) {
+  if (err && err.code === "RUNNER_LOCKED") {
+    const port = err.lock && err.lock.port ? err.lock.port : PORT;
+    const url = "http://localhost:" + port;
+    console.log("Pale Blue Dot Runner is already running. Opening " + url);
+    openBrowser(url);
+    process.exit(0);
+  }
   console.error(err && err.message ? err.message : String(err));
   process.exit(1);
 }

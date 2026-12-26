@@ -27,7 +27,7 @@ function alreadyRunningMessage(lock) {
   return (
     "Pale Blue Dot Runner is already running (PID " +
     pid +
-    "). Close the other window first, or open http://localhost:" +
+    "). Opening http://localhost:" +
     port +
     "."
   );
