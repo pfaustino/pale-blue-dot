@@ -7,9 +7,14 @@ on:
       - "runner/**"
       - ".github/workflows/build-windows-installer.yml"
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
@@ -24,3 +29,19 @@ jobs:
           name: PaleBlueDot-Setup
           path: dist/PaleBlueDot-Setup.exe
           if-no-files-found: error
+      - name: Publish pilot-latest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          EXE="dist/PaleBlueDot-Setup.exe"
+          if gh release view pilot-latest >/dev/null 2>&1; then
+            gh release upload pilot-latest "$EXE" --clobber
+          else
+            gh release create pilot-latest "$EXE" \
+              --prerelease \
+              --title "Pale Blue Dot Windows Pilot (Latest)" \
+              --notes "Standalone single-window Windows installer (bundled Node.js + WebView2 desktop app)." \
+              --target cursor/local-runner-pilot-5115
+          fi
