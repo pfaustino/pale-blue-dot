@@ -1,4 +1,5 @@
 $ErrorActionPreference = "Stop"
+$ProgressPreference = "SilentlyContinue"
 
 $Root = Resolve-Path (Join-Path $PSScriptRoot "..\..\..")
 $Runner = Join-Path $Root "runner"
@@ -17,10 +18,12 @@ New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 $ZipPath = Join-Path $Cache $NodeZipName
 if (-not (Test-Path $ZipPath)) {
   Write-Host "Downloading $NodeUrl"
-  Invoke-WebRequest -Uri $NodeUrl -OutFile $ZipPath
+  Invoke-WebRequest -UseBasicParsing -Uri $NodeUrl -OutFile $ZipPath
 }
 
-$Shasums = (Invoke-WebRequest -Uri $ShasumsUrl).Content
+$ShasumsPath = Join-Path $Cache "SHASUMS256.txt"
+Invoke-WebRequest -UseBasicParsing -Uri $ShasumsUrl -OutFile $ShasumsPath
+$Shasums = Get-Content -Path $ShasumsPath -Raw
 $Expected = ($Shasums -split "`n" | Where-Object { $_ -match [regex]::Escape($NodeZipName) } | Select-Object -First 1).Split(" ")[0].Trim().ToLower()
 if (-not $Expected) { throw "Could not find SHA-256 for $NodeZipName in SHASUMS256.txt" }
 $Actual = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLower()
