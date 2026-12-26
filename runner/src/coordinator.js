@@ -19,6 +19,7 @@ const {
   causeById,
 } = require("./workunits");
 const { detectGpus, primaryGpu } = require("./gpu");
+const { sliceAt, catalogSize } = require("./catalog");
 const { normalizePreference, selectComputeLane, isGpuLane, cpuLane } = require("./lanes");
 
 const POSTED_USD_PER_HOUR = 0.2;
@@ -103,6 +104,8 @@ class Coordinator {
     this.running = false;
     this.active = null;
     this.units = [];
+    this.causeCursors = {};
+    this.catalogComplete = {};
     this.loadOrSeed();
     if (this.ledger.entries.length === 0) {
       this.ledger.append("ledger_opened", {
@@ -200,16 +203,57 @@ class Coordinator {
         if (process.env.PBD_CONTINUOUS === "0") this.continuous = false;
         if (process.env.PBD_CONTINUOUS === "1") this.continuous = true;
         this.units = this.units.map((unit) => decorateUnit(unit));
+        this.causeCursors = state.causeCursors || {};
+        this.catalogComplete = state.catalogComplete || {};
         for (const unit of this.units) {
           if (unit.status === "assigned") unit.status = "queued";
           if (unit.status === "verifying") unit.status = "unverified";
         }
+        this.ensureSlices();
         return;
       }
     }
     const count = Number(process.env.PBD_QUEUE || (presetName() === "test" ? 1 : 3));
     this.units = defaultQueue(count, this.researchCause);
+    this.ensureSlices();
     this.save();
+  }
+
+  ensureSlices() {
+    const seen = {};
+    for (const unit of this.units) {
+      const cause = unit.researchCause || DEFAULT_CAUSE_ID;
+      if (unit.slice && unit.slice.id) {
+        seen[cause] = Math.max(seen[cause] || 0, (unit.slice.index || 0) + 1);
+        continue;
+      }
+      const index = seen[cause] || 0;
+      const slice = sliceAt(cause, index);
+      if (!slice) {
+        this.catalogComplete[cause] = true;
+        continue;
+      }
+      unit.slice = slice;
+      unit.inputLabel = unit.inputLabel || slice.progress;
+      seen[cause] = index + 1;
+    }
+    for (const cause of Object.keys(seen)) {
+      this.causeCursors[cause] = Math.max(this.causeCursors[cause] || 0, seen[cause]);
+      this.catalogComplete[cause] = this.causeCursors[cause] >= catalogSize(cause);
+    }
+  }
+
+  nextSlice(causeId) {
+    const cause = causeId || this.researchCause;
+    const index = this.causeCursors[cause] || 0;
+    const slice = sliceAt(cause, index);
+    if (!slice) {
+      this.catalogComplete[cause] = true;
+      return null;
+    }
+    this.causeCursors[cause] = index + 1;
+    this.catalogComplete[cause] = this.causeCursors[cause] >= catalogSize(cause);
+    return slice;
   }
 
   save() {
@@ -223,6 +267,8 @@ class Coordinator {
           preference: this.preference,
           researchCause: this.researchCause,
           continuous: this.continuous,
+          causeCursors: this.causeCursors,
+          catalogComplete: this.catalogComplete,
         },
         null,
         2
@@ -263,7 +309,22 @@ class Coordinator {
 
   queueUnits(count) {
     const n = Math.max(1, Math.min(50, Number(count) || 3));
-    const fresh = makeFreshUnits(this.units, n, this.researchCause);
+    const fresh = [];
+    for (let i = 0; i < n; i++) {
+      const slice = this.nextSlice(this.researchCause);
+      if (!slice) break;
+      const unit = makeFreshUnits(this.units.concat(fresh), 1, this.researchCause)[0];
+      unit.slice = slice;
+      unit.inputLabel = slice.progress;
+      fresh.push(unit);
+    }
+    if (!fresh.length) {
+      const total = catalogSize(this.researchCause);
+      this.catalogComplete[this.researchCause] = true;
+      this.pushLog("Catalog complete: " + total + "/" + total + " slices processed");
+      this.save();
+      return [];
+    }
     for (const unit of fresh) {
       this.units.push(unit);
       this.ledger.append("unit_queued", {
@@ -273,10 +334,11 @@ class Coordinator {
         researchCause: unit.researchCause,
         researchLabel: unit.researchLabel,
         studyTitle: unit.studyTitle,
+        slice: unit.slice,
       });
     }
     this.save();
-    this.pushLog("Queued " + fresh.map((u) => u.unitId).join(", "));
+    this.pushLog("Queued " + fresh.map((u) => u.unitId + " " + u.slice.progress).join(", "));
     return fresh;
   }
 
@@ -306,6 +368,9 @@ class Coordinator {
     if (this.running || this.paused) return;
     let assignment = this.nextAssignment();
     if (!assignment && this.continuous) {
+      if (this.catalogComplete[this.researchCause]) {
+        return;
+      }
       this.queueUnits(1);
       assignment = this.nextAssignment();
     }
@@ -737,6 +802,7 @@ class Coordinator {
             dataset: (this.unitById(this.active.unitId) || {}).dataset || causeById(this.researchCause).dataset,
             license: (this.unitById(this.active.unitId) || {}).license || causeById(this.researchCause).license,
             inputLabel: (this.unitById(this.active.unitId) || {}).inputLabel || null,
+            sliceProgress: ((this.unitById(this.active.unitId) || {}).slice || {}).progress || null,
             resultSummary: (this.unitById(this.active.unitId) || {}).resultSummary || null,
             role: this.active.role,
             clientId: this.active.clientId,
@@ -752,6 +818,11 @@ class Coordinator {
         : null,
       researchCause: this.researchCause,
       researchCauses: RESEARCH_CAUSES,
+      causeCursors: this.causeCursors,
+      catalogComplete: this.catalogComplete,
+      catalogProgress: this.catalogComplete[this.researchCause]
+        ? "Catalog complete: " + catalogSize(this.researchCause) + "/" + catalogSize(this.researchCause) + " slices processed"
+        : "Slice " + ((this.causeCursors[this.researchCause] || 0)) + " of " + catalogSize(this.researchCause) + " assigned",
       units: this.units.map((u) => {
         const decorated = decorateUnit(u);
         return {
@@ -763,6 +834,8 @@ class Coordinator {
           dataset: decorated.dataset || causeById(decorated.researchCause).dataset,
           license: decorated.license || causeById(decorated.researchCause).license,
           inputLabel: decorated.inputLabel || null,
+          slice: decorated.slice || null,
+          sliceProgress: decorated.slice ? decorated.slice.progress : null,
           resultSummary: decorated.resultSummary || null,
           status: decorated.status,
           sha256: decorated.sha256,

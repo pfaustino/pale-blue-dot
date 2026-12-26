@@ -201,7 +201,7 @@ async function run(unit, ctx) {
     fixturePath: fixture("parkinsons.data"),
     onProgress: (msg) => ctx.progress(msg, 15),
   });
-  const gaitName = (unit.unitIndex || 1) % 2 === 0 ? "GaPt03_01.txt" : "GaCo01_01.txt";
+  const gaitName = (unit.slice && unit.slice.file) || "GaCo01_01.txt";
   ctx.progress("Downloading real dataset from PhysioNet gaitpdb " + gaitName, 30);
   const gait = await getDataset({
     dataDir: ctx.dataDir,
@@ -212,7 +212,7 @@ async function run(unit, ctx) {
     license: "ODC-BY 1.0",
     source: "PhysioNet gaitpdb",
     offline: ctx.offline,
-    fixturePath: fixture(fs.existsSync(fixture(gaitName)) ? gaitName : "GaCo01_01.txt"),
+    fixturePath: fixture(require("fs").existsSync(fixture(gaitName)) ? gaitName : "GaCo01_01.txt"),
     onProgress: (msg) => ctx.progress(msg, 40),
   });
   const rows = parseGait(fs.readFileSync(gait.path, "utf8"));
@@ -252,7 +252,8 @@ async function run(unit, ctx) {
       accuracyMilli: milli(acc, 1000),
     },
     summary: "stride CV " + cv.toFixed(2) + "% · voice LOSO accuracy " + acc.toFixed(3),
-    inputLabel: path.basename(gait.path) + " + UCI 174 voice",
+    slice: unit.slice ? unit.slice.progress : null,
+    inputLabel: (unit.slice && unit.slice.progress ? unit.slice.progress + " · " : "") + gaitName + " + UCI 174 voice",
   });
 }
 

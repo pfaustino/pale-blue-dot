@@ -152,6 +152,8 @@ function render(status) {
   document.getElementById("researchStudy").textContent = currentCause.studyTitle || "";
   document.getElementById("researchDataset").textContent = currentCause.dataset || "";
   document.getElementById("researchLicense").textContent = currentCause.license || "";
+  const sliceLine = document.getElementById("researchSlice");
+  if (sliceLine) sliceLine.textContent = status.catalogProgress || "";
 
   kv(document.getElementById("sandbox"), [
     ["Mode", status.sandbox.mode === "docker" ? "Docker --network=none" : "Local Process"],
@@ -204,6 +206,8 @@ function render(status) {
     activeEmpty.classList.remove("hidden");
     if (lane.selected && lane.selected.waiting) {
       activeEmpty.textContent = lane.selected.reason;
+    } else if (status.catalogComplete && status.catalogComplete[status.researchCause]) {
+      activeEmpty.textContent = status.catalogProgress || "Catalog complete.";
     } else if (!status.continuous && status.queueDrained) {
       activeEmpty.textContent =
         "All queued work units are complete. Click Queue +3 Units or enable Continuous Mode to keep crunching.";
@@ -220,6 +224,7 @@ function render(status) {
     kv(document.getElementById("activeMeta"), [
       ["Research", (a.researchLabel || "Lung Cancer") + " — " + (a.studyTitle || "Phase 1 Pilot")],
       ["Workload", a.workload || a.studyTitle || "—"],
+      ["Slice", a.sliceProgress || a.inputLabel || "—"],
       ["Input", a.inputLabel || a.dataset || "—"],
       ["Result", a.resultSummary || (a.progress && a.progress.note) || "running"],
       ["Unit", a.unitId],
@@ -247,7 +252,7 @@ function render(status) {
         "<tr>" +
         "<td>" + u.unitId + "</td>" +
         "<td>" + (u.researchLabel || "Lung Cancer") + "</td>" +
-        "<td>" + (u.inputLabel || u.studyTitle || "—") + "</td>" +
+        "<td>" + (u.sliceProgress || u.inputLabel || u.studyTitle || "—") + "</td>" +
         "<td>" + (u.resultSummary || "—") +
           (u.status === "verified" ? " <a href='/api/results/" + u.unitId + "' target='_blank'>View / Download Result</a>" : "") +
           "</td>" +

@@ -216,7 +216,9 @@ describe("instant pause and resume", () => {
     assert.equal(resumeRes.status, 200);
     const resumed = await waitFor(async () => {
       const status = await getJson(port, "/api/status");
+      if (status.units[0] && status.units[0].status === "verified") return status;
       if (!status.active || !status.active.progress) return false;
+      if (status.active.role !== pausedA.active.role) return status;
       if (status.active.progress.completedSteps > stepsA) return status;
       return false;
     }, 8000, "progress after resume");

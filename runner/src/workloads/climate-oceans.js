@@ -43,7 +43,7 @@ function doy(year, month, day) {
 }
 
 async function run(unit, ctx) {
-  const station = STATIONS[((unit.unitIndex || 1) - 1) % STATIONS.length];
+  const station = (unit.slice && unit.slice.station) || "46042";
   const years = ctx.offline ? [2023] : station === "46042" ? range(1987, 2023) : range(2018, 2023);
   const daily = new Map();
   const inputs = [];
@@ -62,7 +62,7 @@ async function run(unit, ctx) {
         license: "US Government work, public domain",
         source: "NOAA NDBC",
         offline: ctx.offline,
-        fixturePath: fixture(fileName),
+        fixturePath: fixture(fs.existsSync(fixture(fileName)) ? fileName : "46042h2023.txt.gz"),
         onProgress: (msg) => ctx.progress(msg, 15),
       });
     } catch (err) {
@@ -152,7 +152,8 @@ async function run(unit, ctx) {
       " °C/decade · " +
       events.length +
       " MHWs",
-    inputLabel: "NOAA buoy " + station,
+    slice: unit.slice ? unit.slice.progress : null,
+    inputLabel: (unit.slice && unit.slice.progress ? unit.slice.progress + " · " : "") + "NOAA buoy " + station,
   });
 }
 

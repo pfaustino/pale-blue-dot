@@ -154,7 +154,7 @@ function fftMag(re) {
 }
 
 async function run(unit, ctx) {
-  const sub = "sub-" + String(((unit.unitIndex || 1) - 1) % 88 + 1).padStart(3, "0");
+  const sub = (unit.slice && unit.slice.subject) || "sub-001";
   ctx.progress("Downloading real dataset from OpenNeuro ds004504 " + sub, 10);
   const participants = await getDataset({
     dataDir: ctx.dataDir,
@@ -232,7 +232,8 @@ async function run(unit, ctx) {
       },
     ],
     summary: "theta/alpha " + ratio.toFixed(2),
-    inputLabel: "OpenNeuro ds004504 " + row.id,
+    slice: unit.slice ? unit.slice.progress : null,
+    inputLabel: (unit.slice && unit.slice.progress ? unit.slice.progress + " · " : "") + "OpenNeuro ds004504 " + sub,
   });
 }
 

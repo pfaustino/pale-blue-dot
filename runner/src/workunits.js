@@ -199,6 +199,7 @@ function inputFor(unit) {
     experimentId: unit.experimentId,
     researchCause: unit.researchCause,
     seed: unit.seed,
+    slice: unit.slice || null,
     gridSize: unit.gridSize,
     iterations: unit.iterations,
   };

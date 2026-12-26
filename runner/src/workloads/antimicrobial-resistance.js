@@ -112,7 +112,9 @@ function tanimoto(a, b) {
 
 async function run(unit, ctx) {
   ctx.progress("Downloading real dataset from ChEMBL CO-ADD CHEMBL4296188", 10);
-  const pages = ctx.offline ? [0] : [0, 1000];
+  const sliceStart = unit.slice && unit.slice.start != null ? unit.slice.start : 0;
+  const sliceEnd = unit.slice && unit.slice.end != null ? unit.slice.end : sliceStart + (ctx.offline ? 5 : 1000);
+  const pages = ctx.offline ? [0] : [Math.floor(sliceStart / 1000) * 1000];
   const rows = [];
   const inputs = [];
   for (const offset of pages) {
@@ -185,8 +187,13 @@ async function run(unit, ctx) {
     return base ? rate / base : 0;
   }
   const ef1 = ef(0.01);
-  const sliceStart = (((unit.unitIndex || 1) - 1) * 50) % Math.max(1, scored.length);
-  const hits = scored.slice(sliceStart, sliceStart + 10).map((h) => ({
+  const batch = ctx.offline
+    ? scored.filter((s) => {
+        const order = mols.findIndex((m) => m.id === s.id);
+        return order >= sliceStart && order < sliceEnd;
+      })
+    : scored;
+  const hits = (batch.length ? batch : scored).slice(0, 10).map((h) => ({
     chemblId: h.id,
     maxTanimotoMilli: milli(h.maxTanimoto, 1000),
     nearestActive: h.nearest,
@@ -212,8 +219,10 @@ async function run(unit, ctx) {
       ef5PctMilli: milli(ef(0.05), 1000),
       molecules: scored.length,
     },
-    summary: "EF1% " + ef1.toFixed(1) + "x",
-    inputLabel: "ChEMBL CHEMBL4296188",
+    slice: unit.slice ? unit.slice.progress : null,
+    batch: { start: sliceStart, end: sliceEnd, molecules: batch.length },
+    summary: "EF1% " + ef1.toFixed(1) + "x · batch " + sliceStart + "–" + sliceEnd,
+    inputLabel: (unit.slice && unit.slice.progress ? unit.slice.progress + " · " : "") + "ChEMBL CHEMBL4296188",
   });
 }
 

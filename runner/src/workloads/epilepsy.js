@@ -148,34 +148,38 @@ function median(values) {
 }
 
 async function run(unit, ctx) {
-  const file = "chb01_03.edf";
+  const slice = unit.slice || { file: "chb01/chb01_03.edf", caseId: "chb01", progress: "Slice 1 · chb01_03.edf" };
+  const rel = slice.file || "chb01/chb01_03.edf";
+  const caseId = slice.caseId || rel.split("/")[0];
+  const file = rel.split("/").pop();
   ctx.progress("Downloading real dataset from PhysioNet CHB-MIT " + file, 10);
+  const summaryName = caseId + "-summary.txt";
   const summary = await getDataset({
     dataDir: ctx.dataDir,
     causeId: "epilepsy",
-    fileName: "chb01-summary.txt",
-    url: "https://physionet.org/files/chbmit/1.0.0/chb01/chb01-summary.txt",
+    fileName: summaryName,
+    url: "https://physionet.org/files/chbmit/1.0.0/" + caseId + "/" + summaryName,
     license: "ODC-BY 1.0",
     source: "PhysioNet CHB-MIT",
     offline: ctx.offline,
-    fixturePath: fixture("chb01-summary.txt"),
+    fixturePath: fixture(fs.existsSync(fixture(summaryName)) ? summaryName : "chb01-summary.txt"),
     onProgress: (msg) => ctx.progress(msg, 15),
   });
   const edf = await getDataset({
     dataDir: ctx.dataDir,
     causeId: "epilepsy",
     fileName: file,
-    url: "https://physionet.org/files/chbmit/1.0.0/chb01/chb01_03.edf",
-    expectedSha256: "4c4a95a9b4331aeaadadd538763eb2e735950d9aa615b85ee6246c784be8ae90",
+    url: "https://physionet.org/files/chbmit/1.0.0/" + caseId + "/" + file,
+    expectedSha256: file === "chb01_03.edf" ? "4c4a95a9b4331aeaadadd538763eb2e735950d9aa615b85ee6246c784be8ae90" : null,
     license: "ODC-BY 1.0",
     source: "PhysioNet CHB-MIT",
     offline: ctx.offline,
-    fixturePath: fixture(file),
+    fixturePath: fixture(fs.existsSync(fixture(file)) ? file : "chb01_03.edf"),
     onProgress: (msg) => ctx.progress(msg, 30),
   });
   ctx.progress("Running baseline line-length seizure detector", 60);
   const parsed = readEdf(fs.readFileSync(edf.path));
-  const seizures = parseSummary(fs.readFileSync(summary.path, "utf8"), "chb01_03");
+  const seizures = parseSummary(fs.readFileSync(summary.path, "utf8"), file.replace(/\.edf$/, ""));
   const det = detect(parsed, seizures);
   return finalize({
     workload: "chbmit-seizure-detect-v1",
@@ -189,13 +193,14 @@ async function run(unit, ctx) {
       thresholdMilli: 2500,
       mergeGapSec: 10,
     },
+    slice: slice.progress || file,
     inputs: [
-      { file: "chb01/" + file, url: edf.url, sha256: edf.sha256, license: "ODC-BY 1.0" },
-      { file: "chb01-summary.txt", url: summary.url, sha256: summary.sha256, license: "ODC-BY 1.0" },
+      { file: rel, url: edf.url, sha256: edf.sha256, license: "ODC-BY 1.0" },
+      { file: summaryName, url: summary.url, sha256: summary.sha256, license: "ODC-BY 1.0" },
     ],
     files: [
       {
-        file: "chb01/" + file,
+        file: rel,
         inputSha256: edf.sha256,
         durationSec: Math.round(parsed.durationSec),
         channelsUsed: det.channelsUsed,
@@ -213,7 +218,7 @@ async function run(unit, ctx) {
       " seizures detected (spec " +
       det.specificity.toFixed(3) +
       ")",
-    inputLabel: file,
+    inputLabel: (slice.progress ? slice.progress + " · " : "") + file,
   });
 }
 

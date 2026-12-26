@@ -145,8 +145,9 @@ async function run(unit, ctx) {
     ligands.push(row);
   }
   ligands.sort((a, b) => String(a.molecule_chembl_id).localeCompare(String(b.molecule_chembl_id)));
-  const index = Math.max(0, (unit.unitIndex || 1) - 1) % Math.max(1, ligands.length);
-  const chosen = ligands[index] || ligands[0];
+  const index = unit.slice && unit.slice.ligandIndex != null ? unit.slice.ligandIndex : Math.max(0, (unit.unitIndex || 1) - 1);
+  if (index >= ligands.length) throw new Error("lung-cancer catalog slice " + index + " is past the available ligands");
+  const chosen = ligands[index];
   ctx.progress("Fetching 3D conformer for " + chosen.molecule_chembl_id, 40);
   let sdf;
   const cid = chosen.molecule_chembl_id === "CHEMBL553" || Number(chosen.pchembl_value) >= 8 ? 176870 : null;
@@ -242,7 +243,8 @@ async function run(unit, ctx) {
       },
     ],
     summary: (bestScoreMilli / 1000).toFixed(2) + " AutoDock4-like score",
-    inputLabel: "PDB 1M17 + " + chosen.molecule_chembl_id,
+    slice: unit.slice ? unit.slice.progress : null,
+    inputLabel: (unit.slice && unit.slice.progress ? unit.slice.progress + " · " : "") + "PDB 1M17 + " + chosen.molecule_chembl_id,
   });
 }
 

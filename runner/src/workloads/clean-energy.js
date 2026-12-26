@@ -73,9 +73,9 @@ async function run(unit, ctx) {
   ctx.progress("Screening JARVIS materials for stability, gap, and SLME", 45);
   const materials = loadMaterials(zip.path, !ctx.offline && zip.path.endsWith(".zip"));
   materials.sort((a, b) => String(a.jid).localeCompare(String(b.jid)));
-  const block = ctx.offline ? materials.length : 2000;
-  const start = (((unit.unitIndex || 1) - 1) * block) % Math.max(1, materials.length);
-  const slice = materials.slice(start, start + block);
+  const start = unit.slice && unit.slice.start != null ? unit.slice.start : 0;
+  const end = unit.slice && unit.slice.end != null ? unit.slice.end : start + (ctx.offline ? 4 : 2000);
+  const slice = materials.slice(start, Math.min(end, materials.length));
   let liBattery = 0;
   let stable = 0;
   const electrolytes = [];
@@ -138,7 +138,8 @@ async function run(unit, ctx) {
     electrolyteCandidates: electrolytes.slice(0, 20),
     pvCandidates: pv.slice(0, 10),
     summary: electrolytes.length + " solid-electrolyte candidates",
-    inputLabel: "JARVIS-DFT batch #" + (unit.unitIndex || 1),
+    slice: unit.slice ? unit.slice.progress : null,
+    inputLabel: (unit.slice && unit.slice.progress ? unit.slice.progress : "JARVIS-DFT batch") + (slice[0] ? " · " + slice[0].jid : ""),
   });
 }
 
