@@ -38,8 +38,8 @@ New-Item -ItemType Directory -Force -Path (Join-Path $Stage "runtime") | Out-Nul
 Copy-Item (Join-Path $NodeHome.FullName "node.exe") (Join-Path $Stage "runtime\node.exe")
 
 Copy-Item (Join-Path $Runner "src") (Join-Path $Stage "src") -Recurse
+if (Test-Path (Join-Path $Stage "src\workloads")) { Remove-Item (Join-Path $Stage "src\workloads") -Recurse -Force }
 Copy-Item (Join-Path $Runner "fixtures") (Join-Path $Stage "fixtures") -Recurse
-Copy-Item (Join-Path $Runner "workload") (Join-Path $Stage "workload") -Recurse
 Copy-Item (Join-Path $Runner "package.json") (Join-Path $Stage "package.json")
 Copy-Item (Join-Path $Runner "src\public") (Join-Path $Stage "public") -Recurse
 Copy-Item (Join-Path $PSScriptRoot "Stop-PaleBlueDot.ps1") (Join-Path $Stage "Stop-PaleBlueDot.ps1")
@@ -49,6 +49,18 @@ if (Test-Path $PublishDir) { Remove-Item $PublishDir -Recurse -Force }
 dotnet publish (Join-Path $PSScriptRoot "desktop-host\PaleBlueDot.csproj") -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o $PublishDir
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 Copy-Item (Join-Path $PublishDir "PaleBlueDot.exe") (Join-Path $Stage "PaleBlueDot.exe")
+
+$Forbidden = @(
+  (Join-Path $Stage "workload"),
+  (Join-Path $Stage "src\workloads")
+)
+foreach ($Path in $Forbidden) {
+  if (Test-Path $Path) { throw "Installer stage must not contain research workloads: $Path" }
+}
+$Bundled = Get-ChildItem -Path $Stage -Recurse -File | Where-Object {
+  $_.FullName -match '[\\/](workload|src[\\/]workloads)[\\/]'
+}
+if ($Bundled) { throw "Installer stage contains research workload files." }
 
 $IsccCandidates = @(
   "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",

@@ -2,14 +2,14 @@
 
 const fs = require("fs");
 const path = require("path");
-const { getDataset, extractZipEntry } = require("../datasets");
-const { milli, finalize } = require("./common");
+const { getDataset, extractZipEntry } = require("../lib/datasets");
+const { milli, finalize, fixturePath } = require("./common");
 
 const ZIP_URL = "https://ndownloader.figshare.com/files/38521619";
 const ZIP_SHA = "d4c64660e9e1fa45c82bd8868a96ec10162195eed69636445972c05550d8d0d6";
 
 function fixture(name) {
-  return path.join(__dirname, "..", "..", "fixtures", "clean-energy", name);
+  return fixturePath("clean-energy", name);
 }
 
 function num(v) {

@@ -6,6 +6,7 @@ const { Ledger } = require("./ledger");
 const { hashResult } = require("./canonical");
 const { hardwareProfile } = require("./hardware");
 const { detectSandbox, startJob, readProgress } = require("./sandbox");
+const { ensureWorkloadBundle, requestWork, reportResult, WAITING } = require("./boinc");
 const {
   EXPERIMENT,
   RESEARCH_CAUSES,
@@ -109,6 +110,9 @@ class Coordinator {
     this.catalogComplete = {};
     this.causeTiers = {};
     this.expandedSlices = {};
+    this.boincWaiting = false;
+    this.boincError = null;
+    this.workloadRunner = null;
     this.loadOrSeed();
     if (this.ledger.entries.length === 0) {
       this.ledger.append("ledger_opened", {
@@ -253,7 +257,7 @@ class Coordinator {
     const cause = causeId || this.researchCause;
     return new Set(
       this.units
-        .filter((unit) => (unit.researchCause || DEFAULT_CAUSE_ID) === cause && unit.status === "verified" && unit.slice && unit.slice.id)
+        .filter((unit) => (unit.researchCause || DEFAULT_CAUSE_ID) === cause && unit.status === "verified" && unit.slice && unit.slice.id && fs.existsSync(path.join(this.dataDir, "results", unit.unitId + ".json")))
         .map((unit) => unit.slice.id)
     );
   }
@@ -574,6 +578,19 @@ class Coordinator {
   async tick() {
     if (this.running || this.paused) return;
     if (this.fatalBackoffUntil && Date.now() < this.fatalBackoffUntil) return;
+    try {
+      const ready = await ensureWorkloadBundle(this.dataDir);
+      this.workloadRunner = ready.runner;
+      this.boincWaiting = false;
+      this.boincError = null;
+      await requestWork(this.researchCause);
+    } catch (err) {
+      this.boincWaiting = true;
+      this.boincError = err && err.message ? err.message : String(err);
+      this.fatalBackoffUntil = Date.now() + this.retryBackoffMs();
+      this.pushLog(WAITING + ": " + this.boincError);
+      return;
+    }
     let assignment = this.nextAssignment();
     if (!assignment && this.continuous) {
       await this.advanceContinuous();
@@ -661,6 +678,7 @@ class Coordinator {
       computeLane: "local-cpu",
       dataDir: this.dataDir,
       science: true,
+      workloadRunner: this.workloadRunner,
     });
     const handle = started.handle;
     computeLane = "local-cpu";
@@ -819,6 +837,17 @@ class Coordinator {
     });
     this.pushLog(unit.unitId + " verified " + computedHash);
     this.saveResult(unit, result.output);
+    this.refreshCatalogComplete(unit.researchCause || DEFAULT_CAUSE_ID);
+    try {
+      await reportResult({
+        unitId: unit.unitId,
+        researchCause: unit.researchCause || DEFAULT_CAUSE_ID,
+        sha256: computedHash,
+        slice: unit.slice || null,
+      });
+    } catch (err) {
+      this.pushLog("BOINC report_result failed: " + (err && err.message ? err.message : String(err)));
+    }
   }
 
   saveResult(unit, output) {
@@ -1056,6 +1085,9 @@ class Coordinator {
         : null,
       researchCause: this.researchCause,
       researchCauses: RESEARCH_CAUSES,
+      boincWaiting: Boolean(this.boincWaiting),
+      boincStatus: this.boincWaiting ? WAITING : "BOINC workloads ready",
+      boincError: this.boincError,
       causeCursors: this.causeCursors,
       catalogComplete: Object.fromEntries(
         RESEARCH_CAUSES.map((cause) => [cause.id, this.catalogFinished(cause.id)])

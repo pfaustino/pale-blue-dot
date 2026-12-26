@@ -347,7 +347,9 @@ function render(status) {
     liveState.textContent = status.paused ? "paused" : "idle";
     liveState.className = "pill" + (status.paused ? " pause" : "");
     activeEmpty.classList.remove("hidden");
-    if (lane.selected && lane.selected.waiting) {
+    if (status.boincWaiting) {
+      activeEmpty.textContent = status.boincStatus || "Waiting for BOINC scheduling server";
+    } else if (lane.selected && lane.selected.waiting) {
       activeEmpty.textContent = lane.selected.reason;
     } else if (status.catalogComplete && status.catalogComplete[status.researchCause]) {
       activeEmpty.textContent = status.catalogProgress || "Catalog complete.";

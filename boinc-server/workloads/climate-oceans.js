@@ -2,13 +2,13 @@
 
 const fs = require("fs");
 const path = require("path");
-const { getDataset, gunzipFile } = require("../datasets");
-const { milli, finalize, mean, mulberry32 } = require("./common");
+const { getDataset, gunzipFile } = require("../lib/datasets");
+const { milli, finalize, mean, mulberry32, fixturePath } = require("./common");
 
 const STATIONS = ["46042", "46025", "44025", "41010"];
 
 function fixture(name) {
-  return path.join(__dirname, "..", "..", "fixtures", "climate-oceans", name);
+  return fixturePath("climate-oceans", name);
 }
 
 function parseNdbc(text) {

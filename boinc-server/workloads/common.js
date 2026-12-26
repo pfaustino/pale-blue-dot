@@ -1,6 +1,20 @@
 "use strict";
 
-const { canonicalStringify, hashResult } = require("../canonical");
+const fs = require("fs");
+const path = require("path");
+const { canonicalStringify, hashResult } = require("../lib/canonical");
+
+function fixturePath(cause, name) {
+  const roots = [];
+  if (process.env.PBD_FIXTURE_DIR) roots.push(process.env.PBD_FIXTURE_DIR);
+  roots.push(path.join(__dirname, "fixtures"));
+  roots.push(path.join(__dirname, "..", "..", "runner", "fixtures"));
+  for (const root of roots) {
+    const candidate = path.join(root, cause, name);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return path.join(roots[roots.length - 1], cause, name);
+}
 
 function milli(value, scale) {
   if (value == null || value === "na" || Number.isNaN(Number(value))) return null;
@@ -52,4 +66,4 @@ function mulberry32(seed) {
   };
 }
 
-module.exports = { milli, finalize, mean, auc, mulberry32, canonicalStringify };
+module.exports = { milli, finalize, mean, auc, mulberry32, canonicalStringify, fixturePath };

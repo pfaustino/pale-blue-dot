@@ -2,11 +2,11 @@
 
 const fs = require("fs");
 const path = require("path");
-const { getDataset } = require("../datasets");
-const { milli, finalize, auc } = require("./common");
+const { getDataset } = require("../lib/datasets");
+const { milli, finalize, auc, fixturePath } = require("./common");
 
 function fixture(name) {
-  return path.join(__dirname, "..", "..", "fixtures", "antimicrobial-resistance", name);
+  return fixturePath("antimicrobial-resistance", name);
 }
 
 function parseSmiles(smiles) {

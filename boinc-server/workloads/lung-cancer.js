@@ -2,8 +2,8 @@
 
 const fs = require("fs");
 const path = require("path");
-const { getDataset } = require("../datasets");
-const { milli, finalize } = require("./common");
+const { getDataset } = require("../lib/datasets");
+const { milli, finalize, fixturePath } = require("./common");
 
 const PDB_URL = "https://files.rcsb.org/download/1M17.pdb";
 const PDB_SHA = "5b020cd186307d657de80611793554b074f6936a3443d33f81d9b1a58004962e";
@@ -11,7 +11,7 @@ const CHEMBL_URL =
   "https://www.ebi.ac.uk/chembl/api/data/activity.json?target_chembl_id=CHEMBL203&standard_type=IC50&limit=100&offset=0";
 
 function fixture(name) {
-  return path.join(__dirname, "..", "..", "fixtures", "lung-cancer", name);
+  return fixturePath("lung-cancer", name);
 }
 
 function parsePdb(text) {

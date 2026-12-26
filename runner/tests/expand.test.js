@@ -39,13 +39,18 @@ describe("catalog expansion and rollover", () => {
     const coordinator = makeCoordinator({ PBD_OFFLINE: "1", PBD_RESEARCH_CAUSE: "epilepsy" });
     coordinator.researchCause = "epilepsy";
     coordinator.continuous = true;
-    coordinator.units = slicesFor("epilepsy").map((slice, index) => ({
-      unitId: "wu-" + String(index + 1).padStart(4, "0"),
-      researchCause: "epilepsy",
-      status: "verified",
-      slice,
-      sha256: "hash-" + index,
-    }));
+    coordinator.units = slicesFor("epilepsy").map((slice, index) => {
+      const unitId = "wu-" + String(index + 1).padStart(4, "0");
+      fs.mkdirSync(path.join(coordinator.dataDir, "results"), { recursive: true });
+      fs.writeFileSync(path.join(coordinator.dataDir, "results", unitId + ".json"), JSON.stringify({ ok: true, slice: slice.id }));
+      return {
+        unitId,
+        researchCause: "epilepsy",
+        status: "verified",
+        slice,
+        sha256: "hash-" + index,
+      };
+    });
     coordinator.causeCursors.epilepsy = slicesFor("epilepsy").length;
     coordinator.catalogComplete.epilepsy = true;
     coordinator.save();
@@ -91,12 +96,17 @@ describe("catalog expansion and rollover", () => {
       2,
       "chb01/chb01_03.edf\nchb01/chb01_04.edf\n"
     );
-    coordinator.units = coordinator.expandedSlices.epilepsy.map((slice, index) => ({
-      unitId: "wu-" + String(index + 1).padStart(4, "0"),
-      researchCause: "epilepsy",
-      status: "verified",
-      slice,
-    }));
+    coordinator.units = coordinator.expandedSlices.epilepsy.map((slice, index) => {
+      const unitId = "wu-" + String(index + 1).padStart(4, "0");
+      fs.mkdirSync(path.join(coordinator.dataDir, "results"), { recursive: true });
+      fs.writeFileSync(path.join(coordinator.dataDir, "results", unitId + ".json"), JSON.stringify({ ok: true, slice: slice.id }));
+      return {
+        unitId,
+        researchCause: "epilepsy",
+        status: "verified",
+        slice,
+      };
+    });
     coordinator.catalogComplete.epilepsy = true;
     const advanced = await coordinator.advanceContinuous();
     assert.equal(advanced, true);

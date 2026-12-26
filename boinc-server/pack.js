@@ -1,0 +1,111 @@
+"use strict";
+
+const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
+const zlib = require("zlib");
+
+const ROOT = path.join(__dirname);
+const BUNDLE_NAME = "pale-blue-dot-workloads.zip";
+
+function crc32(buf) {
+  let crc = ~0;
+  for (let i = 0; i < buf.length; i++) {
+    crc ^= buf[i];
+    for (let j = 0; j < 8; j++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+  }
+  return ~crc >>> 0;
+}
+
+function dosTime(date) {
+  const year = Math.max(1980, date.getFullYear());
+  const time = (date.getHours() << 11) | (date.getMinutes() << 5) | Math.floor(date.getSeconds() / 2);
+  const day = ((year - 1980) << 9) | ((date.getMonth() + 1) << 5) | date.getDate();
+  return { time, day };
+}
+
+function collectFiles(dir, prefix, out) {
+  for (const name of fs.readdirSync(dir).sort()) {
+    const full = path.join(dir, name);
+    const rel = prefix ? prefix + "/" + name : name;
+    if (fs.statSync(full).isDirectory()) collectFiles(full, rel, out);
+    else out.push({ name: rel, data: fs.readFileSync(full) });
+  }
+}
+
+function zipStore(files) {
+  const chunks = [];
+  const centrals = [];
+  let offset = 0;
+  const stamp = dosTime(new Date("2026-01-01T00:00:00Z"));
+  for (const file of files) {
+    const name = Buffer.from(file.name, "utf8");
+    const crc = crc32(file.data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(stamp.time, 10);
+    local.writeUInt16LE(stamp.day, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(file.data.length, 18);
+    local.writeUInt32LE(file.data.length, 22);
+    local.writeUInt16LE(name.length, 26);
+    local.writeUInt16LE(0, 28);
+    chunks.push(local, name, file.data);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(stamp.time, 12);
+    central.writeUInt16LE(stamp.day, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(file.data.length, 20);
+    central.writeUInt32LE(file.data.length, 24);
+    central.writeUInt16LE(name.length, 28);
+    central.writeUInt32LE(offset, 42);
+    centrals.push(central, name);
+    offset += local.length + name.length + file.data.length;
+  }
+  const centralBuf = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(files.length, 8);
+  end.writeUInt16LE(files.length, 10);
+  end.writeUInt32LE(centralBuf.length, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...chunks, centralBuf, end]);
+}
+
+function pack(outDir) {
+  const files = [];
+  collectFiles(path.join(ROOT, "workloads"), "workloads", files);
+  collectFiles(path.join(ROOT, "lib"), "lib", files);
+  const zip = zipStore(files);
+  fs.mkdirSync(outDir, { recursive: true });
+  const bundlePath = path.join(outDir, BUNDLE_NAME);
+  fs.writeFileSync(bundlePath, zip);
+  const sha256 = crypto.createHash("sha256").update(zip).digest("hex");
+  const manifest = {
+    project: "pale-blue-dot",
+    bundle: BUNDLE_NAME,
+    sha256,
+    bytes: zip.length,
+    entry: "workloads/run-unit.js",
+    downloadPath: "/api/boinc/download/" + BUNDLE_NAME,
+  };
+  fs.writeFileSync(path.join(outDir, "boinc-manifest.json"), JSON.stringify(manifest, null, 2));
+  return { bundlePath, manifest, sha256 };
+}
+
+if (require.main === module) {
+  const outDir = process.argv[2] || path.join(ROOT, "..", "dist", "boinc");
+  const packed = pack(outDir);
+  console.log(packed.bundlePath);
+  console.log(packed.sha256);
+}
+
+module.exports = { pack, BUNDLE_NAME, zipStore };

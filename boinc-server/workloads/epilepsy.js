@@ -2,11 +2,11 @@
 
 const fs = require("fs");
 const path = require("path");
-const { getDataset } = require("../datasets");
-const { milli, finalize, mean } = require("./common");
+const { getDataset } = require("../lib/datasets");
+const { milli, finalize, mean, fixturePath } = require("./common");
 
 function fixture(name) {
-  return path.join(__dirname, "..", "..", "fixtures", "epilepsy", name);
+  return fixturePath("epilepsy", name);
 }
 
 function parseSummary(text, fileBase) {

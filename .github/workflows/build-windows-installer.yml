@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - "runner/**"
+      - "boinc-server/**"
       - ".github/workflows/build-windows-installer.yml"
 
 permissions:
@@ -17,12 +18,28 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
+      - name: Pack BOINC workload bundle
+        run: node boinc-server/pack.js dist/boinc
       - name: Build PaleBlueDot-Setup.exe
         shell: powershell
         run: .\runner\installer\windows\build-windows-installer.ps1
+      - name: Verify installer payload has no research workloads
+        shell: powershell
+        run: |
+          $stage = "runner/installer/windows/stage"
+          if (Test-Path "$stage/workload") { throw "PaleBlueDot-Setup.exe stage contains workload/" }
+          if (Test-Path "$stage/src/workloads") { throw "PaleBlueDot-Setup.exe stage contains src/workloads/" }
+          $hits = Get-ChildItem -Path $stage -Recurse -File | Where-Object { $_.FullName -match '[\\/](workload|src[\\/]workloads)[\\/]' }
+          if ($hits) { throw "PaleBlueDot-Setup.exe stage contains research workload files." }
+          if (-not (Test-Path "dist/PaleBlueDot-Setup.exe")) { throw "PaleBlueDot-Setup.exe was not built." }
+          if (-not (Test-Path "dist/boinc/boinc-manifest.json")) { throw "boinc-manifest.json was not packed." }
+          if (-not (Test-Path "dist/boinc/pale-blue-dot-workloads.zip")) { throw "workload bundle was not packed." }
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
@@ -36,10 +53,12 @@ jobs:
         run: |
           set -euo pipefail
           EXE="dist/PaleBlueDot-Setup.exe"
+          BUNDLE="dist/boinc/pale-blue-dot-workloads.zip"
+          MANIFEST="dist/boinc/boinc-manifest.json"
           if gh release view pilot-latest >/dev/null 2>&1; then
-            gh release upload pilot-latest "$EXE" --clobber
+            gh release upload pilot-latest "$EXE" "$BUNDLE" "$MANIFEST" --clobber
           else
-            gh release create pilot-latest "$EXE" \
+            gh release create pilot-latest "$EXE" "$BUNDLE" "$MANIFEST" \
               --prerelease \
               --title "Pale Blue Dot Windows Pilot (Latest)" \
               --notes "Standalone single-window Windows installer (bundled Node.js + WebView2 desktop app)." \

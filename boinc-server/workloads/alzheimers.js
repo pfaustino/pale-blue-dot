@@ -3,11 +3,11 @@
 const fs = require("fs");
 const path = require("path");
 const zlib = require("zlib");
-const { getDataset } = require("../datasets");
-const { milli, finalize, mean } = require("./common");
+const { getDataset } = require("../lib/datasets");
+const { milli, finalize, mean, fixturePath } = require("./common");
 
 function fixture(name) {
-  return path.join(__dirname, "..", "..", "fixtures", "alzheimers", name);
+  return fixturePath("alzheimers", name);
 }
 
 function readMatV5(buf) {

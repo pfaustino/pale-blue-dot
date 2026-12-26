@@ -4,7 +4,6 @@ const fs = require("fs");
 const path = require("path");
 const { spawn, spawnSync } = require("child_process");
 
-const WORKLOAD_SRC = path.join(__dirname, "..", "workload", "heat-diffusion.js");
 const CUDA_SRC = path.join(__dirname, "..", "workload", "heat-diffusion.cu");
 const DOCKER_IMAGE = process.env.PBD_DOCKER_IMAGE || "node:22-alpine";
 const CUDA_RUNTIME_IMAGE = process.env.PBD_CUDA_IMAGE || "nvidia/cuda:12.4.1-base-ubuntu22.04";
@@ -83,13 +82,8 @@ function ensureDockerImage(image) {
   return pull.status === 0;
 }
 
-function prepareScratch(scratchDir, input, science) {
+function prepareScratch(scratchDir, input) {
   fs.mkdirSync(scratchDir, { recursive: true });
-  if (fs.existsSync(WORKLOAD_SRC)) {
-    fs.copyFileSync(WORKLOAD_SRC, path.join(scratchDir, "heat-diffusion.js"));
-  } else if (!science) {
-    throw new Error("Legacy heat-diffusion workload is missing: " + WORKLOAD_SRC);
-  }
   fs.writeFileSync(path.join(scratchDir, "input.json"), JSON.stringify(input, null, 2));
   fs.writeFileSync(
     path.join(scratchDir, "control.json"),
@@ -500,13 +494,20 @@ function runDockerGpu(scratchDir, limits, dataDir, input) {
   return handle;
 }
 
-function runScience(scratchDir, limits) {
-  const runner = path.join(__dirname, "workloads", "run-unit.js");
-  const child = spawn(process.execPath, [runner, "input.json", "output.json"], {
+function runScience(scratchDir, limits, workloadRunner) {
+  if (!workloadRunner || !fs.existsSync(workloadRunner)) {
+    throw new Error("BOINC workload bundle is not installed");
+  }
+  const fixtureDir = path.join(__dirname, "..", "fixtures");
+  const child = spawn(process.execPath, [workloadRunner, "input.json", "output.json"], {
     cwd: scratchDir,
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
-    env: { ...process.env, NODE_OPTIONS: "" },
+    env: {
+      ...process.env,
+      NODE_OPTIONS: "",
+      PBD_FIXTURE_DIR: process.env.PBD_FIXTURE_DIR || (fs.existsSync(fixtureDir) ? fixtureDir : ""),
+    },
   });
   const handle = new JobHandle({
     mode: "local",
@@ -525,10 +526,10 @@ function runScience(scratchDir, limits) {
   return handle;
 }
 
-function startJob({ scratchDir, input, sandbox, limits, computeLane, dataDir, science }) {
-  prepareScratch(scratchDir, input, science);
+function startJob({ scratchDir, input, sandbox, limits, computeLane, dataDir, science, workloadRunner }) {
+  prepareScratch(scratchDir, input);
   if (science) {
-    return { handle: runScience(scratchDir, limits), sandbox: { mode: "local", docker: false } };
+    return { handle: runScience(scratchDir, limits, workloadRunner), sandbox: { mode: "local", docker: false } };
   }
   if (computeLane === "docker-gpu") {
     const gpuHandle = runDockerGpu(scratchDir, limits, dataDir || path.dirname(scratchDir), input);
