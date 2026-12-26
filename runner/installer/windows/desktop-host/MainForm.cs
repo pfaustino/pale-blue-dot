@@ -7,7 +7,8 @@ namespace PaleBlueDot;
 
 internal sealed class MainForm : Form
 {
-    private const string DashboardUrl = "http://localhost:4180";
+    private const string DashboardUrl = "http://127.0.0.1:4180";
+    private static readonly HttpClient DashboardClient = new() { Timeout = TimeSpan.FromSeconds(3) };
     private readonly EventWaitHandle showEvent;
     private readonly Label loadingLabel;
     private readonly WebView2 webView;
@@ -75,14 +76,14 @@ internal sealed class MainForm : Form
             }
             if (!await WaitForDashboardAsync())
             {
-                loadingLabel.Text = "Pale Blue Dot could not start the local runner.";
+                ShowStartupError("Pale Blue Dot could not start the local runner.");
                 return;
             }
             await ShowDashboardAsync();
         }
         catch (Exception ex)
         {
-            loadingLabel.Text = "Pale Blue Dot failed to start.\n" + ex.Message;
+            ShowStartupError("Pale Blue Dot failed to start.\n" + ex.Message, ex);
         }
     }
 
@@ -130,8 +131,7 @@ internal sealed class MainForm : Form
     {
         try
         {
-            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(1) };
-            using var response = await client.GetAsync(DashboardUrl + "/api/status");
+            using var response = await DashboardClient.GetAsync(DashboardUrl + "/api/status");
             return response.IsSuccessStatusCode;
         }
         catch
@@ -157,9 +157,35 @@ internal sealed class MainForm : Form
             webView.Visible = true;
             loadingLabel.Visible = false;
         }
+        catch (Exception ex)
+        {
+            ShowStartupError("WebView2 failed to open the dashboard.\n" + ex.Message, ex);
+            LaunchAppWindowFallback();
+        }
+    }
+
+    private void ShowStartupError(string message, Exception? error = null)
+    {
+        loadingLabel.Visible = true;
+        loadingLabel.Text = message;
+        LogDesktopHost(error == null ? message : message + Environment.NewLine + error);
+    }
+
+    private static void LogDesktopHost(string message)
+    {
+        try
+        {
+            var dir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "PaleBlueDot");
+            Directory.CreateDirectory(dir);
+            File.AppendAllText(
+                Path.Combine(dir, "desktop-host.log"),
+                DateTime.Now.ToString("o") + " " + message + Environment.NewLine);
+        }
         catch
         {
-            LaunchAppWindowFallback();
+            /* logging must not hide the on-screen error */
         }
     }
 
@@ -175,7 +201,7 @@ internal sealed class MainForm : Form
         var browser = candidates.FirstOrDefault(File.Exists);
         if (browser == null)
         {
-            loadingLabel.Text = "WebView2 Runtime is not installed, and Edge or Chrome was not found.";
+            ShowStartupError(loadingLabel.Text + "\nWebView2 Runtime is not installed, and Edge or Chrome was not found.");
             return;
         }
         Process.Start(new ProcessStartInfo
@@ -184,7 +210,8 @@ internal sealed class MainForm : Form
             Arguments = "--app=" + DashboardUrl,
             UseShellExecute = false,
         });
-        loadingLabel.Text = "Opened Pale Blue Dot in a standalone app window.";
+        loadingLabel.Text = loadingLabel.Text + "\nOpened Pale Blue Dot in a standalone app window.";
+        LogDesktopHost("Opened Pale Blue Dot in a standalone app window.");
     }
 
     private void WaitForShowSignal()
