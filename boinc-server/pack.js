@@ -117,8 +117,16 @@ function buildProject() {
       },
     };
   }
-  const shaderPath = path.join(ROOT, "shaders", "heat-diffusion.wgsl");
-  const shaderBytes = fs.readFileSync(shaderPath);
+  const shaders = fs.readdirSync(path.join(ROOT, "shaders")).filter((name) => name.endsWith(".wgsl")).sort().map((name) => {
+    const bytes = fs.readFileSync(path.join(ROOT, "shaders", name));
+    return {
+      id: name.replace(/\.wgsl$/, ""),
+      file: "shaders/" + name,
+      sha256: crypto.createHash("sha256").update(bytes).digest("hex"),
+      entryPoint: "main",
+      contract: "storage-compute",
+    };
+  });
   return {
     project: "pale-blue-dot",
     defaultCause: RESEARCH_CAUSES[0].id,
@@ -126,16 +134,13 @@ function buildProject() {
     aliases: CAUSE_ALIASES,
     causes: RESEARCH_CAUSES,
     catalogs,
-    shaders: [
-      {
-        id: "heat-diffusion",
-        file: "shaders/heat-diffusion.wgsl",
-        sha256: crypto.createHash("sha256").update(shaderBytes).digest("hex"),
-        entryPoint: "main",
-        contract: "storage-compute",
-      },
-    ],
+    shaders,
     defaultShader: "heat-diffusion",
+    loader: {
+      id: "universal-loader",
+      name: "Universal Loader",
+      description: "Executes any cause-specific WGSL compute shader delivered by the BOINC workload bundle at runtime.",
+    },
   };
 }
 
@@ -163,6 +168,7 @@ function pack(outDir) {
     causes: project.causes,
     shaders: project.shaders,
     defaultShader: project.defaultShader,
+    loader: project.loader,
   };
   fs.writeFileSync(path.join(outDir, "boinc-manifest.json"), JSON.stringify(manifest, null, 2));
   return { bundlePath, manifest, sha256 };

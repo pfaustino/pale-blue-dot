@@ -645,7 +645,7 @@ class Coordinator {
       assignment = this.nextAssignment();
     }
     if (!assignment) return;
-    const lane = this.laneFor(assignment.role);
+    const lane = this.laneFor(assignment.role, assignment.unit);
     if (!lane) return;
     this.running = true;
     try {
@@ -674,12 +674,18 @@ class Coordinator {
     this.pushLog(unit.unitId + " quarantined after execution error");
   }
 
-  laneFor(role) {
+  laneFor(role, unit) {
     if (role === "verify") {
       return cpuLane(Boolean(this.sandbox.docker));
     }
     const selected = this.laneState();
-    // Real-data workloads run on the local CPU path; GPU lanes fall back seamlessly.
+    const cause = unit && (unit.researchCause || workunits.DEFAULT_CAUSE_ID);
+    if (cause === "epilepsy" && selected.lane === "webgpu" && this.webgpuReady()) {
+      return "webgpu";
+    }
+    if (selected.lane === "webgpu" || selected.lane === "docker-gpu") {
+      return cpuLane(Boolean(this.sandbox.docker));
+    }
     return selected.lane || cpuLane(Boolean(this.sandbox.docker));
   }
 
@@ -703,6 +709,10 @@ class Coordinator {
     this.save();
 
     const timeoutMs = Math.max(unit.timeoutMs || 0, 180000);
+    if (computeLane === "webgpu" && role === "compute" && (unit.researchCause || workunits.DEFAULT_CAUSE_ID) === "epilepsy") {
+      await this.executeEpilepsyWebgpu(unit, role, clientId, startedAt, timeoutMs, gpuName);
+      return;
+    }
     if (computeLane === "webgpu" || computeLane === "docker-gpu") {
       computeLane = cpuLane(Boolean(this.sandbox.docker));
     }
@@ -996,14 +1006,109 @@ class Coordinator {
   workUnitPayload(unitId) {
     const unit = this.unitById(unitId);
     if (!unit) return null;
+    const input = inputFor(unit);
+    if (this.active && this.active.unitId === unitId && this.active.webgpuJob) {
+      input.webgpu = this.active.webgpuJob.meta;
+      input.shaderId = this.active.webgpuJob.meta.shaderId;
+    }
     return {
       unitId: unit.unitId,
       status: unit.status,
       role: this.active && this.active.unitId === unitId ? this.active.role : null,
       computeLane: this.active && this.active.unitId === unitId ? this.active.computeLane : null,
       paused: this.paused,
-      input: inputFor(unit),
+      input,
     };
+  }
+
+  epilepsyEegBuffer(unitId) {
+    if (!this.active || this.active.unitId !== unitId || !this.active.webgpuJob) return null;
+    return this.active.webgpuJob.packed;
+  }
+
+  async executeEpilepsyWebgpu(unit, role, clientId, startedAt, timeoutMs, gpuName) {
+    const epilepsy = require(path.join(this.projectDir, "workloads", "epilepsy.js"));
+    if (!process.env.PBD_FIXTURE_DIR) {
+      const fixtures = path.join(__dirname, "..", "fixtures");
+      if (fs.existsSync(fixtures)) process.env.PBD_FIXTURE_DIR = fixtures;
+    }
+    const prepared = await epilepsy.prepareLineLengthJob(unit, this.dataDir, process.env.PBD_OFFLINE === "1");
+    const plan = prepared.job.plan;
+    const handle = new BrowserHandle();
+    this.active = {
+      unitId: unit.unitId,
+      experimentName: unit.experimentName,
+      role,
+      clientId,
+      computeLane: "webgpu",
+      gpuName,
+      pid: null,
+      containerName: null,
+      scratchDir: null,
+      startedAt,
+      pausedAccumMs: 0,
+      pauseStartedAt: this.paused ? Date.now() : null,
+      handle,
+      input: inputFor(unit),
+      webgpuJob: {
+        packed: prepared.job.packed,
+        prepared,
+        meta: {
+          shaderId: "epilepsy-line-length",
+          channels: plan.channels,
+          samples: plan.samples,
+          window: plan.window,
+          step: plan.step,
+          windows: plan.windows,
+          outputCount: plan.windows * plan.channels,
+          dispatch: [Math.max(1, Math.ceil((plan.windows * plan.channels) / 64)), 1, 1],
+        },
+      },
+    };
+    this.pushLog("Assigned " + unit.unitId + " (compute) lane=webgpu Universal Loader shader=epilepsy-line-length");
+    const timer = setTimeout(() => handle.finish(1, null), timeoutMs);
+    const result = await handle.wait();
+    clearTimeout(timer);
+    const output = result.output;
+    const computedHash = output ? hashResult(output) : null;
+    const claimed = output && output.sha256;
+    const hashOk = Boolean(computedHash && claimed && computedHash === claimed);
+    unit.compute = {
+      clientId,
+      role,
+      elapsedMs: this.activeElapsed(),
+      pid: null,
+      sandbox: "webgpu",
+      computeLane: "webgpu",
+      gpuName: this.active && this.active.gpuName ? this.active.gpuName : gpuName,
+      sha256: computedHash,
+      claimedSha256: claimed || null,
+      hashOk,
+      exitCode: result.code,
+      timedOut: false,
+    };
+    if (!hashOk || result.code !== 0) {
+      unit.status = "quarantined";
+      this.ledger.append("unit_quarantined", {
+        unitId: unit.unitId,
+        reason: "hash_or_exit_failure",
+        computeLane: "webgpu",
+      });
+      this.pushLog(unit.unitId + " quarantined after compute");
+      return;
+    }
+    unit.status = "unverified";
+    unit.sha256 = computedHash;
+    this.ledger.append("unit_returned", {
+      unitId: unit.unitId,
+      role,
+      clientId,
+      status: "unverified",
+      sha256: computedHash,
+      computeLane: "webgpu",
+      gpuName: unit.compute.gpuName,
+    });
+    this.pushLog(unit.unitId + " returned unverified " + computedHash.slice(0, 12));
   }
 
   updateWebgpuProgress(unitId, progress) {
@@ -1044,10 +1149,19 @@ class Coordinator {
       this.active.handle.finish(1, null);
       return { ok: true };
     }
+    let output = body.output || null;
+    if (this.active.webgpuJob && output && Array.isArray(output.lineSums)) {
+      const expected = this.active.webgpuJob.meta.outputCount;
+      if (output.lineSums.length !== expected) {
+        return { ok: false, error: "line-length result size mismatch" };
+      }
+      const epilepsy = require(path.join(this.projectDir, "workloads", "epilepsy.js"));
+      output = epilepsy.finishLineLengthJob(this.active.webgpuJob.prepared, output.lineSums);
+    }
     this.active.handle.appendLog(
-      JSON.stringify({ event: "done", sha256: body.output && body.output.sha256, lane: "webgpu" })
+      JSON.stringify({ event: "done", sha256: output && output.sha256, lane: "webgpu" })
     );
-    this.active.handle.finish(0, body.output || null);
+    this.active.handle.finish(0, output);
     return { ok: true };
   }
 
@@ -1151,6 +1265,10 @@ class Coordinator {
       boincError: this.boincError,
       defaultShader: require("./project").currentProject() && require("./project").currentProject().defaultShader,
       shaders: require("./project").shaders(),
+      webgpuLoader: (require("./project").currentProject() && require("./project").currentProject().loader) || {
+        id: "universal-loader",
+        name: "Universal Loader",
+      },
       causeCursors: this.causeCursors,
       catalogComplete: Object.fromEntries(
         workunits.RESEARCH_CAUSES.map((cause) => [cause.id, this.catalogFinished(cause.id)])

@@ -56,6 +56,7 @@ const RESEARCH_CAUSES = [
     accent: "#ffb020",
     accent2: "#ffd27a",
     noun: "recordings",
+    shaderId: "epilepsy-line-length",
     records: {
       fileName: "RECORDS",
       url: "https://physionet.org/files/chbmit/1.0.0/RECORDS",

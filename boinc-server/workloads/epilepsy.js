@@ -3,7 +3,14 @@
 const fs = require("fs");
 const path = require("path");
 const { getDataset } = require("../lib/datasets");
-const { milli, finalize, mean, fixturePath } = require("./common");
+const { milli, finalize, fixturePath } = require("./common");
+const {
+  selectChannels,
+  windowPlan,
+  packEeg,
+  cpuLineSums,
+  windowLineLengths,
+} = require("../lib/line-length");
 
 function fixture(name) {
   return fixturePath("epilepsy", name);
@@ -68,27 +75,25 @@ function readEdf(buf) {
   return { channels, srate, durationSec: nRecords * duration, nRecords };
 }
 
-function lineLength(samples) {
-  let sum = 0;
-  for (let i = 1; i < samples.length; i++) sum += Math.abs(samples[i] - samples[i - 1]);
-  return samples.length > 1 ? sum / (samples.length - 1) : 0;
+function lineLengthJob(edf) {
+  const used = selectChannels(edf);
+  const plan = windowPlan(edf, used);
+  const packed = packEeg(used);
+  return { used, plan, packed, lineSums: cpuLineSums(packed, plan) };
 }
 
-function detect(edf, seizures) {
-  const want = ["FP1-F7", "F7-T7", "T7-P7", "P7-O1", "FP1-F3", "F3-C3", "C3-P3", "P3-O1", "FP2-F4", "F4-C4", "C4-P4", "P4-O2", "FP2-F8", "F8-T8", "T8-P8", "P8-O2", "FZ-CZ", "CZ-PZ"];
-  const used = [];
-  for (const label of want) {
-    const ch = edf.channels.find((c) => c.label.replace(/\s+/g, "").toUpperCase() === label);
-    if (ch) used.push(ch);
-  }
-  const sr = edf.srate || 256;
-  const win = Math.round(4 * sr);
-  const step = Math.round(2 * sr);
-  const n = used[0] ? used[0].samples.length : 0;
+function detect(edf, seizures, lineSums) {
+  const job = lineLengthJob(edf);
+  const used = job.used;
+  const sr = job.plan.srate;
+  const win = job.plan.window;
+  const step = job.plan.step;
+  const sums = lineSums || job.lineSums;
+  const lengths = windowLineLengths(sums, job.plan);
   const windows = [];
-  for (let start = 0; start + win <= n; start += step) {
-    const ll = mean(used.map((ch) => lineLength(ch.samples.slice(start, start + win))));
-    windows.push({ startSec: start / sr, endSec: (start + win) / sr, lineLength: ll });
+  for (let w = 0; w < job.plan.windows; w++) {
+    const start = w * step;
+    windows.push({ startSec: start / sr, endSec: (start + win) / sr, lineLength: lengths[w] });
   }
   const scores = windows.map((w, idx) => {
     const t = w.startSec;
@@ -180,7 +185,48 @@ async function run(unit, ctx) {
   ctx.progress("Running baseline line-length seizure detector", 60);
   const parsed = readEdf(fs.readFileSync(edf.path));
   const seizures = parseSummary(fs.readFileSync(summary.path, "utf8"), file.replace(/\.edf$/, ""));
-  const det = detect(parsed, seizures);
+  const job = lineLengthJob(parsed);
+  return finishLineLengthJob(
+    { slice, rel, file, summaryName, summary, edf, parsed, seizures, job },
+    job.lineSums
+  );
+}
+
+async function prepareLineLengthJob(unit, dataDir, offline) {
+  const slice = unit.slice || { file: "chb01/chb01_03.edf", caseId: "chb01", progress: "Slice 1 · chb01_03.edf" };
+  const rel = slice.file || "chb01/chb01_03.edf";
+  const caseId = slice.caseId || rel.split("/")[0];
+  const file = rel.split("/").pop();
+  const summaryName = caseId + "-summary.txt";
+  const summary = await getDataset({
+    dataDir,
+    causeId: "epilepsy",
+    fileName: summaryName,
+    url: "https://physionet.org/files/chbmit/1.0.0/" + caseId + "/" + summaryName,
+    license: "ODC-BY 1.0",
+    source: "PhysioNet CHB-MIT",
+    offline,
+    fixturePath: fixture(fs.existsSync(fixture(summaryName)) ? summaryName : "chb01-summary.txt"),
+  });
+  const edf = await getDataset({
+    dataDir,
+    causeId: "epilepsy",
+    fileName: file,
+    url: "https://physionet.org/files/chbmit/1.0.0/" + caseId + "/" + file,
+    expectedSha256: file === "chb01_03.edf" ? "4c4a95a9b4331aeaadadd538763eb2e735950d9aa615b85ee6246c784be8ae90" : null,
+    license: "ODC-BY 1.0",
+    source: "PhysioNet CHB-MIT",
+    offline,
+    fixturePath: fixture(fs.existsSync(fixture(file)) ? file : "chb01_03.edf"),
+  });
+  const parsed = readEdf(fs.readFileSync(edf.path));
+  const seizures = parseSummary(fs.readFileSync(summary.path, "utf8"), file.replace(/\.edf$/, ""));
+  const job = lineLengthJob(parsed);
+  return { slice, rel, file, summaryName, summary, edf, parsed, seizures, job };
+}
+
+function finishLineLengthJob(prepared, lineSums) {
+  const det = detect(prepared.parsed, prepared.seizures, lineSums);
   return finalize({
     workload: "chbmit-seizure-detect-v1",
     researchCause: "epilepsy",
@@ -192,19 +238,20 @@ async function run(unit, ctx) {
       gapSec: 30,
       thresholdMilli: 2500,
       mergeGapSec: 10,
+      shader: "epilepsy-line-length",
     },
-    slice: slice.progress || file,
+    slice: prepared.slice.progress || prepared.file,
     inputs: [
-      { file: rel, url: edf.url, sha256: edf.sha256, license: "ODC-BY 1.0" },
-      { file: summaryName, url: summary.url, sha256: summary.sha256, license: "ODC-BY 1.0" },
+      { file: prepared.rel, url: prepared.edf.url, sha256: prepared.edf.sha256, license: "ODC-BY 1.0" },
+      { file: prepared.summaryName, url: prepared.summary.url, sha256: prepared.summary.sha256, license: "ODC-BY 1.0" },
     ],
     files: [
       {
-        file: rel,
-        inputSha256: edf.sha256,
-        durationSec: Math.round(parsed.durationSec),
+        file: prepared.rel,
+        inputSha256: prepared.edf.sha256,
+        durationSec: Math.round(prepared.parsed.durationSec),
         channelsUsed: det.channelsUsed,
-        annotatedSeizures: seizures,
+        annotatedSeizures: prepared.seizures,
         detectedEvents: det.detectedEvents,
         eventHits: det.eventHits,
         falseEvents: det.falseEvents,
@@ -214,12 +261,12 @@ async function run(unit, ctx) {
     summary:
       det.eventHits +
       "/" +
-      seizures.length +
+      prepared.seizures.length +
       " seizures detected (spec " +
       det.specificity.toFixed(3) +
       ")",
-    inputLabel: (slice.progress ? slice.progress + " · " : "") + file,
+    inputLabel: (prepared.slice.progress ? prepared.slice.progress + " · " : "") + prepared.file,
   });
 }
 
-module.exports = { run, readEdf, parseSummary, detect };
+module.exports = { run, readEdf, parseSummary, detect, lineLengthJob, prepareLineLengthJob, finishLineLengthJob };

@@ -128,6 +128,9 @@
     });
   }
 
+  // Universal Loader fetches and compiles any cause-specific WGSL shader
+  // delivered by the BOINC workload bundle. epilepsy-line-length is one shader
+  // plugged into this loader; the loader itself is not cause-specific.
   async function loadShader(shaderId) {
     const id = shaderId || "heat-diffusion";
     if (state.pipeline && state.shaderId === id) return state.pipeline;
@@ -150,6 +153,14 @@
   }
 
   async function runCompute(spec) {
+    return UniversalLoader.run(spec);
+  }
+
+  const UniversalLoader = {
+    name: "Universal Loader",
+    id: "universal-loader",
+    load: loadShader,
+    async run(spec) {
     const device = state.device;
     await loadShader(spec.shaderId);
     const inputBytes = spec.input;
@@ -163,12 +174,22 @@
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
     device.queue.writeBuffer(inputBuffer, 0, inputBytes);
+    const entries = [
+      { binding: 0, resource: { buffer: inputBuffer } },
+      { binding: 1, resource: { buffer: outputBuffer } },
+    ];
+    let uniformBuffer = null;
+    if (spec.uniform) {
+      uniformBuffer = device.createBuffer({
+        size: spec.uniform.byteLength,
+        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+      });
+      device.queue.writeBuffer(uniformBuffer, 0, spec.uniform);
+      entries.push({ binding: 2, resource: { buffer: uniformBuffer } });
+    }
     const bind = device.createBindGroup({
       layout: state.pipeline.getBindGroupLayout(0),
-      entries: [
-        { binding: 0, resource: { buffer: inputBuffer } },
-        { binding: 1, resource: { buffer: outputBuffer } },
-      ],
+      entries,
     });
     const encoder = device.createCommandEncoder();
     const pass = encoder.beginComputePass();
@@ -188,9 +209,11 @@
     read.unmap();
     inputBuffer.destroy();
     outputBuffer.destroy();
+    if (uniformBuffer) uniformBuffer.destroy();
     read.destroy();
     return bytes;
-  }
+    },
+  };
 
   async function runSweep(input, hooks) {
     await loadShader(input.shaderId);
@@ -322,8 +345,37 @@
       claimedId = status.active.unitId;
       const unitRes = await fetch("/api/work-units/" + claimedId);
       const unit = await unitRes.json();
+      if (unit.input && unit.input.webgpu && unit.input.webgpu.shaderId === "epilepsy-line-length") {
+        const eeg = await fetch("/api/work-units/" + claimedId + "/eeg").then((r) => r.arrayBuffer());
+        const job = unit.input.webgpu;
+        const uniform = new ArrayBuffer(32);
+        const words = new Uint32Array(uniform);
+        words[0] = job.channels;
+        words[1] = job.samples;
+        words[2] = job.window;
+        words[3] = job.step;
+        words[4] = job.windows;
+        const bytes = await UniversalLoader.run({
+          shaderId: job.shaderId,
+          input: new Uint8Array(eeg),
+          outputBytes: job.outputCount * 4,
+          dispatch: job.dispatch,
+          uniform,
+        });
+        await fetch("/api/work-units/" + claimedId + "/result", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            role: status.active.role,
+            computeLane: "webgpu",
+            gpuName: state.adapterName,
+            output: { shaderId: job.shaderId, lineSums: Array.from(new Int32Array(bytes)) },
+          }),
+        });
+        return;
+      }
       if (unit.input && unit.input.webgpu) {
-        const bytes = await runCompute({
+        const bytes = await UniversalLoader.run({
           shaderId: unit.input.webgpu.shaderId || unit.input.shaderId,
           input: Uint8Array.from(unit.input.webgpu.input || []),
           outputBytes: unit.input.webgpu.outputBytes,
@@ -408,5 +460,6 @@
     runSweep,
     runCompute,
     loadShader,
+    UniversalLoader,
   };
 })();

@@ -167,6 +167,14 @@ const server = http.createServer(async (req, res) => {
       }
       return send(res, 200, { unit: coordinator.workUnitPayload(active.unitId) });
     }
+    const eegMatch = url.pathname.match(/^\/api\/work-units\/([^/]+)\/eeg$/);
+    if (req.method === "GET" && eegMatch) {
+      const packed = coordinator.epilepsyEegBuffer(decodeURIComponent(eegMatch[1]));
+      if (!packed) return send(res, 404, { error: "eeg buffer not found" });
+      return send(res, 200, Buffer.from(packed.buffer, packed.byteOffset, packed.byteLength), {
+        "Content-Type": "application/octet-stream",
+      });
+    }
     const workUnitMatch = url.pathname.match(/^\/api\/work-units\/([^/]+)(?:\/(progress|result))?$/);
     if (workUnitMatch) {
       const unitId = decodeURIComponent(workUnitMatch[1]);

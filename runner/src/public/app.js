@@ -375,7 +375,7 @@ function render(status) {
       ["Elapsed", fmtMs(a.elapsedMs)],
       ["PID", a.pid],
       ["Container", a.containerName || "—"],
-      ["Lane", a.computeLane || "—"],
+      ["Lane", a.computeLane === "webgpu" ? "WebGPU · Universal Loader" : a.computeLane || "—"],
       ["GPU", a.gpuName || "—"],
     ]);
     const pct = a.progress && a.progress.percent != null ? a.progress.percent : 0;
