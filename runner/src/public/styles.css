@@ -62,17 +62,73 @@ h2 { margin: 0 0 12px; font-size: 16px; font-weight: 600; }
 
 a { color: #8ec8ff; }
 td { white-space: normal; }
+.mission-row {
+  display: flex;
+  gap: 14px;
+  align-items: stretch;
+  margin-bottom: 16px;
+}
 .research-banner {
   display: flex;
   justify-content: space-between;
   gap: 16px;
   align-items: center;
+  flex: 1 1 auto;
+  min-width: 0;
   background: linear-gradient(135deg, color-mix(in srgb, var(--cause) 28%, #102433), #102433 62%);
   border: 1px solid color-mix(in srgb, var(--cause) 55%, #2b5570);
   border-radius: 14px;
   padding: 16px 18px;
-  margin-bottom: 16px;
 }
+.gpu-readout {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  flex: 0 0 292px;
+  background: #0c1a24;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 14px 16px;
+}
+.gpu-ring { width: 72px; height: 72px; flex: 0 0 auto; }
+.gpu-ring-track, .gpu-ring-value { fill: none; stroke-width: 7; }
+.gpu-ring-track { stroke: #173044; }
+.gpu-ring-value {
+  stroke: #7eb6d9;
+  stroke-linecap: round;
+  stroke-dasharray: 175.929;
+  stroke-dashoffset: 175.929;
+  transform: rotate(-90deg);
+  transform-origin: 36px 36px;
+  transition: stroke-dashoffset 0.35s ease, stroke 0.25s ease;
+}
+#gpuRingLabel { fill: var(--text); font-size: 13px; font-weight: 700; }
+.gpu-readout-copy { min-width: 0; }
+.gpu-readout-copy .eyebrow { margin-bottom: 4px; }
+.gpu-readout-name {
+  margin: 0 0 4px;
+  font-size: 15px;
+  font-weight: 700;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+.gpu-readout-meta {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+  min-height: 16px;
+  white-space: nowrap;
+}
+.gpu-readout-meta:empty { display: none; }
+.gpu-readout.low .gpu-ring-value { stroke: #7eb6d9; }
+.gpu-readout.active .gpu-ring-value { stroke: #3ecfbf; }
+.gpu-readout.high .gpu-ring-value { stroke: #e0a14a; }
+.gpu-readout.unavailable {
+  opacity: 0.78;
+}
+.gpu-readout.unavailable .gpu-ring-value { stroke: #4d6574; }
+.gpu-readout.unavailable .gpu-readout-name { color: var(--muted); font-weight: 600; }
+.gpu-readout.unavailable #gpuRingLabel { fill: var(--muted); }
 .research-banner h2 {
   margin: 0 0 6px;
   font-size: clamp(28px, 4vw, 42px);
@@ -325,6 +381,8 @@ td.duration { white-space: nowrap; font-variant-numeric: tabular-nums; }
   body { padding: 16px; }
   .grid { grid-template-columns: 1fr; }
   .top { flex-direction: column; }
+  .mission-row { flex-direction: column; }
+  .gpu-readout { flex-basis: auto; width: 100%; }
   .research-banner { flex-direction: column; align-items: flex-start; }
   .progress-hero { flex-direction: column; align-items: flex-start; }
   .cause-bar { grid-template-columns: 1fr; }

@@ -237,7 +237,33 @@ function renderProgress(status) {
     .join("");
 }
 
+function renderGpuReadout(status) {
+  const view = window.PBDGpuReadout.gpuReadout(status);
+  const root = document.getElementById("gpuReadout");
+  if (!root) return;
+  root.classList.remove("low", "active", "high", "unavailable");
+  root.classList.add(view.load);
+  root.title = view.title;
+  document.getElementById("gpuReadoutName").textContent = view.name;
+  document.getElementById("gpuReadoutMeta").textContent = view.meta;
+  document.getElementById("gpuRingLabel").textContent = view.percentLabel;
+  const ring = document.getElementById("gpuRingValue");
+  ring.style.strokeDasharray = String(window.PBDGpuReadout.RING_CIRCUMFERENCE);
+  ring.style.strokeDashoffset = String(view.ringOffset);
+  const badge = document.getElementById("gpuLaneBadge");
+  if (view.lane) {
+    badge.textContent = view.lane;
+    badge.classList.remove("hidden");
+    badge.classList.toggle("run", view.lane === "WebGPU");
+  } else {
+    badge.textContent = "";
+    badge.classList.add("hidden");
+    badge.classList.remove("run");
+  }
+}
+
 function render(status) {
+  renderGpuReadout(status);
   renderProgress(status);
   const hw = status.hardware;
   kv(document.getElementById("hardware"), [
