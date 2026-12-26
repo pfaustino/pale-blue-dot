@@ -119,7 +119,126 @@ document.getElementById("laneForm").addEventListener("submit", async (ev) => {
   await refresh();
 });
 
+const CAUSE_COLORS = {
+  "lung-cancer": "#ff4f8b",
+  parkinsons: "#8b6cff",
+  alzheimers: "#2ec8ff",
+  epilepsy: "#ffb020",
+  "climate-oceans": "#1fe0a8",
+  "antimicrobial-resistance": "#ff7a3d",
+  "clean-energy": "#b6f04a",
+};
+
+function sliceState(unit) {
+  if (!unit) return "idle";
+  if (unit.status === "verified") return "verified";
+  if (unit.status === "quarantined") return "failed";
+  if (unit.status === "queued") return "queued";
+  return "running";
+}
+
+function unitForSlice(units, causeId, sliceId) {
+  const matches = units.filter((u) => u.researchCause === causeId && u.slice && u.slice.id === sliceId);
+  return (
+    matches.find((u) => sliceState(u) === "running") ||
+    matches.find((u) => u.status === "verified") ||
+    matches[matches.length - 1] ||
+    null
+  );
+}
+
+function renderProgress(status) {
+  document.body.dataset.cause = status.researchCause || "lung-cancer";
+  const catalogs = status.catalogs || [];
+  const activeCatalog = catalogs.find((c) => c.id === status.researchCause) || { size: 0, slices: [], cause: "Research" };
+  const causeUnits = (status.units || []).filter((u) => u.researchCause === status.researchCause);
+  const verified = activeCatalog.slices.filter((slice) => {
+    const unit = unitForSlice(causeUnits, status.researchCause, slice.id);
+    return unit && unit.status === "verified";
+  }).length;
+  const total = activeCatalog.size || 0;
+  const pct = total ? Math.round((verified / total) * 1000) / 10 : 0;
+  const noun = status.researchCause === "epilepsy" ? "recordings" : "slices";
+  document.getElementById("heroTitle").textContent = (activeCatalog.cause || "Research") + " progress";
+  document.getElementById("heroMeta").textContent =
+    verified + " of " + total + " " + noun + " · " + pct.toFixed(1) + "%";
+  document.getElementById("heroBar").style.width = pct + "%";
+  const ring = document.getElementById("ringValue");
+  const circ = 2 * Math.PI * 46;
+  ring.style.strokeDasharray = circ + " " + circ;
+  ring.style.strokeDashoffset = String(circ * (1 - pct / 100));
+  document.getElementById("ringLabel").textContent = Math.round(pct) + "%";
+
+  document.getElementById("causeBars").innerHTML = catalogs
+    .map((catalog) => {
+      const units = (status.units || []).filter((u) => u.researchCause === catalog.id);
+      const done = catalog.slices.filter((slice) => {
+        const unit = unitForSlice(units, catalog.id, slice.id);
+        return unit && unit.status === "verified";
+      }).length;
+      if (!done && catalog.id !== status.researchCause && !(status.causeCursors && status.causeCursors[catalog.id])) return "";
+      const share = catalog.size ? (done / catalog.size) * 100 : 0;
+      const color = CAUSE_COLORS[catalog.id] || "#4f9cc7";
+      return (
+        "<div class='cause-bar'><span>" + catalog.cause + "</span>" +
+        "<div class='track'><div class='fill' style='width:" + share + "%;background:" + color + "'></div></div>" +
+        "<span>" + done + "/" + catalog.size + "</span></div>"
+      );
+    })
+    .join("");
+
+  const livePct = status.active && status.active.progress && status.active.progress.percent != null
+    ? status.active.progress.percent
+    : 0;
+  document.getElementById("sliceMap").innerHTML = activeCatalog.slices
+    .map((slice) => {
+      const unit = unitForSlice(causeUnits, status.researchCause, slice.id);
+      const state = sliceState(unit);
+      const tip = [
+        slice.progress,
+        unit ? unit.unitId + " · " + unit.status : "not started",
+        unit ? unitDuration(unit, status.active) : "",
+        unit && unit.resultSummary ? unit.resultSummary : "",
+        state === "running" ? livePct + "% live" : "",
+      ].filter(Boolean).join(" · ");
+      return (
+        "<button type='button' class='slice-tile " + state + "' data-unit='" + (unit ? unit.unitId : "") +
+        "' data-status='" + (unit ? unit.status : "") + "' title='" + tip.replace(/'/g, "") + "'></button>"
+      );
+    })
+    .join("");
+
+  const recent = (status.units || [])
+    .filter((u) => u.compute && u.compute.elapsedMs != null)
+    .slice(-24);
+  const maxMs = Math.max(1, ...recent.map((u) => u.compute.elapsedMs));
+  const bars = recent.map((u, i) => {
+    const h = Math.max(4, Math.round((u.compute.elapsedMs / maxMs) * 88));
+    const x = 12 + i * 26;
+    const color = CAUSE_COLORS[u.researchCause] || "#4f9cc7";
+    return "<rect x='" + x + "' y='" + (104 - h) + "' width='18' height='" + h + "' rx='3' fill='" + color + "'><title>" +
+      u.unitId + " · " + fmtDuration(u.compute.elapsedMs) + "</title></rect>";
+  }).join("");
+  document.getElementById("sparkline").innerHTML = bars || "<text x='16' y='64' fill='#8aa4b5'>No completed units yet</text>";
+
+  document.getElementById("recentCards").innerHTML = (status.units || [])
+    .slice(-4)
+    .reverse()
+    .map((u) => {
+      return (
+        "<article class='recent-card'><strong>" + u.unitId + "</strong> · " + (u.researchLabel || "") +
+        "<div>" + (u.sliceProgress || u.inputLabel || "—") + "</div>" +
+        "<div>" + (u.resultSummary || u.status) + "</div>" +
+        "<div>" + unitDuration(u, status.active) + "</div>" +
+        (u.status === "verified" ? "<a href='/api/results/" + u.unitId + "' target='_blank'>View / Download Result</a>" : "") +
+        "</article>"
+      );
+    })
+    .join("");
+}
+
 function render(status) {
+  renderProgress(status);
   const hw = status.hardware;
   kv(document.getElementById("hardware"), [
     ["OS", hw.platformLabel + " " + hw.osRelease],
@@ -332,5 +451,26 @@ async function boot() {
   await refresh();
   setInterval(refresh, 400);
 }
+
+document.getElementById("sliceMap").addEventListener("click", (ev) => {
+  const tile = ev.target.closest(".slice-tile");
+  if (!tile || tile.dataset.status !== "verified" || !tile.dataset.unit) return;
+  window.open("/api/results/" + tile.dataset.unit, "_blank");
+});
+document.getElementById("sliceMap").addEventListener("mousemove", (ev) => {
+  const tile = ev.target.closest(".slice-tile");
+  const tip = document.getElementById("sliceTip");
+  if (!tile) {
+    tip.classList.add("hidden");
+    return;
+  }
+  tip.textContent = tile.getAttribute("title") || "";
+  tip.classList.remove("hidden");
+  tip.style.left = ev.clientX + 12 + "px";
+  tip.style.top = ev.clientY + 12 + "px";
+});
+document.getElementById("sliceMap").addEventListener("mouseleave", () => {
+  document.getElementById("sliceTip").classList.add("hidden");
+});
 
 boot();

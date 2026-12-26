@@ -99,30 +99,63 @@
       </div>
     </section>
 
-    <section class="card">
-      <h2>Work units</h2>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Unit</th>
-              <th>Research</th>
-              <th>Workload / Input</th>
-              <th>Result</th>
-              <th>Status</th>
-              <th>Duration</th>
-              <th>SHA-256</th>
-              <th>Compute</th>
-              <th>Verify</th>
-            </tr>
-          </thead>
-          <tbody id="unitsBody"></tbody>
-        </table>
+    <section class="card progress-dash" id="progressDash">
+      <div class="progress-hero">
+        <svg id="progressRing" class="progress-ring" viewBox="0 0 120 120" aria-hidden="true">
+          <circle class="ring-track" cx="60" cy="60" r="46"></circle>
+          <circle id="ringValue" class="ring-value" cx="60" cy="60" r="46"></circle>
+          <text id="ringLabel" x="60" y="64" text-anchor="middle">0%</text>
+        </svg>
+        <div class="hero-copy">
+          <p class="eyebrow">Catalog progress</p>
+          <h2 id="heroTitle">Research progress</h2>
+          <p id="heroMeta" class="hero-meta">0 of 0 slices</p>
+          <div class="hero-bar"><div id="heroBar"></div></div>
+        </div>
       </div>
+      <div id="causeBars" class="cause-bars"></div>
+      <div class="tile-head">
+        <h2>Slice map</h2>
+        <div class="legend">
+          <span><i class="swatch verified"></i>Verified</span>
+          <span><i class="swatch running"></i>Running</span>
+          <span><i class="swatch queued"></i>Queued</span>
+          <span><i class="swatch idle"></i>Not started</span>
+          <span><i class="swatch failed"></i>Quarantined</span>
+        </div>
+      </div>
+      <div id="sliceMap" class="slice-map"></div>
+      <div id="sliceTip" class="slice-tip hidden"></div>
+      <h2 class="spark-title">Recent throughput</h2>
+      <svg id="sparkline" class="sparkline" viewBox="0 0 640 120" role="img" aria-label="Recent unit durations"></svg>
+      <div id="recentCards" class="recent-cards"></div>
+      <details id="historyDrawer" class="history-drawer">
+        <summary>Detailed Unit History</summary>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Unit</th>
+                <th>Research</th>
+                <th>Workload / Input</th>
+                <th>Result</th>
+                <th>Status</th>
+                <th>Duration</th>
+                <th>SHA-256</th>
+                <th>Compute</th>
+                <th>Verify</th>
+              </tr>
+            </thead>
+            <tbody id="unitsBody"></tbody>
+          </table>
+        </div>
+      </details>
     </section>
 
     <section class="card">
-      <h2>Append-only ledger</h2>
+      <details class="history-drawer">
+        <summary>Append-only ledger</summary>
+      <h2 class="hidden">Append-only ledger</h2>
       <p class="hint">Each row is hash-chained to the previous entry. Balances are derived from credit_granted events.</p>
       <div class="table-wrap">
         <table>
@@ -139,6 +172,7 @@
           <tbody id="ledgerBody"></tbody>
         </table>
       </div>
+      </details>
     </section>
 
     <script src="/webgpu-runner.js"></script>

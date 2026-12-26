@@ -19,7 +19,7 @@ const {
   causeById,
 } = require("./workunits");
 const { detectGpus, primaryGpu } = require("./gpu");
-const { sliceAt, catalogSize } = require("./catalog");
+const { sliceAt, catalogSize, slicesFor } = require("./catalog");
 const { normalizePreference, selectComputeLane, isGpuLane, cpuLane } = require("./lanes");
 
 const POSTED_USD_PER_HOUR = 0.2;
@@ -858,6 +858,17 @@ class Coordinator {
       catalogProgress: this.catalogComplete[this.researchCause]
         ? "Catalog complete: " + catalogSize(this.researchCause) + "/" + catalogSize(this.researchCause) + " slices processed"
         : "Slice " + ((this.causeCursors[this.researchCause] || 0)) + " of " + catalogSize(this.researchCause) + " assigned",
+      catalogs: RESEARCH_CAUSES.map((cause) => ({
+        id: cause.id,
+        cause: cause.cause,
+        size: catalogSize(cause.id),
+        slices: slicesFor(cause.id).map((slice) => ({
+          index: slice.index,
+          id: slice.id,
+          label: slice.label,
+          progress: slice.progress,
+        })),
+      })),
       units: this.units.map((u) => {
         const decorated = decorateUnit(u);
         return {
