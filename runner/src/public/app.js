@@ -1,0 +1,314 @@
+const pauseBtn = document.getElementById("pauseBtn");
+const banner = document.getElementById("banner");
+
+function fmtMs(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return m + "m " + String(r).padStart(2, "0") + "s";
+}
+
+function fmtDuration(ms) {
+  if (ms == null || !Number.isFinite(Number(ms))) return "—";
+  const value = Math.max(0, Number(ms));
+  if (value < 1000) return Math.round(value) + "ms";
+  if (value < 60000) return (Math.round(value / 100) / 10).toFixed(1) + "s";
+  const totalSec = Math.round(value / 1000);
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return m + "m " + String(s).padStart(2, "0") + "s";
+}
+
+function unitDuration(unit, active) {
+  const live = active && active.unitId === unit.unitId ? active : null;
+  const computeMs = unit.compute && unit.compute.elapsedMs;
+  const verifyMs = unit.verify && unit.verify.elapsedMs;
+  const lane = (unit.compute && unit.compute.computeLane) || (live && live.role === "compute" && live.computeLane) || "";
+  let computeText = "—";
+  if (computeMs != null) {
+    computeText = fmtDuration(computeMs) + (lane ? " (" + lane + ")" : "");
+  } else if (live && live.role === "compute") {
+    computeText = fmtDuration(live.elapsedMs) + (live.computeLane ? " (" + live.computeLane + ")" : "");
+  }
+  let verifyText = "";
+  if (verifyMs != null) {
+    verifyText = " · verify " + fmtDuration(verifyMs);
+  } else if (live && live.role === "verify") {
+    verifyText = " · verify " + fmtDuration(live.elapsedMs);
+  }
+  if (computeText === "—" && !verifyText) return "—";
+  return computeText + verifyText;
+}
+
+function kv(el, rows) {
+  el.innerHTML = rows
+    .map(([k, v]) => "<dt>" + k + "</dt><dd>" + (v == null ? "—" : String(v)) + "</dd>")
+    .join("");
+}
+
+function shortHash(h) {
+  if (!h) return "—";
+  return h.slice(0, 16) + "…";
+}
+
+async function post(url, body) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: body ? JSON.stringify(body) : "{}",
+  });
+  return res.json();
+}
+
+pauseBtn.addEventListener("click", async () => {
+  const paused = pauseBtn.dataset.paused === "1";
+  if (window.PBDWebGPU) window.PBDWebGPU.setPaused(!paused);
+  await post(paused ? "/api/resume" : "/api/pause");
+  await refresh();
+});
+
+document.getElementById("queueBtn").addEventListener("click", async () => {
+  await post("/api/queue", { count: 3 });
+  await refresh();
+});
+
+document.getElementById("continuousBtn").addEventListener("click", async () => {
+  const enabled = document.getElementById("continuousBtn").dataset.enabled === "1";
+  await post("/api/continuous", { continuous: !enabled });
+  await refresh();
+});
+
+document.getElementById("limitsForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  await post("/api/limits", {
+    cpus: Number(document.getElementById("cpus").value),
+    memoryMb: Number(document.getElementById("memoryMb").value),
+  });
+  await refresh();
+});
+
+async function changeResearch(causeId) {
+  await post("/api/research-cause", { causeId });
+  await refresh();
+}
+
+document.getElementById("causeSelect").addEventListener("change", async () => {
+  await changeResearch(document.getElementById("causeSelect").value);
+});
+document.getElementById("changeResearchBtn").addEventListener("click", async () => {
+  await changeResearch(document.getElementById("causeSelectBanner").value);
+});
+document.getElementById("causeSelectBanner").addEventListener("change", async () => {
+  await changeResearch(document.getElementById("causeSelectBanner").value);
+});
+
+document.getElementById("laneForm").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  await post("/api/compute-lane", {
+    preference: document.getElementById("laneSelect").value,
+  });
+  await refresh();
+});
+
+function render(status) {
+  const hw = status.hardware;
+  kv(document.getElementById("hardware"), [
+    ["OS", hw.platformLabel + " " + hw.osRelease],
+    ["CPU", hw.cpuModel],
+    ["Cores", hw.cpuCores],
+    ["RAM", hw.ramGb + " GB"],
+    ["Arch", hw.arch],
+    ["Node", hw.node],
+  ]);
+
+  const gpu = status.gpu || {};
+  const lane = status.computeLane || {};
+  kv(document.getElementById("gpu"), [
+    ["Model", gpu.name || (status.computeLane && status.computeLane.webgpu ? "WebGPU adapter" : "No GPU detected")],
+    ["VRAM", gpu.vramTotalMb != null ? gpu.vramTotalMb + " MB" + (gpu.vramUsedMb != null ? " (" + gpu.vramUsedMb + " MB used)" : "") : "—"],
+    ["Utilization", gpu.utilizationGpu != null ? gpu.utilizationGpu + "%" : "—"],
+    ["Temperature", gpu.temperatureC != null ? gpu.temperatureC + " °C" : "—"],
+    ["Active lane", (status.active && status.active.computeLane) || lane.active || "—"],
+    ["Preference", lane.preference || "auto"],
+    ["Lane status", (lane.selected && lane.selected.reason) || "—"],
+  ]);
+  const laneReason = document.getElementById("laneReason");
+  laneReason.textContent = (lane.selected && lane.selected.reason) || "";
+  const laneSelect = document.getElementById("laneSelect");
+  if (document.activeElement !== laneSelect && lane.preference) laneSelect.value = lane.preference;
+  const causeSelect = document.getElementById("causeSelect");
+  const causeSelectBanner = document.getElementById("causeSelectBanner");
+  if (status.researchCauses && causeSelect.options.length !== status.researchCauses.length) {
+    const options = status.researchCauses
+      .map((c) => "<option value='" + c.id + "'>" + c.cause + "</option>")
+      .join("");
+    causeSelect.innerHTML = options;
+    causeSelectBanner.innerHTML = options;
+  }
+  if (document.activeElement !== causeSelect && status.researchCause) causeSelect.value = status.researchCause;
+  if (document.activeElement !== causeSelectBanner && status.researchCause) causeSelectBanner.value = status.researchCause;
+  const currentCause = (status.researchCauses || []).find((c) => c.id === status.researchCause) || {};
+  document.getElementById("researchCauseName").textContent = currentCause.cause || "Research";
+  document.getElementById("researchStudy").textContent = currentCause.studyTitle || "";
+  document.getElementById("researchDataset").textContent = currentCause.dataset || "";
+  document.getElementById("researchLicense").textContent = currentCause.license || "";
+
+  kv(document.getElementById("sandbox"), [
+    ["Mode", status.sandbox.mode === "docker" ? "Docker --network=none" : "Local Process"],
+    ["Network", status.sandbox.mode === "docker" ? "none" : "host process (no container)"],
+    ["PID limit", status.limits.pidsLimit],
+    ["Preset", status.preset],
+  ]);
+
+  const cpusInput = document.getElementById("cpus");
+  const memoryInput = document.getElementById("memoryMb");
+  if (document.activeElement !== cpusInput) cpusInput.value = status.limits.cpus;
+  if (document.activeElement !== memoryInput) memoryInput.value = status.limits.memoryMb;
+
+  kv(document.getElementById("credits"), [
+    ["Credits", status.balances.credits],
+    ["USD equiv.", "$" + status.balances.usd.toFixed(6)],
+    ["Posted rate", "$" + status.balances.postedUsdPerHour.toFixed(2) + " / hour"],
+    ["Cruncher share", Math.round(status.balances.cruncherShare * 100) + "%"],
+  ]);
+
+  const notices = [];
+  if (status.sandbox.mode !== "docker") {
+    notices.push("Local Process Mode (install Docker for full container isolation)");
+  }
+  if (status.recoveryNotice && status.recoveryNotice.message) {
+    notices.push(status.recoveryNotice.message);
+  }
+  if (notices.length) {
+    banner.textContent = notices.join(" ");
+    banner.classList.remove("hidden");
+  } else {
+    banner.classList.add("hidden");
+  }
+
+  pauseBtn.dataset.paused = status.paused ? "1" : "0";
+  pauseBtn.textContent = status.paused ? "Resume" : "Pause";
+  pauseBtn.className = "btn " + (status.paused ? "resume" : "pause");
+  if (window.PBDWebGPU) window.PBDWebGPU.setPaused(status.paused);
+
+  const continuousBtn = document.getElementById("continuousBtn");
+  continuousBtn.dataset.enabled = status.continuous ? "1" : "0";
+  continuousBtn.textContent = status.continuous ? "Continuous Mode: On" : "Continuous Mode: Off";
+
+  const liveState = document.getElementById("liveState");
+  const activeEmpty = document.getElementById("activeEmpty");
+  const activeBody = document.getElementById("activeBody");
+  if (!status.active) {
+    liveState.textContent = status.paused ? "paused" : "idle";
+    liveState.className = "pill" + (status.paused ? " pause" : "");
+    activeEmpty.classList.remove("hidden");
+    if (lane.selected && lane.selected.waiting) {
+      activeEmpty.textContent = lane.selected.reason;
+    } else if (!status.continuous && status.queueDrained) {
+      activeEmpty.textContent =
+        "All queued work units are complete. Click Queue +3 Units or enable Continuous Mode to keep crunching.";
+    } else {
+      activeEmpty.textContent = "Waiting for the coordinator to assign a unit.";
+    }
+    activeBody.classList.add("hidden");
+  } else {
+    const a = status.active;
+    liveState.textContent = status.paused ? "paused" : a.role;
+    liveState.className = "pill " + (status.paused ? "pause" : "run");
+    activeEmpty.classList.add("hidden");
+    activeBody.classList.remove("hidden");
+    kv(document.getElementById("activeMeta"), [
+      ["Research", (a.researchLabel || "Lung Cancer") + " — " + (a.studyTitle || "Phase 1 Pilot")],
+      ["Workload", a.workload || a.studyTitle || "—"],
+      ["Input", a.inputLabel || a.dataset || "—"],
+      ["Result", a.resultSummary || (a.progress && a.progress.note) || "running"],
+      ["Unit", a.unitId],
+      ["Role", a.role],
+      ["Elapsed", fmtMs(a.elapsedMs)],
+      ["PID", a.pid],
+      ["Container", a.containerName || "—"],
+      ["Lane", a.computeLane || "—"],
+      ["GPU", a.gpuName || "—"],
+    ]);
+    const pct = a.progress && a.progress.percent != null ? a.progress.percent : 0;
+    document.getElementById("progressBar").style.width = pct + "%";
+    document.getElementById("progressLabel").textContent =
+      (a.progress
+        ? a.progress.completedSteps + " / " + a.progress.totalSteps + " steps (" + pct + "%)"
+        : "starting worker") + (status.paused ? " — paused" : "");
+    document.getElementById("liveLog").textContent = (a.logs || [])
+      .map((row) => row.line)
+      .join("\n");
+  }
+
+  document.getElementById("unitsBody").innerHTML = status.units
+    .map((u) => {
+      return (
+        "<tr>" +
+        "<td>" + u.unitId + "</td>" +
+        "<td>" + (u.researchLabel || "Lung Cancer") + "</td>" +
+        "<td>" + (u.inputLabel || u.studyTitle || "—") + "</td>" +
+        "<td>" + (u.resultSummary || "—") +
+          (u.status === "verified" ? " <a href='/api/results/" + u.unitId + "' target='_blank'>View / Download Result</a>" : "") +
+          "</td>" +
+        "<td class='status-" + u.status + "'>" + u.status + "</td>" +
+        "<td class='duration'>" + unitDuration(u, status.active) + "</td>" +
+        "<td class='hash'>" + (u.sha256 || "—") + "</td>" +
+        "<td class='hash'>" + shortHash(u.compute && u.compute.sha256) + "</td>" +
+        "<td class='hash'>" + shortHash(u.verify && u.verify.sha256) + "</td>" +
+        "</tr>"
+      );
+    })
+    .join("");
+
+  document.getElementById("ledgerBody").innerHTML = status.ledger
+    .slice()
+    .reverse()
+    .map((e) => {
+      const p = e.payload || {};
+      const detail = p.sha256
+        ? p.sha256
+        : p.credits != null
+          ? p.credits + " credits / $" + p.usd
+          : p.reason || p.role || "";
+      return (
+        "<tr>" +
+        "<td>" + e.seq + "</td>" +
+        "<td>" + e.ts.replace("T", " ").replace("Z", "") + "</td>" +
+        "<td>" + e.type + "</td>" +
+        "<td>" + (p.unitId || "—") + "</td>" +
+        "<td class='hash'>" + detail + "</td>" +
+        "<td class='hash'>" + e.hash + "</td>" +
+        "</tr>"
+      );
+    })
+    .join("");
+}
+
+async function refresh() {
+  const res = await fetch("/api/status");
+  const status = await res.json();
+  render(status);
+  return status;
+}
+
+async function boot() {
+  if (window.PBDWebGPU) {
+    try {
+      await window.PBDWebGPU.initWebGPU();
+    } catch (err) {
+      console.warn("WebGPU init failed", err);
+    }
+    await window.PBDWebGPU.hello();
+    setInterval(() => window.PBDWebGPU.hello(), 1500);
+    setInterval(async () => {
+      const status = await refresh();
+      window.PBDWebGPU.setPaused(status.paused);
+      await window.PBDWebGPU.pump(() => Promise.resolve(status));
+    }, 300);
+  }
+  await refresh();
+  setInterval(refresh, 400);
+}
+
+boot();

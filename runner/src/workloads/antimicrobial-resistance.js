@@ -1,0 +1,220 @@
+"use strict";
+
+const fs = require("fs");
+const path = require("path");
+const { getDataset } = require("../datasets");
+const { milli, finalize, auc } = require("./common");
+
+function fixture(name) {
+  return path.join(__dirname, "..", "..", "fixtures", "antimicrobial-resistance", name);
+}
+
+function parseSmiles(smiles) {
+  const atoms = [];
+  const bonds = [];
+  const stack = [];
+  let prev = -1;
+  let i = 0;
+  const s = smiles;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === "(") {
+      stack.push(prev);
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      prev = stack.pop();
+      i++;
+      continue;
+    }
+    if (ch === "=" || ch === "#" || ch === "-" || ch === "/" || ch === "\\") {
+      i++;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      i++;
+      continue;
+    }
+    let elem = null;
+    if (ch === "[") {
+      const end = s.indexOf("]", i);
+      elem = s.slice(i + 1, end).replace(/[^A-Za-z]/g, "");
+      i = end + 1;
+    } else if (s.slice(i, i + 2) === "Cl" || s.slice(i, i + 2) === "Br") {
+      elem = s.slice(i, i + 2);
+      i += 2;
+    } else if (/[A-Za-z]/.test(ch)) {
+      elem = ch;
+      i++;
+    } else {
+      i++;
+      continue;
+    }
+    const idx = atoms.length;
+    atoms.push(elem);
+    if (prev >= 0) bonds.push([prev, idx]);
+    prev = idx;
+  }
+  return { atoms, bonds };
+}
+
+function fnv1a(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return h >>> 0;
+}
+
+function fingerprint(smiles, bits) {
+  const mol = parseSmiles(smiles);
+  const fp = new Uint8Array(bits);
+  const adj = mol.atoms.map(() => []);
+  for (const [a, b] of mol.bonds) {
+    adj[a].push(b);
+    adj[b].push(a);
+  }
+  for (let i = 0; i < mol.atoms.length; i++) {
+    let frontier = [[i]];
+    const seen = new Set([String(i)]);
+    fp[fnv1a(mol.atoms[i]) % bits] = 1;
+    for (let r = 0; r < 2; r++) {
+      const next = [];
+      for (const pathIdx of frontier) {
+        const last = pathIdx[pathIdx.length - 1];
+        for (const nb of adj[last]) {
+          if (pathIdx.includes(nb)) continue;
+          const np = pathIdx.concat(nb);
+          const key = np.map((k) => mol.atoms[k]).join("-") + "@" + r;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          fp[fnv1a(key) % bits] = 1;
+          next.push(np);
+        }
+      }
+      frontier = next;
+    }
+  }
+  return fp;
+}
+
+function tanimoto(a, b) {
+  let inter = 0;
+  let uni = 0;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] || b[i]) uni++;
+    if (a[i] && b[i]) inter++;
+  }
+  return uni ? inter / uni : 0;
+}
+
+async function run(unit, ctx) {
+  ctx.progress("Downloading real dataset from ChEMBL CO-ADD CHEMBL4296188", 10);
+  const pages = ctx.offline ? [0] : [0, 1000];
+  const rows = [];
+  const inputs = [];
+  for (const offset of pages) {
+    const fileName = "coadd-" + offset + ".json";
+    const url =
+      "https://www.ebi.ac.uk/chembl/api/data/activity.json?assay_chembl_id=CHEMBL4296188&limit=1000&offset=" +
+      offset;
+    const got = await getDataset({
+      dataDir: ctx.dataDir,
+      causeId: "antimicrobial-resistance",
+      fileName: ctx.offline ? "coadd.json" : fileName,
+      url,
+      license: "CC BY-SA 3.0",
+      source: "ChEMBL_37",
+      offline: ctx.offline,
+      fixturePath: fixture("coadd.json"),
+      onProgress: (msg) => ctx.progress(msg, 20),
+    });
+    inputs.push({ file: fileName, url: got.url, sha256: got.sha256, license: "CC BY-SA 3.0" });
+    const json = JSON.parse(fs.readFileSync(got.path, "utf8"));
+    for (const a of json.activities || []) rows.push(a);
+    if (ctx.offline) break;
+  }
+  const byMol = new Map();
+  for (const a of rows) {
+    if (a.standard_type && !/inhibition/i.test(a.standard_type) && a.standard_type !== "Inhibition") {
+      if (a.standard_type !== "% Inhibition" && a.standard_type !== "Inhibition") continue;
+    }
+    const id = a.molecule_chembl_id;
+    const smiles = a.canonical_smiles;
+    const val = Number(a.standard_value);
+    if (!id || !smiles || !Number.isFinite(val)) continue;
+    if (!byMol.has(id)) byMol.set(id, { id, smiles, vals: [] });
+    byMol.get(id).vals.push(val);
+  }
+  const mols = [...byMol.values()]
+    .map((m) => ({
+      id: m.id,
+      smiles: m.smiles,
+      inhibition: m.vals.reduce((x, y) => x + y, 0) / m.vals.length,
+    }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+  const actives = mols.filter((m) => m.inhibition >= 20);
+  ctx.progress("Computing Morgan-like fingerprints and Tanimoto similarity", 55);
+  const fps = new Map();
+  for (const m of mols) fps.set(m.id, fingerprint(m.smiles, 2048));
+  const scored = [];
+  for (const m of mols) {
+    let best = 0;
+    let nearest = null;
+    for (const ref of actives) {
+      if (ref.id === m.id) continue;
+      const t = tanimoto(fps.get(m.id), fps.get(ref.id));
+      if (t > best) {
+        best = t;
+        nearest = ref.id;
+      }
+    }
+    scored.push({ ...m, maxTanimoto: best, nearest, active: m.inhibition >= 20 });
+  }
+  scored.sort((a, b) => b.maxTanimoto - a.maxTanimoto || a.id.localeCompare(b.id));
+  const labels = scored.map((s) => (s.active ? 1 : 0));
+  const scores = scored.map((s) => s.maxTanimoto);
+  const roc = auc(scores, labels);
+  const base = labels.filter(Boolean).length / Math.max(1, labels.length);
+  function ef(frac) {
+    const n = Math.max(1, Math.floor(scored.length * frac));
+    const hits = scored.slice(0, n).filter((s) => s.active).length;
+    const rate = hits / n;
+    return base ? rate / base : 0;
+  }
+  const ef1 = ef(0.01);
+  const sliceStart = (((unit.unitIndex || 1) - 1) * 50) % Math.max(1, scored.length);
+  const hits = scored.slice(sliceStart, sliceStart + 10).map((h) => ({
+    chemblId: h.id,
+    maxTanimotoMilli: milli(h.maxTanimoto, 1000),
+    nearestActive: h.nearest,
+    inhibitionMilliPct: milli(h.inhibition, 1000),
+    active: h.active,
+  }));
+  return finalize({
+    workload: "abaumannii-similarity-screen-v1",
+    researchCause: "antimicrobial-resistance",
+    dataset: {
+      source: "ChEMBL_37",
+      assay: "CHEMBL4296188",
+      activeThresholdPct: 20,
+      note: "Active threshold ≥ 20% inhibition",
+    },
+    fingerprint: { type: "morgan-like", radius: 2, bits: 2048, hash: "fnv1a" },
+    inputs,
+    referenceActives: { count: actives.length },
+    hits,
+    metrics: {
+      rocAucMilli: milli(roc, 1000),
+      ef1PctMilli: milli(ef1, 1000),
+      ef5PctMilli: milli(ef(0.05), 1000),
+      molecules: scored.length,
+    },
+    summary: "EF1% " + ef1.toFixed(1) + "x",
+    inputLabel: "ChEMBL CHEMBL4296188",
+  });
+}
+
+module.exports = { run, parseSmiles, fingerprint, tanimoto };

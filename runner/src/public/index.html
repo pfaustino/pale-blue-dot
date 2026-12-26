@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pale Blue Dot Runner</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="top">
+      <div>
+        <p class="eyebrow">Local pilot coordinator</p>
+        <h1>Pale Blue Dot Runner</h1>
+        <p class="sub">
+          Real work units, host-enforced sandbox, duplicate SHA-256 verification, append-only ledger.
+        </p>
+      </div>
+      <div class="top-actions">
+        <button id="pauseBtn" class="btn pause" type="button">Pause</button>
+        <button id="queueBtn" class="btn" type="button">Queue +3 Units</button>
+        <button id="continuousBtn" class="btn ghost" type="button">Continuous Mode: On</button>
+        <label class="cause-picker">Research Cause
+          <select id="causeSelect"></select>
+        </label>
+        <a class="btn ghost" href="/api/export.csv">Export CSV</a>
+        <a class="btn ghost" href="/api/export.json">Export JSON</a>
+      </div>
+    </header>
+
+    <div id="banner" class="banner hidden"></div>
+
+    <section id="researchBanner" class="research-banner">
+      <div>
+        <p class="eyebrow">Currently Running Research</p>
+        <h2 id="researchCauseName">Lung Cancer</h2>
+        <p id="researchStudy" class="sub">EGFR rigid docking of ChEMBL compounds (PDB 1M17)</p>
+        <p id="researchDataset" class="hint">RCSB PDB 1M17 · ChEMBL_37 · PubChem</p>
+        <span id="researchLicense" class="pill">CC0 / CC BY-SA 3.0</span>
+      </div>
+      <div class="research-change">
+        <label class="cause-picker">Change Research
+          <select id="causeSelectBanner"></select>
+        </label>
+        <button id="changeResearchBtn" class="btn" type="button">Change</button>
+      </div>
+    </section>
+
+    <section class="grid">
+      <article class="card">
+        <h2>This machine</h2>
+        <dl id="hardware" class="kv"></dl>
+      </article>
+      <article class="card">
+        <h2>GPU compute lane</h2>
+        <dl id="gpu" class="kv"></dl>
+        <form id="laneForm" class="limits">
+          <label>Compute Lane
+            <select id="laneSelect">
+              <option value="auto">Auto (GPU preferred)</option>
+              <option value="gpu">GPU Only</option>
+              <option value="cpu">CPU Only</option>
+            </select>
+          </label>
+          <button class="btn" type="submit">Apply lane</button>
+        </form>
+        <p class="hint">Auto uses Docker GPU when NVIDIA passthrough works, otherwise the dashboard WebGPU shader. CPU Only keeps the existing CPU runner.</p>
+      </article>
+      <article class="card">
+        <h2>Sandbox and limits</h2>
+        <dl id="sandbox" class="kv"></dl>
+        <form id="limitsForm" class="limits">
+          <label>CPU cores <input id="cpus" name="cpus" type="number" min="0.1" max="32" step="0.1" value="1" /></label>
+          <label>Memory MB <input id="memoryMb" name="memoryMb" type="number" min="64" max="65536" step="64" value="512" /></label>
+          <button class="btn" type="submit">Apply limits</button>
+        </form>
+        <p class="hint">Docker enforces CPU and RAM on the host. Local Process Mode applies a wall-clock timeout and a best-effort memory watch.</p>
+      </article>
+      <article class="card">
+        <h2>Phase 1 credits</h2>
+        <dl id="credits" class="kv"></dl>
+        <p class="hint">Simulated credits with real dollar equivalents. Posted rate $0.20 per compute-hour, 85% to the cruncher. Verification is a second paid pass.</p>
+      </article>
+    </section>
+
+    <section class="card live">
+      <div class="live-head">
+        <h2>Active work unit</h2>
+        <span id="liveState" class="pill">idle</span>
+      </div>
+      <div id="activeEmpty" class="empty">Waiting for the coordinator to assign a unit.</div>
+      <p id="laneReason" class="hint"></p>
+      <div id="activeBody" class="hidden">
+        <dl id="activeMeta" class="kv wide"></dl>
+        <div class="bar"><div id="progressBar"></div></div>
+        <p id="progressLabel" class="hint"></p>
+        <pre id="liveLog" class="log"></pre>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Work units</h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Unit</th>
+              <th>Research</th>
+              <th>Workload / Input</th>
+              <th>Result</th>
+              <th>Status</th>
+              <th>Duration</th>
+              <th>SHA-256</th>
+              <th>Compute</th>
+              <th>Verify</th>
+            </tr>
+          </thead>
+          <tbody id="unitsBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Append-only ledger</h2>
+      <p class="hint">Each row is hash-chained to the previous entry. Balances are derived from credit_granted events.</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Seq</th>
+              <th>Time</th>
+              <th>Event</th>
+              <th>Unit</th>
+              <th>Detail</th>
+              <th>Entry hash</th>
+            </tr>
+          </thead>
+          <tbody id="ledgerBody"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <script src="/webgpu-runner.js"></script>
+    <script src="/app.js"></script>
+  </body>
+</html>
