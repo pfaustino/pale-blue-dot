@@ -11,6 +11,7 @@ import { activeCauseName, fetchRunnerStatus, postResearchCause, RUNNER_ORIGIN } 
 import { THIS_MACHINE } from '../seed'
 import { usePortal } from '../usePortal'
 import type { Cause, DeviceOs } from '../types'
+import { WindowsDownload } from './WindowsDownload'
 
 const OS_OPTIONS: Array<{ id: DeviceOs; label: string }> = [
   { id: 'windows', label: 'Windows' },
@@ -126,6 +127,7 @@ export function CruncherPortal() {
           <a href="#runner">Runner & Sandbox</a>
           <a href="#accounting">Accounting & Payouts</a>
         </div>
+        <WindowsDownload />
       </div>
 
       <section id="choose" className="panel">
@@ -563,8 +565,8 @@ function DeviceOnboarding({
       </p>
       <p>
         {runnerOnline
-          ? 'The local runner is already running. You can still download a fresh ZIP or restart it with the steps below.'
-          : 'Choosing a cause only saves the research this device will run. Download the real runner ZIP, start it on this machine, then open the local runner page. A simulated portal preview is available below if you only want to click through the dashboard.'}
+          ? 'The local runner is already running. You can still download a fresh Windows installer or restart it with the steps below.'
+          : 'Choosing a cause only saves the research this device will run. On Windows, download PaleBlueDot-Setup.exe. macOS, Linux, and developers can use the source ZIP. A simulated portal preview is available below if you only want to click through the dashboard.'}
       </p>
       <p className="fine">
         {runnerOnline
@@ -591,35 +593,23 @@ function DeviceOnboarding({
           </div>
         </li>
         <li>
-          <strong>Download Runner App</strong>
-          <p className="fine">
-            This downloads the real Pale Blue Dot runner archive from GitHub.
-          </p>
-          <a
-            className="btn primary"
-            href="https://github.com/pfaustino/pale-blue-dot/archive/refs/heads/cursor/local-runner-pilot-5115.zip"
-            target="_blank"
-            rel="noopener noreferrer"
-            onClick={onDownload}
-          >
-            Download Runner App
-          </a>
+          <strong>Download for Windows</strong>
+          <div onClick={onDownload}>
+            <WindowsDownload compact />
+          </div>
           {downloaded ? (
-            <p className="fine">Download started. Unzip the archive, then follow the steps for your system.</p>
+            <p className="fine">Download started. On Windows, run PaleBlueDot-Setup.exe.</p>
           ) : null}
         </li>
         <li>
           <strong>Start the runner and open it</strong>
           {os === 'windows' ? (
             <ul className="launch-steps">
-              <li>Unzip the download.</li>
               <li>
-                Double-click <code>runner/start-windows.bat</code> (requires Node.js 18+, no{' '}
-                <code>npm install</code>).
+                Download <code>PaleBlueDot-Setup.exe</code>.
               </li>
-              <li>
-                Open <code>http://localhost:4180</code>.
-              </li>
+              <li>Run the installer and open the Pale Blue Dot window.</li>
+              <li>No command line or separate browser tab is required.</li>
             </ul>
           ) : os === 'macos' || os === 'linux' ? (
             <ul className="launch-steps">
@@ -635,14 +625,16 @@ function DeviceOnboarding({
           ) : (
             <p className="fine">Select Windows, macOS, or Linux to see the launch steps.</p>
           )}
-          <a
-            className="btn ghost"
-            href="http://localhost:4180"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Open http://localhost:4180
-          </a>
+          {os === 'windows' ? null : (
+            <a
+              className="btn ghost"
+              href="http://localhost:4180"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Open http://localhost:4180
+            </a>
+          )}
         </li>
       </ol>
 

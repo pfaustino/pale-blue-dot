@@ -1,6 +1,7 @@
 import { ELECTRICITY_FLOOR, ELECTRICITY_USD_PER_KWH } from '../economics'
 import { usd } from '../format'
 import { usePortal } from '../usePortal'
+import { WindowsDownload } from './WindowsDownload'
 
 export function Landing() {
   const { setView, setRole } = usePortal()
@@ -43,6 +44,7 @@ export function Landing() {
           This prototype uses simulated Phase 1 paper-pilot data. Credits carry a dollar
           figure so the accounting can be read; no real money moves.
         </p>
+        <WindowsDownload />
       </section>
 
       <section className="split-cards">

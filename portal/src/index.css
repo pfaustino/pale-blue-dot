@@ -258,6 +258,29 @@ main {
   margin: 1.2rem 0;
 }
 
+.windows-download {
+  margin: 1rem 0 0;
+  max-width: 42rem;
+}
+
+.windows-download.compact {
+  margin: 0.5rem 0 0;
+}
+
+.windows-download .fine {
+  margin: 0.55rem 0 0.35rem;
+}
+
+.secondary-download {
+  margin: 0;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.secondary-download a {
+  color: var(--pale-deep);
+}
+
 .btn {
   border-radius: 999px;
   border: 1px solid transparent;
