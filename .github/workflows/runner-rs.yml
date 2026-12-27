@@ -1,0 +1,61 @@
+name: Rust runner
+
+on:
+  pull_request:
+    paths:
+      - "runner-rs/**"
+      - "boinc-server/**"
+      - "runner/fixtures/**"
+      - ".github/workflows/runner-rs.yml"
+  push:
+    branches:
+      - "cursor/rust-runner-port-fb7c"
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: cargo test
+        working-directory: runner-rs
+        env:
+          PBD_OFFLINE: "1"
+        run: cargo test --locked
+      - name: Confirm the binary does not embed shaders or datasets
+        working-directory: runner-rs
+        run: |
+          cargo build --release --locked
+          if grep -a -E "@compute @workgroup_size" target/release/pale-blue-dot-rs; then
+            echo "pale-blue-dot-rs must not embed WGSL shaders"
+            exit 1
+          fi
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: cargo test
+        working-directory: runner-rs
+        env:
+          PBD_OFFLINE: "1"
+        run: cargo test --locked
+      - name: Build Windows x86_64 release binary
+        working-directory: runner-rs
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Upload pale-blue-dot-rs.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: pale-blue-dot-rs-windows-x86_64
+          path: runner-rs/target/x86_64-pc-windows-msvc/release/pale-blue-dot-rs.exe
+          if-no-files-found: error
