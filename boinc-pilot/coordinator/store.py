@@ -42,7 +42,17 @@ class Store:
             if project is None:
                 raise CoordinatorError(500, "coordinator store requires packed catalog work units")
             units = seed_units_from_project(project)
+        self.catalog_expanding = False
+        self.catalog_ready = True
+        self.catalog_error = None
         self._seed_if_empty(units)
+
+    def add_units(self, units: list[dict[str, Any]]) -> int:
+        with self._lock:
+            before = self._conn.execute("SELECT COUNT(*) FROM work_units").fetchone()[0]
+            self._seed_if_empty(units)
+            after = self._conn.execute("SELECT COUNT(*) FROM work_units").fetchone()[0]
+        return after - before
 
     def close(self) -> None:
         with self._lock:
@@ -633,6 +643,9 @@ class Store:
             "quorum_mismatches": mismatches,
             "causes": causes,
             "recent_verified": list(reversed(recent)),
+            "catalog_expanding": self.catalog_expanding,
+            "catalog_ready": self.catalog_ready,
+            "catalog_error": self.catalog_error,
         }
 
     def ledger_records(self) -> list[dict[str, Any]]:

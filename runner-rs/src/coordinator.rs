@@ -24,7 +24,6 @@ const CREDIT_USD: f64 = 0.001;
 #[derive(Clone)]
 pub struct Coordinator {
     inner: Arc<Mutex<Inner>>,
-    last_status: Arc<Mutex<Option<Value>>>,
 }
 
 struct Inner {
@@ -95,7 +94,6 @@ impl Coordinator {
         }
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
-            last_status: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -104,19 +102,7 @@ impl Coordinator {
     }
 
     pub fn status(&self) -> Value {
-        match self.inner.try_lock() {
-            Ok(inner) => {
-                let value = inner.status();
-                *self.last_status.lock().unwrap() = Some(value.clone());
-                value
-            }
-            Err(_) => self
-                .last_status
-                .lock()
-                .unwrap()
-                .clone()
-                .unwrap_or_else(|| json!({"paused": false, "coordinatorStatus": "The runner is computing a work unit."})),
-        }
+        self.inner.lock().unwrap().status()
     }
 
     pub fn set_research_cause(&self, cause_id: &str) -> Result<Value> {
@@ -261,8 +247,41 @@ impl Coordinator {
         let Some((index, role)) = inner.next_assignment() else {
             return Ok(());
         };
-        inner.execute(index, &role)?;
+        let job = inner.begin_execute(index, &role)?;
+        drop(inner);
+        let computed = Self::run_assigned_job(&job);
+        let mut inner = self.inner.lock().unwrap();
+        inner.finish_execute(index, &role, job, computed)?;
         Ok(())
+    }
+
+    fn run_assigned_job(job: &AssignedJob) -> Result<Value> {
+        let prepared = prepare_job(&job.cause, &job.unit, &job.data_dir)?;
+        let output_vals = if job.use_gpu {
+            let project_dir = job
+                .project_dir
+                .clone()
+                .ok_or_else(|| anyhow!("project dir missing"))?;
+            let (source, _) = read_shader(&project_dir, &prepared.shader_id)?;
+            let mut gpu = global_gpu();
+            let gpu = gpu.as_mut().ok_or_else(|| anyhow!("GPU missing"))?;
+            let bytes = gpu.run(
+                &prepared.shader_id,
+                &source,
+                &bytes_from_i32(&prepared.input),
+                prepared.output_length * 4,
+                [prepared.workgroup_count, 1, 1],
+                Some(&params_bytes(&prepared.params)),
+                Some(&prepared.resident_key),
+            )?;
+            i32_from_bytes(&bytes)
+        } else {
+            kernels::run_kernel(&prepared.shader_id, &prepared.input, &prepared.params)?
+        };
+        if output_vals.len() != prepared.output_length {
+            return Err(anyhow!("kernel output size mismatch"));
+        }
+        finish_job(&job.cause, &prepared.prepared, &output_vals)
     }
 }
 
@@ -483,6 +502,11 @@ impl Inner {
             .flatten()
             .find(|row| row.get("cause_id").and_then(|v| v.as_str()) == Some(cause))
             .map(|row| {
+                if stats.get("catalog_ready").and_then(|v| v.as_bool()) == Some(false)
+                    || stats.get("catalog_expanding").and_then(|v| v.as_bool()) == Some(true)
+                {
+                    return false;
+                }
                 let total = row.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
                 let verified = row.get("verified").and_then(|v| v.as_u64()).unwrap_or(0);
                 total > 0 && verified >= total
@@ -944,7 +968,7 @@ impl Inner {
         None
     }
 
-    fn execute(&mut self, index: usize, role: &str) -> Result<()> {
+    fn begin_execute(&mut self, index: usize, role: &str) -> Result<AssignedJob> {
         let unit = self.units[index].clone();
         let cause = unit
             .get("researchCause")
@@ -967,7 +991,7 @@ impl Inner {
         let gpu_name = gpu_guard.as_ref().map(|g| g.adapter_name.clone());
         drop(gpu_guard);
         let use_gpu = role == "compute" && self.preference != "cpu" && gpu_available;
-        let lane = if use_gpu { "wgpu" } else { "local-cpu" };
+        let lane = if use_gpu { "wgpu" } else { "local-cpu" }.to_string();
         self.active = Some(json!({
             "unitId": unit_id,
             "role": role,
@@ -988,46 +1012,40 @@ impl Inner {
             }),
         )?;
         self.save()?;
+        Ok(AssignedJob {
+            unit,
+            cause,
+            unit_id,
+            data_dir: self.data_dir.clone(),
+            project_dir: self.project_dir.clone(),
+            use_gpu,
+            lane,
+            gpu_name: if use_gpu { gpu_name } else { None },
+            started,
+            remote: self.remote.clone(),
+            lease_ttl: self.units[index]
+                .get("leaseTtlSec")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(120),
+        })
+    }
+
+    fn finish_execute(
+        &mut self,
+        index: usize,
+        role: &str,
+        job: AssignedJob,
+        result: Result<Value>,
+    ) -> Result<()> {
+        let unit_id = job.unit_id.clone();
+        let cause = job.cause.clone();
+        let lane = job.lane.clone();
+        let elapsed = now_ms().saturating_sub(job.started);
         let remote_lease = if role == "compute" {
-            self.remote.clone().and_then(|client| {
-                let ttl = unit
-                    .get("leaseTtlSec")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(120);
-                Some((LeaseGuard::start(client, unit_id.clone(), ttl),))
-            })
+            job.remote.clone().map(|client| LeaseGuard::start(client, unit_id.clone(), job.lease_ttl))
         } else {
             None
         };
-        let result = (|| -> Result<Value> {
-            let job = prepare_job(&cause, &unit, &self.data_dir)?;
-            let output_vals = if use_gpu {
-                let project_dir = self
-                    .project_dir
-                    .clone()
-                    .ok_or_else(|| anyhow!("project dir missing"))?;
-                let (source, _) = read_shader(&project_dir, &job.shader_id)?;
-                let mut gpu = global_gpu();
-                let gpu = gpu.as_mut().ok_or_else(|| anyhow!("GPU missing"))?;
-                let bytes = gpu.run(
-                    &job.shader_id,
-                    &source,
-                    &bytes_from_i32(&job.input),
-                    job.output_length * 4,
-                    [job.workgroup_count, 1, 1],
-                    Some(&params_bytes(&job.params)),
-                    Some(&job.resident_key),
-                )?;
-                i32_from_bytes(&bytes)
-            } else {
-                kernels::run_kernel(&job.shader_id, &job.input, &job.params)?
-            };
-            if output_vals.len() != job.output_length {
-                return Err(anyhow!("kernel output size mismatch"));
-            }
-            finish_job(&cause, &job.prepared, &output_vals)
-        })();
-        let elapsed = now_ms().saturating_sub(started);
         match result {
             Ok(output) => {
                 let digest = hash_result(&output);
@@ -1041,7 +1059,7 @@ impl Inner {
                     "role": role,
                     "elapsedMs": elapsed,
                     "computeLane": lane,
-                    "gpuName": if use_gpu { gpu_name } else { None },
+                    "gpuName": job.gpu_name,
                     "sha256": digest,
                     "claimedSha256": claimed,
                     "hashOk": true,
@@ -1052,7 +1070,7 @@ impl Inner {
                     if let Some(client) = self.remote.clone() {
                         drop(remote_lease);
                         let summary = output.get("summary").and_then(|v| v.as_str()).unwrap_or("");
-                        match client.submit(&unit_id, &digest, lane, elapsed, summary) {
+                        match client.submit(&unit_id, &digest, &lane, elapsed, summary) {
                             Ok(outcome) => {
                                 self.ledger.append(
                                     "unit_returned",
@@ -1339,6 +1357,20 @@ fn credits_for(elapsed_ms: u64) -> (f64, f64) {
         (credits * 1e6).round() / 1e6,
         (cruncher * 1e6).round() / 1e6,
     )
+}
+
+struct AssignedJob {
+    unit: Value,
+    cause: String,
+    unit_id: String,
+    data_dir: PathBuf,
+    project_dir: Option<PathBuf>,
+    use_gpu: bool,
+    lane: String,
+    gpu_name: Option<String>,
+    started: u64,
+    remote: Option<RemoteClient>,
+    lease_ttl: u64,
 }
 
 fn params_bytes(params: &[u32; 8]) -> Vec<u8> {

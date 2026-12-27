@@ -192,11 +192,19 @@ def _tier_slices(spec: dict[str, Any], offline: bool) -> list[dict[str, Any]]:
     return [item for item in slices if isinstance(item, dict)]
 
 
-def seed_units_from_project(project: dict[str, Any], offline: bool | None = None) -> list[dict]:
+def _record_backed(spec: dict[str, Any]) -> bool:
+    return bool(spec.get("records"))
+
+
+def seed_units_from_project(
+    project: dict[str, Any],
+    offline: bool | None = None,
+    expand_remote: bool = False,
+) -> list[dict]:
     """Turn packed catalog slices into coordinator work units for all 7 causes."""
     if offline is None:
         offline = os.environ.get("PBD_OFFLINE") == "1"
-    if not offline:
+    if expand_remote and not offline:
         from coordinator.catalog import expand_live_catalogs
 
         project = expand_live_catalogs(project)
@@ -216,7 +224,16 @@ def seed_units_from_project(project: dict[str, Any], offline: bool | None = None
             spec = tiers.get(str(tier)) or tiers.get(tier) or {}
             if not isinstance(spec, dict):
                 continue
-            for slice_index, slice_obj in enumerate(_tier_slices(spec, offline)):
+            # Record-backed live tiers are expanded in the background. Do not seed a
+            # packed stub that would later change work-unit identity.
+            if not offline and _record_backed(spec) and not spec.get("expanded"):
+                cached = [item for item in (spec.get("slices") or []) if isinstance(item, dict)]
+                if not spec.get("from_cache"):
+                    continue
+                slices = cached
+            else:
+                slices = _tier_slices(spec, offline)
+            for slice_index, slice_obj in enumerate(slices):
                 unit_index += 1
                 slice_id = str(slice_obj.get("id") or f"slice-{slice_index}")
                 payload = {

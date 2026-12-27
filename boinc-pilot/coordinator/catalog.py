@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import urllib.request
+from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
@@ -13,10 +15,19 @@ SWEEP_STEP_RATIOS = (0.5, 1.0)
 SWEEP_THRESHOLDS = (2.0, 2.5, 3.0, 3.5)
 
 
-def fetch_text(url: str, timeout: int = 60) -> str:
-    req = urllib.request.Request(url, headers={"User-Agent": "PaleBlueDotCoordinator/1"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+def fetch_text(url: str, timeout: int = 60, attempts: int = 5) -> str:
+    last_error: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "PaleBlueDotCoordinator/1"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        except Exception as exc:  # noqa: BLE001 - retry flaky catalog upstreams
+            last_error = exc
+            if attempt == attempts - 1:
+                break
+            time.sleep(1.5 * (2 ** attempt))
+    raise RuntimeError(f"failed to fetch catalog {url}: {last_error}")
 
 
 def _excluded(path: str) -> bool:
@@ -189,9 +200,52 @@ def load_remote_catalog(records: Any, tier: int) -> list[dict[str, Any]]:
     return out
 
 
-def expand_live_catalogs(project: dict[str, Any]) -> dict[str, Any]:
-    """Fill empty or record-backed live tiers with the same remote catalogs the runner uses."""
+def cache_path(data_dir: Path) -> Path:
+    return data_dir / "expanded-catalog.json"
+
+
+def load_cached_catalogs(data_dir: Path) -> dict[str, Any] | None:
+    path = cache_path(data_dir)
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def save_cached_catalogs(data_dir: Path, catalogs: dict[str, Any]) -> None:
+    cache_path(data_dir).write_text(json.dumps(catalogs) + "\n", encoding="utf-8")
+
+
+def apply_cached_catalogs(project: dict[str, Any], cached: dict[str, Any]) -> dict[str, Any]:
     catalogs = project.get("catalogs") or {}
+    for cause_id, cached_catalog in cached.items():
+        if cause_id not in catalogs or not isinstance(cached_catalog, dict):
+            continue
+        live_catalog = catalogs[cause_id]
+        live_tiers = live_catalog.get("tiers") or {}
+        for tier, spec in (cached_catalog.get("tiers") or {}).items():
+            if not isinstance(spec, dict):
+                continue
+            current = live_tiers.get(str(tier)) or live_tiers.get(tier) or {}
+            if not isinstance(current, dict):
+                current = {}
+            slices = [item for item in (spec.get("slices") or []) if isinstance(item, dict)]
+            if slices:
+                current["slices"] = slices
+            live_tiers[str(tier)] = current
+        live_catalog["tiers"] = live_tiers
+        catalogs[cause_id] = live_catalog
+    project["catalogs"] = catalogs
+    return project
+
+
+def expand_live_catalogs(project: dict[str, Any]) -> dict[str, Any]:
+    """Fill record-backed live tiers. A failed tier keeps any previously cached slices."""
+    catalogs = project.get("catalogs") or {}
+    errors: list[str] = []
     for cause_id, catalog in catalogs.items():
         if not isinstance(catalog, dict):
             continue
@@ -202,13 +256,21 @@ def expand_live_catalogs(project: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(spec, dict):
                 continue
             records = spec.get("records")
-            live = [item for item in (spec.get("slices") or []) if isinstance(item, dict)]
-            if records:
+            if not records:
+                tiers[str(tier)] = spec
+                continue
+            previous = [item for item in (spec.get("slices") or []) if isinstance(item, dict)]
+            try:
                 spec["slices"] = load_remote_catalog(records, tier)
-            elif not live:
-                spec["slices"] = []
+            except Exception as exc:  # noqa: BLE001 - keep prior units if an upstream is down
+                errors.append(f"{cause_id} tier {tier}: {exc}")
+                spec["slices"] = previous
             tiers[str(tier)] = spec
         catalog["tiers"] = tiers
         catalogs[cause_id] = catalog
     project["catalogs"] = catalogs
+    if errors:
+        project["catalog_expand_errors"] = errors
+    else:
+        project.pop("catalog_expand_errors", None)
     return project

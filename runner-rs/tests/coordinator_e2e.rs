@@ -295,9 +295,27 @@ fn two_rust_runners_reach_epilepsy_quorum_on_live_catalog() {
         .find(|row| row["cause_id"] == "epilepsy")
         .and_then(|row| row["total"].as_u64())
         .unwrap_or(0);
+    let start = Instant::now();
+    let mut epilepsy_total = epilepsy_total;
+    while epilepsy_total <= 831 && start.elapsed() < Duration::from_secs(180) {
+        thread::sleep(Duration::from_secs(1));
+        if let Ok(stats) = client
+            .get(format!("{coord_url}/api/boinc/stats"))
+            .send()
+            .and_then(|r| r.json::<Value>())
+        {
+            epilepsy_total = stats["causes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["cause_id"] == "epilepsy")
+                .and_then(|row| row["total"].as_u64())
+                .unwrap_or(0);
+        }
+    }
     assert!(
         epilepsy_total > 831,
-        "live epilepsy catalog was not expanded: {stats}"
+        "live epilepsy catalog was not expanded: {epilepsy_total}"
     );
 
     let bin = env!("CARGO_BIN_EXE_pale-blue-dot-rs");

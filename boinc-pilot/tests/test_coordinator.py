@@ -67,7 +67,7 @@ class CoordinatorTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.server.shutdown()
         self.server.server_close()
-        self.app.store.close()
+        self.app.close()
         self.tmp.cleanup()
 
     def register(self, device_id: str, contributor_id: str, cause_id: str | None = None):
@@ -347,13 +347,19 @@ class OnlineCoordinatorTests(unittest.TestCase):
     def test_live_catalog_seeds_online_slices_for_all_causes(self) -> None:
         os.environ.pop("PBD_OFFLINE", None)
         tmp = tempfile.TemporaryDirectory()
+        started = time.time()
         app = CoordinatorApp(Path(tmp.name), lease_ttl_sec=120)
+        startup = time.time() - started
         try:
+            self.assertLess(startup, 20, f"coordinator init took {startup:.2f}s")
+            self.assertTrue(app.wait_for_catalog(180), app.store.catalog_error)
             stats = app.store.stats()
             by_cause = {row["cause_id"]: row["total"] for row in stats["causes"]}
             for cause_id in CAUSE_IDS:
                 self.assertGreater(by_cause.get(cause_id, 0), 0, cause_id)
             self.assertGreater(by_cause["epilepsy"], 831)
+            self.assertFalse(stats["catalog_expanding"])
+            self.assertTrue(stats["catalog_ready"])
             self.assertGreaterEqual(by_cause["lung-cancer"], 20)
             self.assertGreaterEqual(by_cause["parkinsons"], 471)
             # Production must not silently substitute offline fixture slices.
@@ -368,7 +374,7 @@ class OnlineCoordinatorTests(unittest.TestCase):
             self.assertGreater(len(live_ids), len(offline_ids))
             print("online leasable units:", json.dumps(by_cause, sort_keys=True))
         finally:
-            app.store.close()
+            app.close()
             tmp.cleanup()
             os.environ["PBD_OFFLINE"] = "1"
 

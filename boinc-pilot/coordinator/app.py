@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +13,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from coordinator.catalog import (
+    apply_cached_catalogs,
+    expand_live_catalogs,
+    load_cached_catalogs,
+    save_cached_catalogs,
+)
 from coordinator.store import CoordinatorError, Store
 from coordinator.workloads import (
     BUNDLE_NAME,
@@ -36,6 +44,10 @@ class CoordinatorApp:
         self.zip_sha256 = packed["sha256"]
         self.packed_manifest = packed["manifest"]
         self.project = packed["project"]
+        cached = load_cached_catalogs(data_dir)
+        if cached:
+            apply_cached_catalogs(self.project, cached)
+            self._mark_cached_tiers(self.project)
         self.units = seed_units_from_project(self.project)
         self.store = Store(
             data_dir,
@@ -45,6 +57,67 @@ class CoordinatorApp:
         (data_dir / f"{BUNDLE_NAME}.sha256").write_text(
             self.zip_sha256 + "\n", encoding="utf-8"
         )
+        self._expand_stop = threading.Event()
+        self._expand_thread: threading.Thread | None = None
+        if os.environ.get("PBD_OFFLINE") != "1":
+            self.store.catalog_expanding = True
+            self.store.catalog_ready = bool(cached)
+            self._expand_thread = threading.Thread(
+                target=self._expand_catalogs_forever,
+                name="catalog-expand",
+                daemon=True,
+            )
+            self._expand_thread.start()
+
+    def _mark_cached_tiers(self, project: dict[str, Any]) -> None:
+        for catalog in (project.get("catalogs") or {}).values():
+            if not isinstance(catalog, dict):
+                continue
+            for spec in (catalog.get("tiers") or {}).values():
+                if isinstance(spec, dict) and spec.get("records") and spec.get("slices"):
+                    spec["from_cache"] = True
+
+    def _expand_catalogs_forever(self) -> None:
+        while not self._expand_stop.is_set():
+            try:
+                expanded = expand_live_catalogs(json.loads(json.dumps(self.project)))
+                errors = expanded.get("catalog_expand_errors") or []
+                self._mark_cached_tiers(expanded)
+                for catalog in (expanded.get("catalogs") or {}).values():
+                    if not isinstance(catalog, dict):
+                        continue
+                    for spec in (catalog.get("tiers") or {}).values():
+                        if isinstance(spec, dict) and spec.get("records") and spec.get("slices"):
+                            spec["from_cache"] = True
+                units = seed_units_from_project(expanded)
+                self.store.add_units(units)
+                save_cached_catalogs(self.data_dir, expanded.get("catalogs") or {})
+                self.project = expanded
+                self.units = units
+                self.store.catalog_error = "; ".join(errors) if errors else None
+                self.store.catalog_ready = not errors
+                self.store.catalog_expanding = bool(errors)
+                if not errors:
+                    return
+            except Exception as exc:  # noqa: BLE001 - keep serving existing units
+                self.store.catalog_error = str(exc)
+                self.store.catalog_expanding = True
+                self.store.catalog_ready = False
+            self._expand_stop.wait(15)
+
+    def wait_for_catalog(self, timeout: float = 180) -> bool:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if self.store.catalog_ready and not self.store.catalog_expanding:
+                return True
+            time.sleep(0.2)
+        return self.store.catalog_ready
+
+    def close(self) -> None:
+        self._expand_stop.set()
+        if self._expand_thread is not None:
+            self._expand_thread.join(timeout=2)
+        self.store.close()
 
     def base_url(self, handler: BaseHTTPRequestHandler) -> str:
         if self.public_base_url:
@@ -137,7 +210,15 @@ def make_handler(app: CoordinatorApp):
             path = urlparse(self.path).path
             try:
                 if path == "/health":
-                    self._json(200, {"ok": True, "service": "pbd-boinc-coordinator"})
+                    self._json(
+                        200,
+                        {
+                            "ok": True,
+                            "service": "pbd-boinc-coordinator",
+                            "catalog_expanding": app.store.catalog_expanding,
+                            "catalog_ready": app.store.catalog_ready,
+                        },
+                    )
                     return
                 if path in ("/boinc-manifest.json", "/api/boinc/manifest"):
                     self._json(200, app.manifest(self))
