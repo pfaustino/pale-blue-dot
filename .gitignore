@@ -44,4 +44,5 @@ coverage/
 boinc-pilot/.env
 boinc-pilot/**/__pycache__/
 boinc-pilot/**/*.pyc
+boinc-pilot/data/
 

@@ -1,0 +1,162 @@
+"""HTTP front for the Phase 1 coordinator."""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from coordinator.store import CoordinatorError, Store
+from coordinator.workloads import build_workload_zip, manifest_dict, sha256_file
+
+
+class CoordinatorApp:
+    def __init__(
+        self,
+        data_dir: Path,
+        lease_ttl_sec: int = 120,
+        public_base_url: str = "",
+        upstream_manifest_url: str = "",
+    ):
+        self.data_dir = data_dir
+        self.store = Store(data_dir, lease_ttl_sec=lease_ttl_sec)
+        self.public_base_url = public_base_url.rstrip("/")
+        self.upstream_manifest_url = upstream_manifest_url
+        self.zip_path = data_dir / "pale-blue-dot-workloads.zip"
+        self.zip_sha256 = build_workload_zip(self.zip_path)
+        (data_dir / "pale-blue-dot-workloads.zip.sha256").write_text(
+            self.zip_sha256 + "\n", encoding="utf-8"
+        )
+
+    def base_url(self, handler: BaseHTTPRequestHandler) -> str:
+        if self.public_base_url:
+            return self.public_base_url
+        host = handler.headers.get("Host") or "127.0.0.1"
+        return f"http://{host}"
+
+    def manifest(self, handler: BaseHTTPRequestHandler) -> dict[str, Any]:
+        local = manifest_dict(self.base_url(handler), self.zip_sha256)
+        if not self.upstream_manifest_url:
+            return local
+        try:
+            with urllib.request.urlopen(self.upstream_manifest_url, timeout=10) as resp:
+                upstream = json.loads(resp.read().decode("utf-8"))
+            if isinstance(upstream, dict):
+                merged = dict(upstream)
+                merged.setdefault("coordinator", local)
+                merged.setdefault("workload_sha256", self.zip_sha256)
+                return merged
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError):
+            local["upstream_manifest_error"] = "upstream manifest unavailable"
+        return local
+
+
+def make_handler(app: CoordinatorApp):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A003
+            return
+
+        def _send(self, status: int, body: bytes, content_type: str) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, status: int, payload: Any) -> None:
+            raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+            self._send(status, raw, "application/json")
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or "0")
+            raw = self.rfile.read(length) if length else b"{}"
+            try:
+                data = json.loads(raw.decode("utf-8") or "{}")
+            except json.JSONDecodeError as exc:
+                raise CoordinatorError(400, "invalid JSON") from exc
+            if not isinstance(data, dict):
+                raise CoordinatorError(400, "JSON body must be an object")
+            return data
+
+        def do_OPTIONS(self) -> None:  # noqa: N802
+            self.send_response(204)
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.end_headers()
+
+        def do_GET(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            try:
+                if path == "/health":
+                    self._json(200, {"ok": True, "service": "pbd-boinc-coordinator"})
+                    return
+                if path == "/boinc-manifest.json":
+                    self._json(200, app.manifest(self))
+                    return
+                if path == "/workloads/pale-blue-dot-workloads.zip":
+                    data = app.zip_path.read_bytes()
+                    self._send(200, data, "application/zip")
+                    return
+                if path == "/workloads/pale-blue-dot-workloads.zip.sha256":
+                    self._send(
+                        200,
+                        (app.zip_sha256 + "\n").encode("utf-8"),
+                        "text/plain; charset=utf-8",
+                    )
+                    return
+                if path == "/api/boinc/stats":
+                    self._json(200, app.store.stats())
+                    return
+                self._json(404, {"error": "not found"})
+            except CoordinatorError as exc:
+                self._json(exc.status, {"error": exc.message})
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            try:
+                body = self._read_json()
+                if path == "/api/boinc/register":
+                    self._json(200, app.store.register(body))
+                    return
+                if path == "/api/boinc/lease":
+                    self._json(200, app.store.lease(body))
+                    return
+                if path == "/api/boinc/submit":
+                    self._json(200, app.store.submit(body))
+                    return
+                self._json(404, {"error": "not found"})
+            except CoordinatorError as exc:
+                self._json(exc.status, {"error": exc.message})
+
+    return Handler
+
+
+def serve(host: str, port: int, app: CoordinatorApp) -> ThreadingHTTPServer:
+    server = ThreadingHTTPServer((host, port), make_handler(app))
+    return server
+
+
+def app_from_env() -> CoordinatorApp:
+    data_dir = Path(os.environ.get("PBD_DATA_DIR") or "/data")
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        probe = data_dir / ".write_test"
+        probe.write_text("ok", encoding="utf-8")
+        probe.unlink()
+    except OSError:
+        data_dir = Path(os.environ.get("PBD_DATA_DIR_FALLBACK") or "./data")
+        data_dir.mkdir(parents=True, exist_ok=True)
+    return CoordinatorApp(
+        data_dir=data_dir,
+        lease_ttl_sec=int(os.environ.get("PBD_LEASE_TTL_SEC") or "120"),
+        public_base_url=os.environ.get("PBD_PUBLIC_BASE_URL") or "",
+        upstream_manifest_url=os.environ.get("PBD_UPSTREAM_MANIFEST_URL") or "",
+    )

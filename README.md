@@ -134,6 +134,7 @@ which of those has been run.
 - [x] BOINC verdict, including the sandbox gap (`BOINC-VERDICT.md`)
 - [x] Phase 0.5 harness (`boinc-pilot/`)
 - [x] Live BOINC quorum on a stock server
+- [x] Phase 1 Railway coordinator (`boinc-pilot/coordinator/`)
 - [ ] Paper pilot: one experiment crunched, verified, and reported
 - [ ] Escrow, ledger, and the first real payout
 - [ ] First research partner
