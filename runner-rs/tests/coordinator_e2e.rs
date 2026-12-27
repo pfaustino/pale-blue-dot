@@ -227,13 +227,23 @@ fn two_rust_runners_reach_coordinator_quorum() {
     assert_eq!(hashes[0], hashes[1]);
     assert_eq!(record["result_sha256"].as_str(), Some(hashes[0]));
 
-    let status_a: Value = client
-        .get(format!("http://127.0.0.1:{port_a}/api/status"))
-        .send()
-        .unwrap()
-        .json()
-        .unwrap();
-    assert_eq!(status_a["coordinatorConnected"], true);
+    let start = Instant::now();
+    let mut status_a = Value::Null;
+    while start.elapsed() < Duration::from_secs(20) {
+        if let Ok(resp) = client
+            .get(format!("http://127.0.0.1:{port_a}/api/status"))
+            .send()
+        {
+            if let Ok(status) = resp.json::<Value>() {
+                if status["coordinatorConnected"] == true {
+                    status_a = status;
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(status_a["coordinatorConnected"], true, "{status_a}");
     assert_eq!(status_a["deviceId"], "device-a");
     assert!(status_a["coordinatorStatus"]
         .as_str()

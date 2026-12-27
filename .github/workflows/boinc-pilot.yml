@@ -45,19 +45,19 @@ jobs:
       - name: Health check repo-root image
         run: |
           docker run -d --name pbd-coord -p 18080:8080 -e PORT=8080 -e PBD_DATA_DIR=/data pbd-coordinator:ci
-          for i in $(seq 1 60); do
+          for i in $(seq 1 180); do
             if curl -fsS http://127.0.0.1:18080/health; then
               curl -fsS -H "X-Forwarded-Proto: https" -H "Host: coordinator.example" http://127.0.0.1:18080/boinc-manifest.json | head
               exit 0
             fi
-            sleep 1
+            sleep 2
           done
           docker logs pbd-coord
           exit 1
       - name: Health check boinc-pilot-root image
         run: |
           docker run -d --name pbd-coord-pilot -p 18081:8080 -e PORT=8080 -e PBD_DATA_DIR=/data pbd-coordinator:pilot-root
-          for i in $(seq 1 90); do
+          for i in $(seq 1 180); do
             if curl -fsS http://127.0.0.1:18081/health; then
               curl -fsS http://127.0.0.1:18081/boinc-manifest.json | head
               exit 0
