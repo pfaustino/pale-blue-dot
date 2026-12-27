@@ -23,15 +23,20 @@ From a checkout of this repository:
 ```bat
 cd runner-rs
 cargo build --release
-set PBD_OFFLINE=1
 target\release\pale-blue-dot-rs.exe bench
 target\release\pale-blue-dot-rs.exe run --port 4180
 ```
 
+`bench` and `run` print the selected adapter, for example
+`GPU: NVIDIA GeForce RTX 4070 SUPER (Dx12)`. On Windows the loader prefers a
+discrete D3D12 adapter and falls back to Vulkan if D3D12 is unavailable.
+Linux prefers Vulkan; macOS uses Metal.
+
 `bench` runs a head-to-head multi-threaded Rust CPU vs persistent `wgpu` GPU
-comparison with bit-exact SHA-256 parity checks. On a machine with an RTX 4070
-SUPER the loader prefers the discrete D3D12 adapter and keeps compiled pipelines
-plus resident storage buffers keyed by SHA-256 `resident_key`.
+comparison with bit-exact SHA-256 parity checks and prints `speedup`
+(`cpu_ms / gpu_ms`) for every workload. Lung Cancer batches include 1, 4, 32,
+and 121 ligands. Live mode fetches ChEMBL pages and PubChem 3D SDFs; set
+`PBD_OFFLINE=1` only when the local fixtures are enough for a smaller run.
 
 `run` starts continuous mode, honors the stay-on-cause rule, takes a
 single-instance lockfile, appends the JSONL ledger, refreshes the BOINC

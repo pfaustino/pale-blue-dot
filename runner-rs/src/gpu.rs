@@ -6,6 +6,7 @@ use wgpu::util::DeviceExt;
 
 pub struct GpuCompute {
     pub adapter_name: String,
+    pub backend: String,
     pub available: bool,
     device: Option<wgpu::Device>,
     queue: Option<wgpu::Queue>,
@@ -14,11 +15,22 @@ pub struct GpuCompute {
 }
 
 impl GpuCompute {
+    pub fn summary_line(&self) -> String {
+        if self.available {
+            format!("GPU: {} ({})", self.adapter_name, self.backend)
+        } else {
+            "GPU: CPU fallback".into()
+        }
+    }
+}
+
+impl GpuCompute {
     pub fn new() -> Self {
         match pollster::block_on(Self::init()) {
             Ok(gpu) => gpu,
             Err(_) => Self {
                 adapter_name: "CPU fallback".into(),
+                backend: "none".into(),
                 available: false,
                 device: None,
                 queue: None,
@@ -29,7 +41,16 @@ impl GpuCompute {
     }
 
     async fn init() -> Result<Self> {
-        let backends = preferred_backends();
+        if cfg!(windows) {
+            if let Ok(gpu) = Self::init_with(wgpu::Backends::DX12).await {
+                return Ok(gpu);
+            }
+            return Self::init_with(wgpu::Backends::VULKAN).await;
+        }
+        Self::init_with(preferred_backends()).await
+    }
+
+    async fn init_with(backends: wgpu::Backends) -> Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends,
             ..Default::default()
@@ -71,6 +92,7 @@ impl GpuCompute {
             } else {
                 info.name
             },
+            backend: format!("{:?}", info.backend),
             available: true,
             device: Some(device),
             queue: Some(queue),
@@ -209,12 +231,19 @@ impl GpuCompute {
 
 fn preferred_backends() -> wgpu::Backends {
     if cfg!(windows) {
-        wgpu::Backends::DX12 | wgpu::Backends::VULKAN
+        wgpu::Backends::DX12
     } else if cfg!(target_os = "macos") {
         wgpu::Backends::METAL
     } else {
         wgpu::Backends::VULKAN | wgpu::Backends::GL
     }
+}
+
+pub fn gpu_summary_line() -> String {
+    let gpu = global_gpu();
+    gpu.as_ref()
+        .map(|g| g.summary_line())
+        .unwrap_or_else(|| "GPU: CPU fallback".into())
 }
 
 pub fn bytes_from_i32(values: &[i32]) -> Vec<u8> {

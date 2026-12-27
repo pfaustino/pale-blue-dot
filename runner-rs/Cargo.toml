@@ -33,4 +33,5 @@ wgpu = "22"
 sysinfo = "0.31"
 
 [dev-dependencies]
+naga = { version = "22.1", features = ["wgsl-in"] }
 tempfile = "3"

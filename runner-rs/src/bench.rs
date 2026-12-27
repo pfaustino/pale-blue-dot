@@ -1,7 +1,7 @@
 use crate::boinc::{ensure_workload_bundle, read_shader};
 use crate::canonical::i32_bytes_sha256;
 use crate::catalog::slice_at;
-use crate::gpu::{bytes_from_i32, global_gpu, i32_from_bytes};
+use crate::gpu::{bytes_from_i32, global_gpu, gpu_summary_line, i32_from_bytes};
 use crate::jobs::prepare_job;
 use crate::kernels;
 use crate::line_length::{pack_eeg, select_channels, window_plan};
@@ -11,6 +11,7 @@ use std::path::Path;
 use std::time::Instant;
 
 pub fn run_bench(data_dir: &Path) -> Result<()> {
+    println!("{}", gpu_summary_line());
     let ready = ensure_workload_bundle(data_dir)?;
     println!("Bundle source: {}", ready.source);
     bench_epilepsy(data_dir, &ready.project_dir)?;
@@ -62,13 +63,19 @@ fn bench_epilepsy(data_dir: &Path, project_dir: &Path) -> Result<()> {
 }
 
 fn bench_lung(data_dir: &Path, project_dir: &Path) -> Result<()> {
-    for count in [1usize, 4] {
+    for count in [1usize, 4, 32, 121] {
         let unit = json!({
             "unitId": format!("bench-lung-{count}"),
             "researchCause": "lung-cancer",
             "slice": {"ligandStart": 0, "ligandCount": count, "ligandIndex": 0, "progress": format!("batch {count}")}
         });
         let job = prepare_job("lung-cancer", &unit, data_dir)?;
+        if job.params[1] as usize != count {
+            return Err(anyhow!(
+                "lung-cancer batch {count} prepared {} ligands; need ChEMBL pagination or a larger dataset",
+                job.params[1]
+            ));
+        }
         compare_kernel(
             &format!("lung-cancer[{count}]"),
             &job.shader_id,
@@ -154,14 +161,20 @@ fn compare_kernel(
             }
         }
     }
+    let speedup = match gpu_ms {
+        Some(ms) if ms > 0.0 => format!(" speedup {:.2}x", cpu_ms / ms),
+        Some(_) => " speedup inf".into(),
+        None => " speedup n/a".into(),
+    };
     println!(
-        "{label}: cpu {cpu_ms:.2} ms sha={}{}{}",
+        "{label}: cpu {cpu_ms:.2} ms sha={}{}{}{}",
         &cpu_hash[..12],
         gpu_ms.map(|ms| format!(" gpu {ms:.2} ms")).unwrap_or_else(|| " gpu n/a".into()),
         gpu_hash
             .as_ref()
             .map(|h| format!(" gpu_sha={}", &h[..12]))
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        speedup
     );
     if let Some(h) = gpu_hash {
         if h != cpu_hash {

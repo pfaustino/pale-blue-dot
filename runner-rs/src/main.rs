@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use pale_blue_dot_rs::bench::run_bench;
 use pale_blue_dot_rs::coordinator::Coordinator;
+use pale_blue_dot_rs::gpu::gpu_summary_line;
 use pale_blue_dot_rs::http;
 use pale_blue_dot_rs::lock::{LockError, RunnerLock};
 use pale_blue_dot_rs::paths::resolve_data_dir;
@@ -57,6 +58,7 @@ async fn main() -> anyhow::Result<()> {
                 }
             });
             println!("Pale Blue Dot Runner (Rust)");
+            println!("{}", gpu_summary_line());
             println!("Dashboard: http://localhost:{port}");
             println!("Data:      {}", data_dir.display());
             let result = http::serve(coordinator, &host, port).await;

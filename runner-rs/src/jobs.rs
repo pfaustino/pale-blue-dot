@@ -185,11 +185,44 @@ fn prepare_lung(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
         .filter(|atom| parsed.1.iter().any(|lig| dist(atom, lig) <= 12.0))
         .cloned()
         .collect();
-    let activities = serde_json::from_str::<Value>(&fs::read_to_string(&chembl.path)?)?
+    let mut activities = serde_json::from_str::<Value>(&fs::read_to_string(&chembl.path)?)?
         .get("activities")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let slice_preview = unit.get("slice").cloned().unwrap_or(Value::Null);
+    let needed = slice_preview
+        .get("ligandStart")
+        .and_then(|v| v.as_u64())
+        .or_else(|| slice_preview.get("ligandIndex").and_then(|v| v.as_u64()))
+        .unwrap_or(0)
+        + slice_preview.get("ligandCount").and_then(|v| v.as_u64()).unwrap_or(1);
+    if !off {
+        let mut offset = 100u64;
+        while (activities.len() as u64) < needed.saturating_mul(4) && offset < 2000 {
+            let page = get_dataset(
+                data_dir,
+                "lung-cancer",
+                &format!("chembl-egfr-ic50-{offset}.json"),
+                Some(&format!(
+                    "https://www.ebi.ac.uk/chembl/api/data/activity.json?target_chembl_id=CHEMBL203&standard_type=IC50&limit=100&offset={offset}"
+                )),
+                None,
+                false,
+                None,
+            )?;
+            let more = serde_json::from_str::<Value>(&fs::read_to_string(&page.path)?)?
+                .get("activities")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            if more.is_empty() {
+                break;
+            }
+            activities.extend(more);
+            offset += 100;
+        }
+    }
     let mut ligands_meta = Vec::new();
     let mut seen = HashSet::new();
     for row in activities {
@@ -232,15 +265,7 @@ fn prepare_lung(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
     let mut batch = Vec::new();
     for index in start..ligands_meta.len().min(start + count) {
         let chosen = ligands_meta[index].clone();
-        let sdf = get_dataset(
-            data_dir,
-            "lung-cancer",
-            "erlotinib.sdf",
-            Some("https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/176870/SDF?record_type=3d"),
-            None,
-            true,
-            fixture_path("lung-cancer", "erlotinib.sdf").as_deref(),
-        )?;
+        let sdf = load_ligand_sdf(&chosen, data_dir, off)?;
         let lig_atoms = parse_sdf(&fs::read_to_string(&sdf.path)?);
         let lig_c = centroid(&lig_atoms);
         let base: Vec<_> = lig_atoms
@@ -307,6 +332,86 @@ fn prepare_lung(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
         }),
         input,
     })
+}
+
+#[derive(Debug, Clone)]
+pub struct LigandFetchPlan {
+    pub file_name: String,
+    pub url: String,
+    pub offline: bool,
+}
+
+pub fn ligand_fetch_plan(chosen: &Value, offline: bool) -> LigandFetchPlan {
+    const ERLOTINIB_URL: &str =
+        "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/176870/SDF?record_type=3d";
+    let smiles = chosen.get("canonical_smiles").and_then(|v| v.as_str()).unwrap_or("");
+    if offline || smiles.is_empty() {
+        return LigandFetchPlan {
+            file_name: "erlotinib.sdf".into(),
+            url: ERLOTINIB_URL.into(),
+            offline: true,
+        };
+    }
+    LigandFetchPlan {
+        file_name: format!(
+            "{}.sdf",
+            chosen
+                .get("molecule_chembl_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("ligand")
+        ),
+        url: format!(
+            "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/smiles/SDF?record_type=3d&smiles={}",
+            encode_smiles(smiles)
+        ),
+        offline: false,
+    }
+}
+
+fn encode_smiles(smiles: &str) -> String {
+    let mut out = String::new();
+    for b in smiles.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn load_ligand_sdf(chosen: &Value, data_dir: &Path, offline: bool) -> Result<crate::datasets::DatasetFile> {
+    let plan = ligand_fetch_plan(chosen, offline);
+    if plan.offline {
+        return get_dataset(
+            data_dir,
+            "lung-cancer",
+            &plan.file_name,
+            Some(&plan.url),
+            None,
+            true,
+            fixture_path("lung-cancer", "erlotinib.sdf").as_deref(),
+        );
+    }
+    match get_dataset(
+        data_dir,
+        "lung-cancer",
+        &plan.file_name,
+        Some(&plan.url),
+        None,
+        false,
+        None,
+    ) {
+        Ok(sdf) => Ok(sdf),
+        Err(_) => get_dataset(
+            data_dir,
+            "lung-cancer",
+            "erlotinib.sdf",
+            Some("https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/176870/SDF?record_type=3d"),
+            None,
+            false,
+            fixture_path("lung-cancer", "erlotinib.sdf").as_deref(),
+        ),
+    }
 }
 
 fn finish_lung(prepared: &Value, scores: &[i32]) -> Result<Value> {
