@@ -1176,6 +1176,7 @@ class Coordinator {
           workgroupCount: job.workgroupCount,
           dispatch: [Math.max(1, job.workgroupCount || 1), 1, 1],
           chunkPlan: job.chunkPlan || null,
+          residentKey: job.residentKey || null,
           ...(job.prepared && job.prepared.job && job.prepared.job.plan
             ? {
                 channels: job.prepared.job.plan.channels,

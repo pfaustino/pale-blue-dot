@@ -1,12 +1,12 @@
 struct Params {
   nPocket: u32,
-  nLig: u32,
+  nLigands: u32,
   poses: u32,
+  tableOffset: u32,
   _pad0: u32,
   _pad1: u32,
   _pad2: u32,
   _pad3: u32,
-  _pad4: u32,
 }
 
 struct I64 {
@@ -129,14 +129,17 @@ fn mulDiv(a: i32, b: i32, d: i32) -> i32 {
 
 @compute @workgroup_size(64)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
-  let pose = gid.x;
-  if (pose >= params.poses) { return; }
+  let total = params.nLigands * params.poses;
+  if (gid.x >= total) { return; }
+  let ligand = gid.x / params.poses;
+  let pose = gid.x % params.poses;
   let dx = i32(pose / 9u) - 1;
   let dy = i32((pose / 3u) % 3u) - 1;
   let dz = i32(pose % 3u) - 1;
-  let ligOff = params.nPocket * 4u;
+  let ligOff = u32(inBuf[params.tableOffset + ligand * 2u]);
+  let atomCount = u32(inBuf[params.tableOffset + ligand * 2u + 1u]);
   var energy = I64(0, 0u);
-  for (var li = 0u; li < params.nLig; li = li + 1u) {
+  for (var li = 0u; li < atomCount; li = li + 1u) {
     let lx = inBuf[ligOff + li * 4u] + dx * 1000;
     let ly = inBuf[ligOff + li * 4u + 1u] + dy * 1000;
     let lz = inBuf[ligOff + li * 4u + 2u] + dz * 1000;
@@ -159,5 +162,5 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       if (polar && r < 3200) { energy = i64AddI32(energy, -200); }
     }
   }
-  outBuf[pose] = bitcast<i32>(energy.lo);
+  outBuf[gid.x] = bitcast<i32>(energy.lo);
 }

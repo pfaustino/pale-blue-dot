@@ -4,9 +4,12 @@
     available: false,
     adapterName: null,
     device: null,
+    adapter: null,
     pipeline: null,
     bindLayout: null,
     shader: null,
+    pipelines: null,
+    resident: null,
     busy: false,
     currentUnit: null,
     paused: false,
@@ -94,27 +97,58 @@
     };
   }
 
+  function residentApi() {
+    return window.PBDWebGPUResident;
+  }
+
+  function clearGpuCaches() {
+    if (state.pipelines) state.pipelines.clear();
+    if (state.resident) state.resident.clear();
+    state.pipeline = null;
+    state.shaderId = null;
+  }
+
   async function initWebGPU() {
+    if (state.device && state.available) return state;
     if (!navigator.gpu) {
       state.available = false;
       return state;
     }
-    const adapter = await navigator.gpu.requestAdapter();
+    const adapter = state.adapter || (await navigator.gpu.requestAdapter());
     if (!adapter) {
       state.available = false;
       return state;
     }
+    state.adapter = adapter;
     const info = adapter.info || {};
     state.adapterName = info.device || info.description || info.vendor || "WebGPU adapter";
     state.device = await adapter.requestDevice();
-    state.pipeline = null;
-    state.shaderId = null;
+    clearGpuCaches();
+    const api = residentApi();
+    state.pipelines = api.createPipelineCache();
+    const limits = state.device.limits || {};
+    const budget = Math.min(256 * 1024 * 1024, Number(limits.maxBufferSize) || 256 * 1024 * 1024);
+    state.resident = api.createResidentCache({
+      maxBytes: budget,
+      destroy(entry) {
+        if (entry && entry.buffer && entry.buffer.destroy) entry.buffer.destroy();
+      },
+    });
     state.device.lost.then((lost) => {
       state.available = false;
+      state.device = null;
+      clearGpuCaches();
       state.lastError = "WebGPU device lost: " + (lost && lost.message ? lost.message : "unknown");
     });
     state.available = true;
     return state;
+  }
+
+  async function ensureDevice() {
+    if (state.device && state.available) return state.device;
+    await initWebGPU();
+    if (!state.device || !state.available) throw new Error(state.lastError || "WebGPU device is unavailable");
+    return state.device;
   }
 
   async function hello() {
@@ -133,23 +167,33 @@
   // plugged into this loader; the loader itself is not cause-specific.
   async function loadShader(shaderId) {
     const id = shaderId || "heat-diffusion";
-    if (state.pipeline && state.shaderId === id) return state.pipeline;
+    await ensureDevice();
     const response = await fetch("/api/boinc/shaders/" + encodeURIComponent(id));
     if (!response.ok) throw new Error("BOINC shader " + id + " is not available");
     const code = await response.text();
+    const sourceHash = await sha256Hex(new TextEncoder().encode(code));
+    const cached = state.pipelines && state.pipelines.get(id, sourceHash);
+    if (cached) {
+      state.shaderId = id;
+      state.shader = code;
+      state.pipeline = cached;
+      return cached;
+    }
     const module = state.device.createShaderModule({ code });
     if (module.getCompilationInfo) {
       const info = await module.getCompilationInfo();
       const errors = (info.messages || []).filter((m) => m.type === "error");
       if (errors.length) throw new Error(errors.map((m) => m.message).join("; "));
     }
-    state.shaderId = id;
-    state.shader = code;
-    state.pipeline = state.device.createComputePipeline({
+    const pipeline = state.device.createComputePipeline({
       layout: "auto",
       compute: { module, entryPoint: "main" },
     });
-    return state.pipeline;
+    if (state.pipelines) state.pipelines.set(id, sourceHash, pipeline);
+    state.shaderId = id;
+    state.shader = code;
+    state.pipeline = pipeline;
+    return pipeline;
   }
 
   async function runCompute(spec) {
@@ -161,7 +205,7 @@
     id: "universal-loader",
     load: loadShader,
     async run(spec) {
-    const device = state.device;
+    const device = await ensureDevice();
     await loadShader(spec.shaderId);
     const inputBytes = spec.input;
     const outputSize = spec.outputBytes || inputBytes.byteLength;
@@ -183,15 +227,23 @@
     if ((dispatch[0] || 1) > maxWorkgroups || (dispatch[1] || 1) > maxWorkgroups || (dispatch[2] || 1) > maxWorkgroups) {
       throw new Error("WebGPU dispatch exceeds maxComputeWorkgroupsPerDimension " + maxWorkgroups);
     }
-    const inputBuffer = device.createBuffer({
-      size: inputBytes.byteLength,
-      usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
-    });
+    const residentKey = spec.residentKey || (await sha256Hex(inputBytes));
+    let resident = state.resident && state.resident.get(residentKey);
+    let inputBuffer = resident && resident.buffer;
+    let transientInput = false;
+    if (!inputBuffer) {
+      inputBuffer = device.createBuffer({
+        size: Math.max(4, inputBytes.byteLength),
+        usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC,
+      });
+      device.queue.writeBuffer(inputBuffer, 0, inputBytes);
+      const stored = state.resident && state.resident.remember(residentKey, { buffer: inputBuffer, bytes: inputBytes.byteLength });
+      transientInput = !stored;
+    }
     const outputBuffer = device.createBuffer({
       size: outputSize,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST,
     });
-    device.queue.writeBuffer(inputBuffer, 0, inputBytes);
     const entries = [
       { binding: 0, resource: { buffer: inputBuffer } },
       { binding: 1, resource: { buffer: outputBuffer } },
@@ -224,7 +276,7 @@
     await read.mapAsync(GPUMapMode.READ);
     const bytes = read.getMappedRange().slice(0);
     read.unmap();
-    inputBuffer.destroy();
+    if (transientInput) inputBuffer.destroy();
     outputBuffer.destroy();
     if (uniformBuffer) uniformBuffer.destroy();
     read.destroy();
@@ -483,6 +535,7 @@
         outputBytes: (chunk.outputCount || outputLength) * 4,
         dispatch: [Math.max(1, chunk.workgroupCount || 1), 1, 1],
         uniform: params.buffer,
+        residentKey: chunk.residentKey || (job.residentKey ? job.residentKey + ":" + (chunk.inputOffset || 0) : null),
       });
       const chunkOut = new Int32Array(bytes);
       if (chunk.scatter) {

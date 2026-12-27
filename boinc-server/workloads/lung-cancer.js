@@ -140,7 +140,11 @@ async function loadLungCase(unit, dataDir, offline) {
   const crystalC = centroid(parsed.ligand);
   const pocket = parsed.protein.filter((atom) => parsed.ligand.some((lig) => dist(atom, lig) <= 12));
   let activities = JSON.parse(fs.readFileSync(chembl.path, "utf8")).activities || [];
-  const needed = unit.slice && unit.slice.ligandIndex != null ? unit.slice.ligandIndex + 1 : 1;
+  const needed = unit.slice && unit.slice.ligandStart != null
+    ? unit.slice.ligandStart + (unit.slice.ligandCount || 1)
+    : unit.slice && unit.slice.ligandIndex != null
+      ? unit.slice.ligandIndex + 1
+      : 1;
   if (!offline) {
     for (let offset = 100; activities.length < needed * 4 && offset < 2000; offset += 100) {
       const page = await getDataset({
@@ -169,16 +173,31 @@ async function loadLungCase(unit, dataDir, offline) {
     ligands.push(row);
   }
   ligands.sort((a, b) => String(a.molecule_chembl_id).localeCompare(String(b.molecule_chembl_id)));
-  const index = unit.slice && unit.slice.ligandIndex != null ? unit.slice.ligandIndex : Math.max(0, (unit.unitIndex || 1) - 1);
-  if (index >= ligands.length) throw new Error("lung-cancer catalog slice " + index + " is past the available ligands");
-  const chosen = ligands[index];
-  ctx.progress("Fetching 3D conformer for " + chosen.molecule_chembl_id, 40);
-  let sdf;
-  const cid = chosen.molecule_chembl_id === "CHEMBL553" || Number(chosen.pchembl_value) >= 8 ? 176870 : null;
+  const start = unit.slice && unit.slice.ligandStart != null
+    ? unit.slice.ligandStart
+    : unit.slice && unit.slice.ligandIndex != null
+      ? unit.slice.ligandIndex
+      : Math.max(0, (unit.unitIndex || 1) - 1);
+  const count = unit.slice && unit.slice.ligandCount != null ? unit.slice.ligandCount : 1;
+  if (start >= ligands.length) throw new Error("lung-cancer catalog slice " + start + " is past the available ligands");
+  const batch = [];
+  for (let index = start; index < Math.min(ligands.length, start + count); index++) {
+    const chosen = ligands[index];
+    ctx.progress("Fetching 3D conformer for " + chosen.molecule_chembl_id, 40);
+    const sdf = await loadLigandSdf(chosen, ctx.dataDir, offline);
+    const ligAtoms = parseSdf(fs.readFileSync(sdf.path, "utf8"));
+    const ligC = centroid(ligAtoms);
+    const base = translate(ligAtoms, crystalC.x - ligC.x, crystalC.y - ligC.y, crystalC.z - ligC.z);
+    batch.push({ chosen, sdf, ligAtoms, base });
+  }
+  return { unit, pdb, chembl, pocket, parsed, ligands: batch, chosen: batch[0].chosen, sdf: batch[0].sdf, ligAtoms: batch[0].ligAtoms, base: batch[0].base };
+}
+
+async function loadLigandSdf(chosen, dataDir, offline) {
   const sdfName = (chosen.molecule_chembl_id || "ligand") + ".sdf";
   if (offline || !chosen.canonical_smiles) {
-    sdf = await getDataset({
-      dataDir: ctx.dataDir,
+    return getDataset({
+      dataDir,
       causeId: "lung-cancer",
       fileName: "erlotinib.sdf",
       url: "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/176870/SDF?record_type=3d",
@@ -187,38 +206,32 @@ async function loadLungCase(unit, dataDir, offline) {
       offline: true,
       fixturePath: fixture("erlotinib.sdf"),
     });
-  } else {
-    const url =
-      "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/smiles/SDF?record_type=3d&smiles=" +
-      encodeURIComponent(chosen.canonical_smiles);
-    try {
-      sdf = await getDataset({
-        dataDir: ctx.dataDir,
-        causeId: "lung-cancer",
-        fileName: sdfName,
-        url,
-        license: "NCBI/PubChem public data",
-        source: "PubChem",
-        offline: false,
-        onProgress: (msg) => ctx.progress(msg, 50),
-      });
-    } catch {
-      sdf = await getDataset({
-        dataDir: ctx.dataDir,
-        causeId: "lung-cancer",
-        fileName: "erlotinib.sdf",
-        url: "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/176870/SDF?record_type=3d",
-        license: "NCBI/PubChem public data",
-        source: "PubChem",
-        offline,
-        fixturePath: fixture("erlotinib.sdf"),
-      });
-    }
   }
-  const ligAtoms = parseSdf(fs.readFileSync(sdf.path, "utf8"));
-  const ligC = centroid(ligAtoms);
-  const base = translate(ligAtoms, crystalC.x - ligC.x, crystalC.y - ligC.y, crystalC.z - ligC.z);
-  return { unit, pdb, chembl, sdf, pocket, base, chosen, ligAtoms, parsed };
+  const url =
+    "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/smiles/SDF?record_type=3d&smiles=" +
+    encodeURIComponent(chosen.canonical_smiles);
+  try {
+    return await getDataset({
+      dataDir,
+      causeId: "lung-cancer",
+      fileName: sdfName,
+      url,
+      license: "NCBI/PubChem public data",
+      source: "PubChem",
+      offline: false,
+    });
+  } catch {
+    return getDataset({
+      dataDir,
+      causeId: "lung-cancer",
+      fileName: "erlotinib.sdf",
+      url: "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/176870/SDF?record_type=3d",
+      license: "NCBI/PubChem public data",
+      source: "PubChem",
+      offline,
+      fixturePath: fixture("erlotinib.sdf"),
+    });
+  }
 }
 
 function elemCode(elem) {
@@ -228,50 +241,85 @@ function elemCode(elem) {
   return 1;
 }
 
+function writeAtom(buffer, offset, atom) {
+  buffer[offset] = Math.round(atom.x * 1000);
+  buffer[offset + 1] = Math.round(atom.y * 1000);
+  buffer[offset + 2] = Math.round(atom.z * 1000);
+  buffer[offset + 3] = elemCode(atom.elem);
+}
+
 async function prepareWebgpuJob(unit, dataDir, offline) {
   const loaded = await loadLungCase(unit, dataDir, offline);
   const pocket = loaded.pocket;
-  const base = loaded.base;
-  const inputBuffer = new Int32Array((pocket.length + base.length) * 4);
-  pocket.forEach((atom, i) => {
-    inputBuffer[i * 4] = Math.round(atom.x * 1000);
-    inputBuffer[i * 4 + 1] = Math.round(atom.y * 1000);
-    inputBuffer[i * 4 + 2] = Math.round(atom.z * 1000);
-    inputBuffer[i * 4 + 3] = elemCode(atom.elem);
+  const ligands = loaded.ligands;
+  const tableOffset = pocket.length * 4;
+  const atomBase = tableOffset + ligands.length * 2;
+  let atomWords = 0;
+  for (const ligand of ligands) atomWords += ligand.base.length * 4;
+  const inputBuffer = new Int32Array(atomBase + atomWords);
+  pocket.forEach((atom, i) => writeAtom(inputBuffer, i * 4, atom));
+  let cursor = atomBase;
+  ligands.forEach((ligand, i) => {
+    inputBuffer[tableOffset + i * 2] = cursor;
+    inputBuffer[tableOffset + i * 2 + 1] = ligand.base.length;
+    ligand.base.forEach((atom, atomIndex) => writeAtom(inputBuffer, cursor + atomIndex * 4, atom));
+    cursor += ligand.base.length * 4;
   });
-  const ligOff = pocket.length * 4;
-  base.forEach((atom, i) => {
-    inputBuffer[ligOff + i * 4] = Math.round(atom.x * 1000);
-    inputBuffer[ligOff + i * 4 + 1] = Math.round(atom.y * 1000);
-    inputBuffer[ligOff + i * 4 + 2] = Math.round(atom.z * 1000);
-    inputBuffer[ligOff + i * 4 + 3] = elemCode(atom.elem);
-  });
-  const params = new Uint32Array([pocket.length, base.length, 27, 0, 0, 0, 0, 0]);
+  if (inputBuffer.byteLength > 128 * 1024 * 1024) {
+    throw new Error("lung-cancer docking buffer exceeds the 128 MiB WebGPU storage limit");
+  }
+  const params = new Uint32Array([pocket.length, ligands.length, 27, tableOffset, 0, 0, 0, 0]);
   return {
     shaderId: "lung-cancer-docking",
     inputBuffer,
-    outputLength: 27,
+    outputLength: ligands.length * 27,
     params,
-    workgroupCount: 1,
+    workgroupCount: Math.max(1, Math.ceil((ligands.length * 27) / 64)),
+    residentKey: "lung-pocket-" + loaded.pdb.sha256,
     prepared: loaded,
   };
 }
 
-function finishWebgpuJob(prepared, scores) {
-  let best = scores[0];
-  let bestPose = { translation: [-1, -1, -1] };
-  for (let i = 0; i < scores.length; i++) {
-    if (scores[i] < best) {
-      best = scores[i];
-      bestPose = {
-        translation: [Math.floor(i / 9) - 1, Math.floor(i / 3) % 3 - 1, (i % 3) - 1],
-      };
+function bestPose(scores, offset) {
+  let best = scores[offset];
+  let pose = { translation: [-1, -1, -1] };
+  for (let i = 0; i < 27; i++) {
+    if (scores[offset + i] < best) {
+      best = scores[offset + i];
+      pose = { translation: [Math.floor(i / 9) - 1, Math.floor(i / 3) % 3 - 1, (i % 3) - 1] };
     }
   }
-  const chosen = prepared.chosen;
-  const bestScoreMilli = best;
-  const pchemblMilli = milli(chosen.pchembl_value, 1000);
-  const measuredClass = Number(chosen.pchembl_value) >= 7 ? "active" : Number(chosen.pchembl_value) <= 5 ? "inactive" : "intermediate";
+  return { best, pose };
+}
+
+function finishWebgpuJob(prepared, scores) {
+  const ligands = prepared.ligands || [{ chosen: prepared.chosen, sdf: prepared.sdf, ligAtoms: prepared.ligAtoms }];
+  const rows = ligands.map((ligand, index) => {
+    const picked = bestPose(scores, index * 27);
+    const chosen = ligand.chosen;
+    return {
+      chemblId: chosen.molecule_chembl_id,
+      inputSha256: ligand.sdf.sha256,
+      heavyAtoms: ligand.ligAtoms.length,
+      bestScoreMilli: picked.best,
+      crystalPoseScoreMilli: picked.best,
+      pose: picked.pose,
+      pchemblMeasured: milli(chosen.pchembl_value, 1000),
+      measuredClass: Number(chosen.pchembl_value) >= 7 ? "active" : Number(chosen.pchembl_value) <= 5 ? "inactive" : "intermediate",
+    };
+  });
+  const inputs = [
+    { file: "1M17.pdb", url: prepared.pdb.url, sha256: prepared.pdb.sha256, license: "CC0 1.0" },
+    { file: "chembl-egfr-ic50.json", url: prepared.chembl.url, sha256: prepared.chembl.sha256, license: "CC BY-SA 3.0" },
+  ];
+  const seen = new Set();
+  for (const ligand of ligands) {
+    const name = path.basename(ligand.sdf.path);
+    if (seen.has(name)) continue;
+    seen.add(name);
+    inputs.push({ file: name, url: ligand.sdf.url, sha256: ligand.sdf.sha256, license: "NCBI/PubChem public data" });
+  }
+  const bestScoreMilli = rows[0].bestScoreMilli;
   return finalize({
     workload: "egfr-rigid-docking-v1",
     researchCause: "lung-cancer",
@@ -283,26 +331,11 @@ function finishWebgpuJob(prepared, scores) {
       receptorSha256: prepared.pdb.sha256,
     },
     datasetVersions: { chembl: "ChEMBL_37" },
-    inputs: [
-      { file: "1M17.pdb", url: prepared.pdb.url, sha256: prepared.pdb.sha256, license: "CC0 1.0" },
-      { file: "chembl-egfr-ic50.json", url: prepared.chembl.url, sha256: prepared.chembl.sha256, license: "CC BY-SA 3.0" },
-      { file: path.basename(prepared.sdf.path), url: prepared.sdf.url, sha256: prepared.sdf.sha256, license: "NCBI/PubChem public data" },
-    ],
-    ligands: [
-      {
-        chemblId: chosen.molecule_chembl_id,
-        inputSha256: prepared.sdf.sha256,
-        heavyAtoms: prepared.ligAtoms.length,
-        bestScoreMilli,
-        crystalPoseScoreMilli: bestScoreMilli,
-        pose: bestPose,
-        pchemblMeasured: pchemblMilli,
-        measuredClass,
-      },
-    ],
-    summary: (bestScoreMilli / 1000).toFixed(2) + " AutoDock4-like score",
+    inputs,
+    ligands: rows,
+    summary: rows.length + " ligands · " + (bestScoreMilli / 1000).toFixed(2) + " AutoDock4-like score",
     slice: prepared.unit.slice ? prepared.unit.slice.progress : null,
-    inputLabel: (prepared.unit.slice && prepared.unit.slice.progress ? prepared.unit.slice.progress + " · " : "") + "PDB 1M17 + " + chosen.molecule_chembl_id,
+    inputLabel: (prepared.unit.slice && prepared.unit.slice.progress ? prepared.unit.slice.progress + " · " : "") + "PDB 1M17 + " + rows.length + " ligands",
   });
 }
 

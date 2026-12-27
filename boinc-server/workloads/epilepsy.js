@@ -291,8 +291,22 @@ async function prepareWebgpuJob(unit, dataDir, offline, ctx) {
   const prepared = await loadSliceInputs(slice, dataDir, offline, ctx && ctx.progress ? (msg, pct) => ctx.progress(msg, pct) : null);
   const plan = prepared.job.plan;
   const { planEegChunks, extractEegChunk } = require("../lib/line-length");
-  const chunks = planEegChunks(plan);
   const packed = prepared.job.packed;
+  const residentKey = require("crypto").createHash("sha256").update(Buffer.from(packed.buffer, packed.byteOffset, packed.byteLength)).digest("hex");
+  if (packed.byteLength <= 64 * 1024 * 1024) {
+    const params = new Uint32Array([plan.channels, plan.samples, plan.window, plan.step, plan.windows, 0, 0, 0]);
+    return {
+      shaderId: "epilepsy-line-length",
+      inputBuffer: packed,
+      outputLength: plan.windows * plan.channels,
+      params,
+      workgroupCount: Math.max(1, Math.ceil((plan.windows * plan.channels) / 64)),
+      chunkPlan: null,
+      residentKey,
+      prepared,
+    };
+  }
+  const chunks = planEegChunks(plan);
   const parts = [];
   let cursor = 0;
   const chunkPlan = chunks.map((chunk) => {
@@ -330,6 +344,7 @@ async function prepareWebgpuJob(unit, dataDir, offline, ctx) {
     params,
     workgroupCount: Math.max(1, Math.ceil((plan.windows * plan.channels) / 64)),
     chunkPlan: chunkPlan.length ? chunkPlan : null,
+    residentKey,
     prepared,
   };
 }

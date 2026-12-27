@@ -42,11 +42,16 @@ describe("WGSL integer parity edge cases", () => {
       input[i * 4 + 2] = (i % 11) * 600;
       input[i * 4 + 3] = i % 2 ? 7 : 8;
     }
-    const params = new Uint32Array([nPocket, nLig, 27, 0, 0, 0, 0, 0]);
-    const scores = kernels.lungKernel(input, params);
+    const tableOffset = (nPocket + nLig) * 4;
+    const packed = new Int32Array(tableOffset + 2);
+    packed.set(input);
+    packed[tableOffset] = nPocket * 4;
+    packed[tableOffset + 1] = nLig;
+    const params = new Uint32Array([nPocket, 1, 27, tableOffset, 0, 0, 0, 0]);
+    const scores = kernels.lungKernel(packed, params);
     assert.equal(scores.length, 27);
     for (const score of scores) assert.equal(score, score | 0);
-    const again = kernels.lungKernel(input, params);
+    const again = kernels.lungKernel(packed, params);
     assert.deepEqual(Array.from(scores), Array.from(again));
   });
 

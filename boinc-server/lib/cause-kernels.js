@@ -110,11 +110,11 @@ function padParams(values) {
   return out;
 }
 
-function lungScorePose(input, poseIndex, nPocket, nLig) {
+function lungScorePose(input, poseIndex, nPocket, nLig, ligOff) {
   const dx = idiv(poseIndex, 9) - 1;
   const dy = (idiv(poseIndex, 3) % 3) - 1;
   const dz = (poseIndex % 3) - 1;
-  const ligOff = nPocket * 4;
+  if (ligOff == null) ligOff = nPocket * 4;
   let energy = fromI32(0);
   for (let li = 0; li < nLig; li++) {
     const lx = i32(input[ligOff + li * 4] + dx * 1000);
@@ -143,10 +143,17 @@ function lungScorePose(input, poseIndex, nPocket, nLig) {
 
 function lungKernel(input, params) {
   const nPocket = params[0] >>> 0;
-  const nLig = params[1] >>> 0;
   const poses = params[2] >>> 0;
-  const out = new Int32Array(poses);
-  for (let i = 0; i < poses; i++) out[i] = lungScorePose(input, i, nPocket, nLig);
+  const tableOffset = params[3] >>> 0;
+  const nLigands = tableOffset ? params[1] >>> 0 : 1;
+  const out = new Int32Array(nLigands * poses);
+  for (let ligand = 0; ligand < nLigands; ligand++) {
+    const atomOffset = tableOffset ? input[tableOffset + ligand * 2] : nPocket * 4;
+    const atomCount = tableOffset ? input[tableOffset + ligand * 2 + 1] : params[1] >>> 0;
+    for (let pose = 0; pose < poses; pose++) {
+      out[ligand * poses + pose] = lungScorePose(input, pose, nPocket, atomCount, atomOffset);
+    }
+  }
   return out;
 }
 

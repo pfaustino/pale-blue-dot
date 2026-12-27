@@ -477,10 +477,18 @@ function slicesFor(causeId) {
     return stations.map((station, index) => slice(index, stations.length, station, "NOAA buoy " + station, { station }));
   }
   if (causeId === "lung-cancer") {
-    const total = off ? 8 : 100;
-    return Array.from({ length: total }, (_, index) =>
-      slice(index, total, "ligand-" + index, "EGFR ligand slice " + (index + 1), { ligandIndex: index })
-    );
+    const ligandTotal = off ? 8 : 100;
+    const batch = off ? 4 : 32;
+    const total = Math.ceil(ligandTotal / batch);
+    return Array.from({ length: total }, (_, index) => {
+      const ligandStart = index * batch;
+      const ligandCount = Math.min(batch, ligandTotal - ligandStart);
+      return slice(index, total, "ligands-" + ligandStart, "EGFR ligands " + (ligandStart + 1) + "–" + (ligandStart + ligandCount), {
+        ligandIndex: ligandStart,
+        ligandStart,
+        ligandCount,
+      });
+    });
   }
   if (causeId === "antimicrobial-resistance") {
     const size = off ? 5 : 1000;
@@ -789,10 +797,19 @@ function expansionSlices(causeId, tier, recordsText) {
     return stations.map((station, index) => slice(index, stations.length, station, "NOAA buoy " + station, { station, tier: 2 }));
   }
   if (causeId === "lung-cancer") {
-    const total = off ? 10 : 500;
-    return Array.from({ length: total }, (_, index) =>
-      slice(index, total, "ligand-" + index, "EGFR ligand slice " + (index + 1), { ligandIndex: index, tier: 2 })
-    );
+    const ligandTotal = off ? 10 : 500;
+    const batch = off ? 4 : 32;
+    const total = Math.ceil(ligandTotal / batch);
+    return Array.from({ length: total }, (_, index) => {
+      const ligandStart = index * batch;
+      const ligandCount = Math.min(batch, ligandTotal - ligandStart);
+      return slice(index, total, "ligands-" + ligandStart, "EGFR ligands " + (ligandStart + 1) + "–" + (ligandStart + ligandCount), {
+        ligandIndex: ligandStart,
+        ligandStart,
+        ligandCount,
+        tier: 2,
+      });
+    });
   }
   if (causeId === "antimicrobial-resistance") {
     const size = off ? 5 : 1000;
