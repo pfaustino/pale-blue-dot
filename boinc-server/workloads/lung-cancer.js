@@ -275,7 +275,7 @@ async function prepareWebgpuJob(unit, dataDir, offline) {
     outputLength: ligands.length * 27,
     params,
     workgroupCount: Math.max(1, Math.ceil((ligands.length * 27) / 64)),
-    residentKey: "lung-pocket-" + loaded.pdb.sha256,
+    residentKey: require("crypto").createHash("sha256").update(Buffer.from(inputBuffer.buffer, inputBuffer.byteOffset, inputBuffer.byteLength)).digest("hex"),
     prepared: loaded,
   };
 }

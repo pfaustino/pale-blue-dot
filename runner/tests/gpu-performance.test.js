@@ -107,6 +107,50 @@ describe("persistent WebGPU cache and batched docking", () => {
     }
   });
 
+  it("uploads each consecutive Lung Cancer batch instead of reusing the previous ligand buffer", async () => {
+    const { createResidentCache } = require("../src/public/webgpu-resident");
+    const { sliceAt } = require("../src/catalog");
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "pbd-lung-batch-"));
+    const firstUnit = { unitId: "wu-lung-a", researchCause: "lung-cancer", seed: 1, slice: sliceAt("lung-cancer", 0) };
+    const secondUnit = { unitId: "wu-lung-b", researchCause: "lung-cancer", seed: 2, slice: sliceAt("lung-cancer", 1) };
+    const firstJob = await lung.prepareWebgpuJob(firstUnit, dataDir, true);
+    const secondJob = await lung.prepareWebgpuJob(secondUnit, dataDir, true);
+    const hashBuffer = (buffer) => require("crypto").createHash("sha256").update(Buffer.from(buffer.buffer, buffer.byteOffset, buffer.byteLength)).digest("hex");
+    assert.equal(firstJob.residentKey, hashBuffer(firstJob.inputBuffer));
+    assert.equal(secondJob.residentKey, hashBuffer(secondJob.inputBuffer));
+    assert.notEqual(firstJob.residentKey, "lung-pocket-" + firstJob.prepared.pdb.sha256);
+    assert.notEqual(secondJob.residentKey, "lung-pocket-" + secondJob.prepared.pdb.sha256);
+
+    const firstBytes = Buffer.from(firstJob.inputBuffer.buffer, firstJob.inputBuffer.byteOffset, firstJob.inputBuffer.byteLength);
+    const secondBuffer = Int32Array.from(secondJob.inputBuffer);
+    const ligandOffset = secondBuffer[secondJob.params[3]];
+    secondBuffer[ligandOffset] += 2500;
+    const secondBytes = Buffer.from(secondBuffer.buffer, secondBuffer.byteOffset, secondBuffer.byteLength);
+    const secondKey = require("crypto").createHash("sha256").update(secondBytes).digest("hex");
+    assert.notEqual(secondKey, firstJob.residentKey);
+
+    const uploads = [];
+    const cache = createResidentCache({ maxBytes: 8 * 1024 * 1024 });
+    function residentBuffer(key, bytes) {
+      const hit = cache.get(key);
+      if (hit) return hit.buffer;
+      uploads.push(key);
+      cache.remember(key, { buffer: Buffer.from(bytes), bytes: bytes.length });
+      return bytes;
+    }
+    residentBuffer(firstJob.residentKey, firstBytes);
+    const secondGpu = residentBuffer(secondKey, secondBytes);
+    assert.deepEqual(uploads, [firstJob.residentKey, secondKey]);
+    assert.equal(Buffer.from(secondGpu).equals(secondBytes), true);
+
+    const freshScores = kernels.lungKernel(secondBuffer, secondJob.params);
+    const staleScores = kernels.lungKernel(firstJob.inputBuffer, secondJob.params);
+    assert.notDeepEqual(Array.from(freshScores), Array.from(staleScores));
+    const secondCpu = await lung.run(secondUnit, { dataDir, offline: true, progress() {} });
+    const catalogScores = kernels.lungKernel(secondJob.inputBuffer, secondJob.params);
+    assert.equal(lung.finishWebgpuJob(secondJob.prepared, catalogScores).sha256, secondCpu.sha256);
+  });
+
   it("keeps the Windows installer free of workloads and WGSL shaders", () => {
     const build = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "build-windows-installer.ps1"), "utf8");
     assert.match(build, /must not contain research workloads/);
