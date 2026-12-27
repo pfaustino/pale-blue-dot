@@ -31,11 +31,17 @@ function parseSummary(text, fileBase) {
   return seizures;
 }
 
-function readEdf(buf) {
+const MAX_EDF_SECONDS = 1800;
+const MAX_EDF_BYTES = 512 * 1024 * 1024;
+
+function readEdf(buf, options) {
+  const opts = options || {};
   const header = buf.slice(0, 256).toString("ascii");
+  const headerBytesRaw = Number(header.slice(184, 192).trim());
   const nRecords = Number(header.slice(236, 244).trim());
   const duration = Number(header.slice(244, 252).trim());
   const ns = Number(header.slice(252, 256).trim());
+  const headerBytes = Number.isFinite(headerBytesRaw) && headerBytesRaw >= 256 ? headerBytesRaw : 256 + ns * 256;
   let off = 256;
   const labels = [];
   for (let i = 0; i < ns; i++) labels.push(buf.slice(off + i * 16, off + i * 16 + 16).toString("ascii").trim());
@@ -59,11 +65,23 @@ function readEdf(buf) {
   for (let i = 0; i < ns; i++) spr.push(Number(buf.slice(off + i * 8, off + i * 8 + 8).toString("ascii")));
   off += ns * 8;
   off += ns * 32;
-  const channels = labels.map((label, idx) => ({ label, idx, samples: [] }));
-  for (let r = 0; r < nRecords; r++) {
+  if (off !== headerBytes && headerBytes > off) off = headerBytes;
+  const bytesPerRecord = spr.reduce((sum, n) => sum + n * 2, 0);
+  const maxSeconds = Number(opts.maxSeconds) > 0 ? Number(opts.maxSeconds) : MAX_EDF_SECONDS;
+  const maxRecords = duration > 0 ? Math.max(1, Math.ceil(maxSeconds / duration)) : nRecords;
+  const recordsToRead = Math.min(nRecords, maxRecords);
+  const channels = labels.map((label, idx) => ({
+    label,
+    idx,
+    samples: [],
+    samplesPerRecord: spr[idx],
+    srate: duration ? spr[idx] / duration : 256,
+  }));
+  for (let r = 0; r < recordsToRead; r++) {
     for (let s = 0; s < ns; s++) {
       const n = spr[s];
       for (let k = 0; k < n; k++) {
+        if (off + 2 > buf.length) break;
         const dig = buf.readInt16LE(off);
         off += 2;
         const gain = (physMax[s] - physMin[s]) / ((digMax[s] - digMin[s]) || 1);
@@ -72,18 +90,30 @@ function readEdf(buf) {
     }
   }
   const srate = duration ? spr[0] / duration : 256;
-  return { channels, srate, durationSec: nRecords * duration, nRecords };
+  const truncated = recordsToRead < nRecords;
+  return {
+    channels,
+    srate,
+    durationSec: recordsToRead * duration,
+    nRecords: recordsToRead,
+    headerBytes,
+    truncated,
+    truncateReason: truncated
+      ? "capped EDF decode to first " + Math.round(recordsToRead * duration) + "s of " + Math.round(nRecords * duration) + "s"
+      : null,
+    bytesPerRecord,
+  };
 }
 
-function lineLengthJob(edf) {
+function lineLengthJob(edf, sweep) {
   const used = selectChannels(edf);
-  const plan = windowPlan(edf, used);
+  const plan = windowPlan(edf, used, sweep);
   const packed = packEeg(used);
   return { used, plan, packed, lineSums: cpuLineSums(packed, plan) };
 }
 
-function detect(edf, seizures, lineSums) {
-  const job = lineLengthJob(edf);
+function detect(edf, seizures, lineSums, sweep) {
+  const job = lineLengthJob(edf, sweep);
   const used = job.used;
   const sr = job.plan.srate;
   const win = job.plan.window;
@@ -101,7 +131,7 @@ function detect(edf, seizures, lineSums) {
     const med = base.length ? median(base.map((b) => b.lineLength)) : median(windows.slice(0, Math.max(1, idx)).map((b) => b.lineLength) || [w.lineLength]);
     return med ? w.lineLength / med : 0;
   });
-  const thresh = 2.5;
+  const thresh = job.plan.thresholdMultiplier || 2.5;
   const raw = [];
   for (let i = 0; i < windows.length; i++) {
     if (scores[i] >= thresh) raw.push({ startSec: windows[i].startSec, endSec: windows[i].endSec, peak: scores[i] });
@@ -143,7 +173,62 @@ function detect(edf, seizures, lineSums) {
     falseEvents: events.length - matched.size,
     windowCounts: { tp, fn, fp, tn },
     specificity: tn + fp ? tn / (tn + fp) : 0,
+    annotated: seizures.length > 0,
+    thresholdMultiplier: thresh,
   };
+}
+
+function isChbmitSlice(slice) {
+  const datasetId = String((slice && slice.datasetId) || "").toLowerCase();
+  const source = String((slice && slice.source) || "");
+  const file = String((slice && (slice.file || slice.id)) || "");
+  return datasetId === "chbmit" || /CHB-MIT/i.test(source) || /^chb\d+\//i.test(file);
+}
+
+function cacheName(slice, file) {
+  const datasetId = (slice && slice.datasetId) || (isChbmitSlice(slice) ? "chbmit" : "epilepsy");
+  return datasetId + "__" + String(file || "recording.edf").replace(/[\\/]/g, "__");
+}
+
+function sliceUrl(slice, file, caseId) {
+  if (slice && slice.url) return slice.url;
+  return "https://physionet.org/files/chbmit/1.0.0/" + caseId + "/" + file;
+}
+
+function readEdfFile(filePath) {
+  const stat = fs.statSync(filePath);
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const header = Buffer.alloc(256);
+    fs.readSync(fd, header, 0, 256, 0);
+    const ns = Number(header.slice(252, 256).toString("ascii").trim());
+    const headerBytesRaw = Number(header.slice(184, 192).toString("ascii").trim());
+    const headerBytes = Number.isFinite(headerBytesRaw) && headerBytesRaw >= 256 ? headerBytesRaw : 256 + ns * 256;
+    const duration = Number(header.slice(244, 252).toString("ascii").trim()) || 1;
+    const nRecords = Number(header.slice(236, 244).toString("ascii").trim()) || 0;
+    const signalHeader = Buffer.alloc(Math.max(0, headerBytes - 256));
+    if (signalHeader.length) fs.readSync(fd, signalHeader, 0, signalHeader.length, 256);
+    const fullHeader = Buffer.concat([header, signalHeader]);
+    let sprOff = 256 + ns * 16 + ns * 80 + ns * 8 + ns * 8 + ns * 8 + ns * 8 + ns * 8 + ns * 80;
+    let sprBytes = 0;
+    for (let i = 0; i < ns; i++) {
+      sprBytes += Number(fullHeader.slice(sprOff + i * 8, sprOff + i * 8 + 8).toString("ascii").trim()) * 2;
+    }
+    const tooBig = stat.size > MAX_EDF_BYTES || nRecords * duration > MAX_EDF_SECONDS;
+    const maxRecords = tooBig ? Math.max(1, Math.ceil(MAX_EDF_SECONDS / duration)) : nRecords;
+    const bytes = Math.min(stat.size, headerBytes + Math.min(nRecords, maxRecords) * sprBytes);
+    const buf = Buffer.alloc(bytes);
+    fs.readSync(fd, buf, 0, bytes, 0);
+    const parsed = readEdf(buf, { maxSeconds: tooBig ? MAX_EDF_SECONDS : nRecords * duration + 1 });
+    if (tooBig) {
+      parsed.truncated = true;
+      parsed.truncateReason =
+        "capped " + stat.size + " byte / " + Math.round(nRecords * duration) + "s EDF to first " + MAX_EDF_SECONDS + "s to stay within safe RAM";
+    }
+    return parsed;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function median(values) {
@@ -152,121 +237,124 @@ function median(values) {
   return s[Math.floor(s.length / 2)];
 }
 
-async function run(unit, ctx) {
-  const slice = unit.slice || { file: "chb01/chb01_03.edf", caseId: "chb01", progress: "Slice 1 · chb01_03.edf" };
-  const rel = slice.file || "chb01/chb01_03.edf";
-  const caseId = slice.caseId || rel.split("/")[0];
-  const file = rel.split("/").pop();
-  ctx.progress("Downloading real dataset from PhysioNet CHB-MIT " + file, 10);
-  const summaryName = caseId + "-summary.txt";
-  const summary = await getDataset({
-    dataDir: ctx.dataDir,
-    causeId: "epilepsy",
-    fileName: summaryName,
-    url: "https://physionet.org/files/chbmit/1.0.0/" + caseId + "/" + summaryName,
-    license: "ODC-BY 1.0",
-    source: "PhysioNet CHB-MIT",
-    offline: ctx.offline,
-    fixturePath: fixture(fs.existsSync(fixture(summaryName)) ? summaryName : "chb01-summary.txt"),
-    onProgress: (msg) => ctx.progress(msg, 15),
-  });
+async function loadSliceInputs(slice, dataDir, offline, onProgress) {
+  const rel = slice.file || slice.id || "chb01/chb01_03.edf";
+  const caseId = slice.caseId || String(rel).split("/")[0];
+  const file = String(rel).split("/").pop();
+  const license = slice.license || (isChbmitSlice(slice) ? "ODC-BY 1.0" : null);
+  const source = slice.source || (isChbmitSlice(slice) ? "PhysioNet CHB-MIT" : slice.datasetId || "epilepsy");
+  if (onProgress) onProgress("Downloading real dataset from " + source + " " + file, 10);
+  let summary = null;
+  let summaryName = null;
+  let seizures = [];
+  if (isChbmitSlice(slice)) {
+    summaryName = caseId + "-summary.txt";
+    summary = await getDataset({
+      dataDir,
+      causeId: "epilepsy",
+      fileName: cacheName(slice, summaryName),
+      url: "https://physionet.org/files/chbmit/1.0.0/" + caseId + "/" + summaryName,
+      license: "ODC-BY 1.0",
+      source: "PhysioNet CHB-MIT",
+      offline,
+      fixturePath: fixture(fs.existsSync(fixture(summaryName)) ? summaryName : "chb01-summary.txt"),
+      onProgress: onProgress ? (msg) => onProgress(msg, 15) : undefined,
+    });
+    seizures = parseSummary(fs.readFileSync(summary.path, "utf8"), file.replace(/\.edf$/, ""));
+  }
   const edf = await getDataset({
-    dataDir: ctx.dataDir,
+    dataDir,
     causeId: "epilepsy",
-    fileName: file,
-    url: "https://physionet.org/files/chbmit/1.0.0/" + caseId + "/" + file,
-    expectedSha256: file === "chb01_03.edf" ? "4c4a95a9b4331aeaadadd538763eb2e735950d9aa615b85ee6246c784be8ae90" : null,
-    license: "ODC-BY 1.0",
-    source: "PhysioNet CHB-MIT",
-    offline: ctx.offline,
+    fileName: cacheName(slice, rel),
+    url: sliceUrl(slice, file, caseId),
+    expectedSha256: file === "chb01_03.edf" && isChbmitSlice(slice) ? "4c4a95a9b4331aeaadadd538763eb2e735950d9aa615b85ee6246c784be8ae90" : null,
+    license,
+    source,
+    offline,
     fixturePath: fixture(fs.existsSync(fixture(file)) ? file : "chb01_03.edf"),
-    onProgress: (msg) => ctx.progress(msg, 30),
+    onProgress: onProgress ? (msg) => onProgress(msg, 30) : undefined,
   });
+  const parsed = readEdfFile(edf.path);
+  const job = lineLengthJob(parsed, slice.sweepConfig);
+  return { slice, rel, file, summaryName, summary, edf, parsed, seizures, job, annotated: Boolean(summary) };
+}
+
+async function run(unit, ctx) {
+  const slice = unit.slice || { file: "chb01/chb01_03.edf", caseId: "chb01", datasetId: "chbmit", progress: "Slice 1 · chb01_03.edf" };
+  const prepared = await loadSliceInputs(slice, ctx.dataDir, ctx.offline, (msg, pct) => ctx.progress(msg, pct));
   ctx.progress("Running baseline line-length seizure detector", 60);
-  const parsed = readEdf(fs.readFileSync(edf.path));
-  const seizures = parseSummary(fs.readFileSync(summary.path, "utf8"), file.replace(/\.edf$/, ""));
-  const job = lineLengthJob(parsed);
-  return finishLineLengthJob(
-    { slice, rel, file, summaryName, summary, edf, parsed, seizures, job },
-    job.lineSums
-  );
+  if (prepared.parsed.truncateReason) ctx.progress(prepared.parsed.truncateReason, 55);
+  return finishLineLengthJob(prepared, prepared.job.lineSums);
 }
 
 async function prepareLineLengthJob(unit, dataDir, offline) {
-  const slice = unit.slice || { file: "chb01/chb01_03.edf", caseId: "chb01", progress: "Slice 1 · chb01_03.edf" };
-  const rel = slice.file || "chb01/chb01_03.edf";
-  const caseId = slice.caseId || rel.split("/")[0];
-  const file = rel.split("/").pop();
-  const summaryName = caseId + "-summary.txt";
-  const summary = await getDataset({
-    dataDir,
-    causeId: "epilepsy",
-    fileName: summaryName,
-    url: "https://physionet.org/files/chbmit/1.0.0/" + caseId + "/" + summaryName,
-    license: "ODC-BY 1.0",
-    source: "PhysioNet CHB-MIT",
-    offline,
-    fixturePath: fixture(fs.existsSync(fixture(summaryName)) ? summaryName : "chb01-summary.txt"),
-  });
-  const edf = await getDataset({
-    dataDir,
-    causeId: "epilepsy",
-    fileName: file,
-    url: "https://physionet.org/files/chbmit/1.0.0/" + caseId + "/" + file,
-    expectedSha256: file === "chb01_03.edf" ? "4c4a95a9b4331aeaadadd538763eb2e735950d9aa615b85ee6246c784be8ae90" : null,
-    license: "ODC-BY 1.0",
-    source: "PhysioNet CHB-MIT",
-    offline,
-    fixturePath: fixture(fs.existsSync(fixture(file)) ? file : "chb01_03.edf"),
-  });
-  const parsed = readEdf(fs.readFileSync(edf.path));
-  const seizures = parseSummary(fs.readFileSync(summary.path, "utf8"), file.replace(/\.edf$/, ""));
-  const job = lineLengthJob(parsed);
-  return { slice, rel, file, summaryName, summary, edf, parsed, seizures, job };
+  const slice = unit.slice || { file: "chb01/chb01_03.edf", caseId: "chb01", datasetId: "chbmit", progress: "Slice 1 · chb01_03.edf" };
+  return loadSliceInputs(slice, dataDir, offline);
 }
 
 function finishLineLengthJob(prepared, lineSums) {
-  const det = detect(prepared.parsed, prepared.seizures, lineSums);
+  const sweep = (prepared.slice && prepared.slice.sweepConfig) || {};
+  const det = detect(prepared.parsed, prepared.seizures, lineSums, sweep);
+  const inputs = [
+    { file: prepared.rel, url: prepared.edf.url, sha256: prepared.edf.sha256, license: prepared.slice.license || "ODC-BY 1.0" },
+  ];
+  if (prepared.summary) {
+    inputs.push({
+      file: prepared.summaryName,
+      url: prepared.summary.url,
+      sha256: prepared.summary.sha256,
+      license: "ODC-BY 1.0",
+    });
+  }
   return finalize({
     workload: "chbmit-seizure-detect-v1",
     researchCause: "epilepsy",
     detector: {
       name: "Baseline line-length seizure detector",
-      windowSec: 4,
-      stepSec: 2,
+      windowSec: prepared.job.plan.windowSec || 4,
+      stepSec: prepared.job.plan.stepSec || 2,
       baselineSec: 300,
       gapSec: 30,
-      thresholdMilli: 2500,
+      thresholdMilli: Math.round((prepared.job.plan.thresholdMultiplier || 2.5) * 1000),
       mergeGapSec: 10,
       shader: "epilepsy-line-length",
     },
     slice: prepared.slice.progress || prepared.file,
-    inputs: [
-      { file: prepared.rel, url: prepared.edf.url, sha256: prepared.edf.sha256, license: "ODC-BY 1.0" },
-      { file: prepared.summaryName, url: prepared.summary.url, sha256: prepared.summary.sha256, license: "ODC-BY 1.0" },
-    ],
+    inputs,
     files: [
       {
         file: prepared.rel,
         inputSha256: prepared.edf.sha256,
         durationSec: Math.round(prepared.parsed.durationSec),
         channelsUsed: det.channelsUsed,
+        annotated: Boolean(prepared.annotated),
         annotatedSeizures: prepared.seizures,
         detectedEvents: det.detectedEvents,
         eventHits: det.eventHits,
         falseEvents: det.falseEvents,
         windowCounts: det.windowCounts,
+        truncateReason: prepared.parsed.truncateReason || null,
       },
     ],
     summary:
-      det.eventHits +
-      "/" +
-      prepared.seizures.length +
-      " seizures detected (spec " +
+      (prepared.annotated
+        ? det.eventHits + "/" + prepared.seizures.length + " seizures detected"
+        : det.detectedEvents.length + " line-length candidate events") +
+      " (spec " +
       det.specificity.toFixed(3) +
       ")",
     inputLabel: (prepared.slice.progress ? prepared.slice.progress + " · " : "") + prepared.file,
   });
 }
 
-module.exports = { run, readEdf, parseSummary, detect, lineLengthJob, prepareLineLengthJob, finishLineLengthJob };
+module.exports = {
+  run,
+  readEdf,
+  readEdfFile,
+  parseSummary,
+  detect,
+  lineLengthJob,
+  prepareLineLengthJob,
+  finishLineLengthJob,
+  isChbmitSlice,
+};

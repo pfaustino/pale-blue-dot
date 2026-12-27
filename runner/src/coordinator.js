@@ -411,34 +411,66 @@ class Coordinator {
     return changed;
   }
 
+  catalogLib() {
+    const projectLib = this.projectDir && path.join(this.projectDir, "lib", "remote-catalog.js");
+    if (projectLib && fs.existsSync(projectLib)) return require(projectLib);
+    const repoLib = path.join(__dirname, "..", "..", "boinc-server", "lib", "remote-catalog.js");
+    if (fs.existsSync(repoLib)) return require(repoLib);
+    return null;
+  }
+
+  async fetchCatalogText(url) {
+    const { fetchBuffer } = require("./datasets");
+    return (await fetchBuffer(url)).toString("utf8");
+  }
+
   async loadCauseRecords(causeId, records) {
-    const fallback = path.join(__dirname, "..", "fixtures", records.fixture || "");
+    const specs = Array.isArray(records) ? records : [records];
+    const first = specs[0] || {};
+    const fallback = path.join(__dirname, "..", "fixtures", first.fixture || "");
     try {
       const got = await getDataset({
         dataDir: this.dataDir,
         causeId,
-        fileName: records.fileName,
-        url: records.url,
-        license: records.license,
-        source: records.source,
+        fileName: first.fileName || path.basename(first.fixture || first.url || "RECORDS"),
+        url: first.url,
+        license: first.license,
+        source: first.source,
         offline: process.env.PBD_OFFLINE === "1",
         fixturePath: fallback,
       });
       return fs.readFileSync(got.path, "utf8");
     } catch {
-      return fs.readFileSync(fallback, "utf8");
+      return fs.existsSync(fallback) ? fs.readFileSync(fallback, "utf8") : "";
     }
+  }
+
+  async loadRemoteSlices(causeId, tier, records) {
+    const lib = this.catalogLib();
+    if (!lib) throw new Error("remote catalog loader is missing from the BOINC workload bundle");
+    return lib.loadRemoteCatalog(records, (url) => this.fetchCatalogText(url), { tier });
   }
 
   async expandCause(causeId) {
     const cause = causeId || this.researchCause;
     const tier = Number(this.causeTiers[cause] || 1);
     if (tier >= maxTier(cause)) return false;
-    let recordsText = "";
-    const records = recordsSpec(cause);
-    if (records) recordsText = await this.loadCauseRecords(cause, records);
     const nextTier = tier + 1;
-    const slices = expansionSlices(cause, nextTier, recordsText);
+    const records = recordsSpec(cause, nextTier);
+    let slices = [];
+    if (process.env.PBD_OFFLINE === "1") {
+      let recordsText = "";
+      if (records && !Array.isArray(records) && records.kind === "physionet-records") {
+        recordsText = await this.loadCauseRecords(cause, records);
+      } else if (records && records.fixture) {
+        recordsText = await this.loadCauseRecords(cause, records);
+      }
+      slices = expansionSlices(cause, nextTier, recordsText);
+    } else if (records) {
+      slices = await this.loadRemoteSlices(cause, nextTier, records);
+    } else {
+      slices = expansionSlices(cause, nextTier, "");
+    }
     if (!slices.length) return false;
     this.causeTiers[cause] = nextTier;
     this.expandedSlices[cause] = slices;
@@ -481,9 +513,12 @@ class Coordinator {
       return Boolean(this.nextAssignment());
     }
     if (!this.tierReadyToAdvance(this.researchCause)) return false;
-    if (await this.expandCause(this.researchCause)) {
-      this.queueUnits(1);
-      return Boolean(this.nextAssignment());
+    if (Number(this.causeTiers[this.researchCause] || 1) < maxTier(this.researchCause)) {
+      if (await this.expandCause(this.researchCause)) {
+        this.queueUnits(1);
+        return Boolean(this.nextAssignment());
+      }
+      return false;
     }
     const causes = require("./project").rolloverOrder();
     const start = Math.max(0, causes.indexOf(this.researchCause));

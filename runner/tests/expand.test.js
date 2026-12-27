@@ -94,12 +94,8 @@ describe("catalog expansion and rollover", () => {
     const coordinator = makeCoordinator({ PBD_OFFLINE: "1", PBD_RESEARCH_CAUSE: "epilepsy" });
     coordinator.researchCause = "epilepsy";
     coordinator.continuous = true;
-    coordinator.causeTiers.epilepsy = 2;
-    coordinator.expandedSlices.epilepsy = expansionSlices(
-      "epilepsy",
-      2,
-      "chb01/chb01_03.edf\nchb01/chb01_04.edf\n"
-    );
+    coordinator.causeTiers.epilepsy = 8;
+    coordinator.expandedSlices.epilepsy = expansionSlices("epilepsy", 8, "");
     coordinator.units = coordinator.expandedSlices.epilepsy.map((slice, index) => {
       const unitId = "wu-" + String(index + 1).padStart(4, "0");
       fs.mkdirSync(path.join(coordinator.dataDir, "results"), { recursive: true });
@@ -116,6 +112,37 @@ describe("catalog expansion and rollover", () => {
     assert.equal(advanced, true);
     assert.notEqual(coordinator.researchCause, "epilepsy");
     assert.ok(coordinator.ledger.entries.some((entry) => entry.type === "cause_auto_advanced"));
+  });
+
+  it("stays on epilepsy through tiers 1 to 8 before rolling over", async () => {
+    process.env.PBD_OFFLINE = "1";
+    const coordinator = makeCoordinator({ PBD_OFFLINE: "1", PBD_RESEARCH_CAUSE: "epilepsy" });
+    coordinator.researchCause = "epilepsy";
+    coordinator.continuous = true;
+    const { maxTier } = require("../src/catalog");
+    assert.equal(maxTier("epilepsy"), 8);
+    for (let tier = 1; tier <= 8; tier++) {
+      const slices = coordinator.activeSlices("epilepsy");
+      coordinator.units = slices.map((slice, index) => {
+        const unitId = "wu-t" + tier + "-" + index;
+        fs.mkdirSync(path.join(coordinator.dataDir, "results"), { recursive: true });
+        fs.writeFileSync(path.join(coordinator.dataDir, "results", unitId + ".json"), JSON.stringify({ ok: true, slice: slice.id }));
+        return { unitId, researchCause: "epilepsy", status: "verified", slice, sha256: "hash-" + tier + "-" + index };
+      });
+      coordinator.causeCursors.epilepsy = slices.length;
+      coordinator.catalogComplete.epilepsy = true;
+      const advanced = await coordinator.advanceContinuous();
+      if (tier < 8) {
+        assert.equal(coordinator.researchCause, "epilepsy");
+        assert.equal(advanced, true);
+        assert.equal(coordinator.causeTiers.epilepsy, tier + 1);
+        assert.equal(coordinator.ledger.entries.some((entry) => entry.type === "cause_auto_advanced"), false);
+      } else {
+        assert.equal(advanced, true);
+        assert.notEqual(coordinator.researchCause, "epilepsy");
+        assert.ok(coordinator.ledger.entries.some((entry) => entry.type === "cause_auto_advanced"));
+      }
+    }
   });
 
   it("does not complete or roll over a catalog when slices are unverified", async () => {
@@ -179,38 +206,10 @@ describe("catalog expansion and rollover", () => {
     const expanded = await coordinator.advanceContinuous();
     assert.equal(expanded, true);
     assert.equal(coordinator.causeTiers.epilepsy, 2);
-    assert.equal(coordinator.verifiedCount("epilepsy"), 1);
+    assert.equal(coordinator.researchCause, "epilepsy");
     assert.equal(coordinator.status().catalogComplete.epilepsy, false);
     assert.doesNotMatch(coordinator.status().catalogProgress, /Catalog complete/);
     assert.ok(coordinator.nextSlicePeek("epilepsy") || coordinator.units.some((unit) => unit.status === "queued" || unit.status === "assigned"));
-
-    const tier2 = coordinator.activeSlices("epilepsy");
-    coordinator.units = coordinator.units.filter((unit) => unit.status === "verified" || unit.status === "quarantined");
-    for (const slice of tier2) {
-      if (coordinator.units.some((unit) => unit.slice && unit.slice.id === slice.id)) continue;
-      const unitId = "wu-t2-" + slice.index;
-      if (slice.id === tier1[0].id) {
-        fs.writeFileSync(path.join(coordinator.dataDir, "results", unitId + ".json"), JSON.stringify({ ok: true, slice: slice.id }));
-        coordinator.units.push({ unitId, researchCause: "epilepsy", status: "verified", slice, sha256: "hash-t2" });
-      } else {
-        coordinator.units.push({
-          unitId,
-          researchCause: "epilepsy",
-          status: "quarantined",
-          retryCount: 2,
-          slice,
-        });
-      }
-    }
-    coordinator.causeCursors.epilepsy = tier2.length;
-    assert.equal(coordinator.verifiedCount("epilepsy"), 1);
-    assert.equal(coordinator.tierExhausted("epilepsy"), true);
-    assert.equal(coordinator.queueDrained(), false);
-    const rolled = await coordinator.advanceContinuous();
-    assert.equal(rolled, true);
-    assert.notEqual(coordinator.researchCause, "epilepsy");
-    assert.equal(coordinator.verifiedCount("epilepsy"), 1);
-    assert.equal(coordinator.status().catalogComplete.epilepsy, false);
-    assert.ok(coordinator.ledger.entries.some((entry) => entry.type === "cause_auto_advanced"));
+    assert.equal(coordinator.ledger.entries.some((entry) => entry.type === "cause_auto_advanced"), false);
   });
 });

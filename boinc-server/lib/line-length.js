@@ -10,22 +10,58 @@ function quantizeSample(value) {
   return Math.round(Number(value) * 1000);
 }
 
-function selectChannels(edf) {
-  const used = [];
-  for (const label of CHANNELS) {
-    const channel = edf.channels.find((item) => item.label.replace(/\s+/g, "").toUpperCase() === label);
-    if (channel) used.push(channel);
-  }
-  return used.length ? used : edf.channels;
+const NON_EEG = /EDF ANNOTATIONS|ECG|EKG|EMG|EOG|MOV|ACC|GYR|TRIG|MARKER|STATUS|RESP|SPO2|\bHR\b|TEMP|PHOTIC/i;
+
+function channelRate(edf, channel) {
+  if (channel && channel.srate) return channel.srate;
+  if (edf && edf.duration && channel && channel.samplesPerRecord) return channel.samplesPerRecord / edf.duration;
+  return (edf && edf.srate) || 256;
 }
 
-function windowPlan(edf, channels) {
-  const srate = edf.srate || 256;
-  const window = Math.max(2, Math.round(4 * srate));
-  const step = Math.max(1, Math.round(2 * srate));
+function isEegChannel(channel) {
+  const label = String((channel && channel.label) || "").replace(/\s+/g, " ").trim();
+  if (!label) return false;
+  return !NON_EEG.test(label);
+}
+
+function selectChannels(edf) {
+  const preferred = [];
+  for (const label of CHANNELS) {
+    const channel = (edf.channels || []).find((item) => item.label.replace(/\s+/g, "").toUpperCase() === label);
+    if (channel && isEegChannel(channel)) preferred.push(channel);
+  }
+  const pool = preferred.length ? preferred : (edf.channels || []).filter(isEegChannel);
+  if (!pool.length) return [];
+  const rates = pool.map((channel) => channelRate(edf, channel));
+  const counts = new Map();
+  for (const rate of rates) counts.set(rate, (counts.get(rate) || 0) + 1);
+  let primary = rates[0];
+  for (const [rate, count] of counts) {
+    if (count > (counts.get(primary) || 0)) primary = rate;
+  }
+  return pool.filter((channel) => channelRate(edf, channel) === primary);
+}
+
+function windowPlan(edf, channels, sweep) {
+  const cfg = sweep || {};
+  const srate = (channels[0] && channelRate(edf, channels[0])) || edf.srate || 256;
+  const windowSec = Number(cfg.windowSec) > 0 ? Number(cfg.windowSec) : 4;
+  const stepSec = Number(cfg.stepSec) > 0 ? Number(cfg.stepSec) : 2;
+  const window = Math.max(2, Math.round(windowSec * srate));
+  const step = Math.max(1, Math.round(stepSec * srate));
   const samples = channels[0] ? channels[0].samples.length : 0;
   const windows = samples >= window ? Math.floor((samples - window) / step) + 1 : 0;
-  return { srate, window, step, samples, windows, channels: channels.length };
+  return {
+    srate,
+    window,
+    step,
+    samples,
+    windows,
+    channels: channels.length,
+    windowSec,
+    stepSec,
+    thresholdMultiplier: Number(cfg.thresholdMultiplier) > 0 ? Number(cfg.thresholdMultiplier) : 2.5,
+  };
 }
 
 function packEeg(channels) {
@@ -166,7 +202,9 @@ function windowLineLengths(lineSums, plan) {
 
 module.exports = {
   CHANNELS,
+  NON_EEG,
   quantizeSample,
+  isEegChannel,
   selectChannels,
   windowPlan,
   packEeg,

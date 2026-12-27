@@ -100,22 +100,24 @@ function buildProject() {
   const catalogs = {};
   for (const cause of RESEARCH_CAUSES) {
     const liveRecords = cause.records ? recordsText : "";
-    catalogs[cause.id] = {
-      maxTier: catalog.maxTier(cause.id),
-      tiers: {
-        1: {
-          label: withOffline(false, () => catalog.tierLabel(cause.id, 1)),
-          slices: withOffline(false, () => catalog.slicesFor(cause.id)),
-          offlineSlices: withOffline(true, () => catalog.slicesFor(cause.id)),
-        },
-        2: {
-          label: withOffline(false, () => catalog.tierLabel(cause.id, 2)),
-          slices: withOffline(false, () => catalog.expansionSlices(cause.id, 2, liveRecords)),
-          offlineSlices: withOffline(true, () => catalog.expansionSlices(cause.id, 2, "")),
-          records: cause.records || null,
-        },
+    const maxTier = catalog.maxTier(cause.id);
+    const tiers = {
+      1: {
+        label: withOffline(false, () => catalog.tierLabel(cause.id, 1)),
+        slices: withOffline(false, () => catalog.slicesFor(cause.id)),
+        offlineSlices: withOffline(true, () => catalog.slicesFor(cause.id)),
       },
     };
+    for (let tier = 2; tier <= maxTier; tier++) {
+      const records = catalog.recordsSpec(cause.id, tier) || (tier === 2 ? cause.records || null : null);
+      tiers[tier] = {
+        label: withOffline(false, () => catalog.tierLabel(cause.id, tier)),
+        slices: withOffline(false, () => catalog.expansionSlices(cause.id, tier, liveRecords)),
+        offlineSlices: withOffline(true, () => catalog.expansionSlices(cause.id, tier, "")),
+        records,
+      };
+    }
+    catalogs[cause.id] = { maxTier, tiers };
   }
   const shaders = fs.readdirSync(path.join(ROOT, "shaders")).filter((name) => name.endsWith(".wgsl")).sort().map((name) => {
     const bytes = fs.readFileSync(path.join(ROOT, "shaders", name));

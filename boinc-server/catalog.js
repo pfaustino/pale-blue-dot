@@ -524,10 +524,140 @@ function sliceAt(causeId, index) {
   return slicesFor(causeId)[index] || null;
 }
 
+const EPILEPSY_TIER_LABELS = {
+  1: "Tier 1 · Seizure-annotated CHB-MIT (141 recordings)",
+  2: "Tier 2 · Full CHB-MIT (686 recordings)",
+  3: "Tier 3 · OpenNeuro ds005873 SeizeIT2 wearable EEG",
+  4: "Tier 4 · OpenNeuro ds007095 RNS epilepsy iEEG",
+  5: "Tier 5 · NEMAR nm000454 Penn 3T-7T epilepsy iEEG",
+  6: "Tier 6 · Helsinki neonatal seizures and Siena scalp EEG",
+  7: "Tier 7 · Additional CC0/CC-BY OpenNeuro and NEMAR epilepsy corpora",
+  8: "Tier 8 · 32-configuration line-length parameter sweep",
+};
+
+function epilepsyRecords(tier) {
+  const n = Number(tier) || 1;
+  if (n === 2) {
+    return {
+      kind: "physionet-records",
+      datasetId: "chbmit",
+      url: "https://physionet.org/files/chbmit/1.0.0/RECORDS",
+      baseUrl: "https://physionet.org/files/chbmit/1.0.0",
+      filterSuffix: ".edf",
+      license: "ODC-BY 1.0",
+      source: "PhysioNet CHB-MIT",
+      idPrefix: false,
+      fixture: "epilepsy/RECORDS",
+    };
+  }
+  if (n === 3) {
+    return {
+      kind: "openneuro-s3",
+      datasetId: "ds005873",
+      prefix: "ds005873/",
+      url: "https://s3.amazonaws.com/openneuro.org/?list-type=2&prefix=ds005873/",
+      baseUrl: "https://s3.amazonaws.com/openneuro.org",
+      filterRegex: "_eeg\\.edf$",
+      license: "CC0",
+      source: "OpenNeuro ds005873",
+      fixture: "epilepsy/s3-ds005873.xml",
+    };
+  }
+  if (n === 4) {
+    return {
+      kind: "openneuro-s3",
+      datasetId: "ds007095",
+      prefix: "ds007095/",
+      url: "https://s3.amazonaws.com/openneuro.org/?list-type=2&prefix=ds007095/",
+      baseUrl: "https://s3.amazonaws.com/openneuro.org",
+      filterRegex: "_ieeg\\.edf$",
+      license: "CC0",
+      source: "OpenNeuro ds007095",
+      fixture: "epilepsy/s3-ds007095.xml",
+    };
+  }
+  if (n === 5) {
+    return {
+      kind: "nemar-manifest",
+      datasetId: "nm000454",
+      url: "https://data.nemar.org/nm000454/v1.0.2/manifest.json",
+      filterRegex: "_(eeg|ieeg)\\.edf$",
+      license: "CC BY 4.0",
+      source: "NEMAR nm000454",
+      fixture: "epilepsy/nemar-nm000454.json",
+    };
+  }
+  if (n === 6) {
+    return [
+      {
+        kind: "nemar-manifest",
+        datasetId: "nm001121",
+        url: "https://data.nemar.org/nm001121/v1.0.1/manifest.json",
+        filterRegex: "_(eeg|ieeg)\\.edf$",
+        license: "CC BY 4.0",
+        source: "NEMAR nm001121",
+        fixture: "epilepsy/nemar-nm001121.json",
+      },
+      {
+        kind: "physionet-records",
+        datasetId: "siena",
+        url: "https://physionet.org/files/siena-scalp-eeg/1.0.0/RECORDS",
+        baseUrl: "https://physionet.org/files/siena-scalp-eeg/1.0.0",
+        filterSuffix: ".edf",
+        license: "CC BY 4.0",
+        source: "PhysioNet Siena Scalp EEG",
+        fixture: "epilepsy/SIENA-RECORDS",
+      },
+    ];
+  }
+  if (n === 7) {
+    const openneuro = [
+      ["ds004100", "_ieeg\\.edf$"],
+      ["ds004752", "_eeg\\.edf$"],
+      ["ds003876", "_ieeg\\.edf$"],
+      ["ds005398", "_ieeg\\.edf$"],
+      ["ds003555", "_eeg\\.edf$"],
+      ["ds004944", "_ieeg\\.edf$"],
+    ].map(([datasetId, filterRegex]) => ({
+      kind: "openneuro-s3",
+      datasetId,
+      prefix: datasetId + "/",
+      url: "https://s3.amazonaws.com/openneuro.org/?list-type=2&prefix=" + datasetId + "/",
+      baseUrl: "https://s3.amazonaws.com/openneuro.org",
+      filterRegex,
+      license: "CC0",
+      source: "OpenNeuro " + datasetId,
+      fixture: "epilepsy/s3-" + datasetId + ".xml",
+    }));
+    const nemar = ["nm000402", "nm000373"].map((datasetId) => ({
+      kind: "nemar-manifest",
+      datasetId,
+      url: "https://data.nemar.org/" + datasetId + "/v1.0.0/manifest.json",
+      filterRegex: "_(eeg|ieeg)\\.edf$",
+      license: "CC BY 4.0",
+      source: "NEMAR " + datasetId,
+      fixture: "epilepsy/nemar-" + datasetId + ".json",
+    }));
+    return openneuro.concat(nemar);
+  }
+  if (n === 8) {
+    return {
+      kind: "parameter-sweep",
+      windows: [2, 4, 8, 16],
+      stepRatios: [0.5, 1.0],
+      thresholds: [2.0, 2.5, 3.0, 3.5],
+      sources: [epilepsyRecords(2), epilepsyRecords(3), epilepsyRecords(4), epilepsyRecords(5), epilepsyRecords(6)],
+      license: "mixed",
+      source: "CHB-MIT + SeizeIT2 + RNS + Penn + Helsinki + Siena",
+    };
+  }
+  return null;
+}
+
 function tierLabel(causeId, tier) {
   const n = Number(tier) || 1;
   if (causeId === "epilepsy") {
-    return n >= 2 ? "Tier 2 · Full CHB-MIT (686 recordings)" : "Tier 1 · Seizure-annotated CHB-MIT (141 recordings)";
+    return EPILEPSY_TIER_LABELS[n] || "Tier " + n;
   }
   if (causeId === "lung-cancer") return n >= 2 ? "Tier 2 · Deeper ChEMBL_37 EGFR compounds" : "Tier 1 · First ChEMBL EGFR ligands";
   if (causeId === "parkinsons") return n >= 2 ? "Tier 2 · Remaining gaitpdb recordings" : "Tier 1 · Primary gait recordings";
@@ -543,10 +673,106 @@ function expansionSlices(causeId, tier, recordsText) {
   const n = Number(tier) || 1;
   if (n <= 1) return slicesFor(causeId);
   if (causeId === "epilepsy") {
-    const text = recordsText || "";
-    const files = text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.endsWith(".edf"));
-    const list = files.length ? files : off ? ["chb01/chb01_03.edf", "chb01/chb01_04.edf", "chb01/chb01_01.edf", "chb01/chb01_02.edf"] : [];
-    return list.map((file, index) => slice(index, list.length, file, file.split("/").pop(), { file, caseId: file.split("/")[0], tier: 2 }));
+    if (n === 2) {
+      const text = recordsText || "";
+      const files = text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line.endsWith(".edf"));
+      const list = files.length ? files : off ? ["chb01/chb01_03.edf", "chb01/chb01_04.edf", "chb01/chb01_01.edf", "chb01/chb01_02.edf"] : [];
+      return list.map((file, index) =>
+        slice(index, list.length, file, file.split("/").pop(), {
+          file,
+          caseId: file.split("/")[0],
+          tier: 2,
+          datasetId: "chbmit",
+          license: "ODC-BY 1.0",
+          source: "PhysioNet CHB-MIT",
+          url: "https://physionet.org/files/chbmit/1.0.0/" + file,
+        })
+      );
+    }
+    const offline = {
+      3: [
+        slice(0, 2, "ds005873/sub-001_eeg.edf", "sub-001_eeg.edf", {
+          file: "sub-001_eeg.edf",
+          datasetId: "ds005873",
+          license: "CC0",
+          source: "OpenNeuro ds005873",
+          tier: 3,
+        }),
+        slice(1, 2, "ds005873/sub-002_eeg.edf", "sub-002_eeg.edf", {
+          file: "sub-002_eeg.edf",
+          datasetId: "ds005873",
+          license: "CC0",
+          source: "OpenNeuro ds005873",
+          tier: 3,
+        }),
+      ],
+      4: [
+        slice(0, 1, "ds007095/sub-01_ieeg.edf", "sub-01_ieeg.edf", {
+          file: "sub-01_ieeg.edf",
+          datasetId: "ds007095",
+          license: "CC0",
+          source: "OpenNeuro ds007095",
+          tier: 4,
+        }),
+      ],
+      5: [
+        slice(0, 1, "nm000454/sub-PID02_ieeg.edf", "sub-PID02_ieeg.edf", {
+          file: "sub-PID02_ieeg.edf",
+          datasetId: "nm000454",
+          license: "CC BY 4.0",
+          source: "NEMAR nm000454",
+          tier: 5,
+        }),
+      ],
+      6: [
+        slice(0, 2, "nm001121/sub-01_eeg.edf", "sub-01_eeg.edf", {
+          file: "sub-01_eeg.edf",
+          datasetId: "nm001121",
+          license: "CC BY 4.0",
+          source: "NEMAR nm001121",
+          tier: 6,
+        }),
+        slice(1, 2, "siena/PN00-1.edf", "PN00-1.edf", {
+          file: "PN00/PN00-1.edf",
+          datasetId: "siena",
+          license: "CC BY 4.0",
+          source: "PhysioNet Siena Scalp EEG",
+          tier: 6,
+        }),
+      ],
+      7: [
+        slice(0, 1, "ds004100/sub-HUP060_ieeg.edf", "sub-HUP060_ieeg.edf", {
+          file: "sub-HUP060_ieeg.edf",
+          datasetId: "ds004100",
+          license: "CC0",
+          source: "OpenNeuro ds004100",
+          tier: 7,
+        }),
+      ],
+    };
+    if (n === 8) {
+      const bases = expansionSlices("epilepsy", 2, recordsText).slice(0, off ? 2 : 2);
+      const configs = [
+        { windowSec: 2, stepSec: 1, stepRatio: 0.5, thresholdMultiplier: 2.0 },
+        { windowSec: 4, stepSec: 2, stepRatio: 0.5, thresholdMultiplier: 2.5 },
+      ];
+      const out = [];
+      for (const base of bases) {
+        for (const sweepConfig of configs) {
+          out.push(
+            slice(out.length, 0, "sweep:" + base.id + ":w" + sweepConfig.windowSec, base.label, {
+              ...base,
+              id: "sweep:" + base.id + ":w" + sweepConfig.windowSec + ":t" + sweepConfig.thresholdMultiplier,
+              sweepConfig,
+              tier: 8,
+            })
+          );
+        }
+      }
+      return out.map((item, index) => ({ ...item, index, total: out.length, progress: "Slice " + (index + 1) + " of " + out.length + " · " + item.label }));
+    }
+    if (off) return offline[n] || [];
+    return [];
   }
   if (causeId === "parkinsons") {
     const files = off ? ["GaCo01_01.txt", "GaPt03_01.txt", "GaCo02_01.txt", "GaPt04_01.txt", "GaCo02_02.txt", "GaCo03_02.txt"] : GAIT_FILES;
@@ -592,7 +818,12 @@ function expansionSlices(causeId, tier, recordsText) {
 }
 
 function maxTier(causeId) {
-  return 2;
+  return causeId === "epilepsy" ? 8 : 2;
 }
 
-module.exports = { slicesFor, catalogSize, sliceAt, expansionSlices, tierLabel, maxTier, EPILEPSY_FILES };
+function recordsSpec(causeId, tier) {
+  if (causeId === "epilepsy") return epilepsyRecords(tier);
+  return null;
+}
+
+module.exports = { slicesFor, catalogSize, sliceAt, expansionSlices, tierLabel, maxTier, recordsSpec, EPILEPSY_FILES };
