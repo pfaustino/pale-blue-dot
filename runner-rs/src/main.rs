@@ -49,13 +49,11 @@ async fn main() -> anyhow::Result<()> {
             };
             let coordinator = Coordinator::new(data_dir.clone())?;
             let tick = coordinator.clone();
-            tokio::spawn(async move {
-                loop {
-                    if let Err(err) = tick.tick() {
-                        eprintln!("tick error: {err}");
-                    }
-                    tokio::time::sleep(Duration::from_millis(250)).await;
+            std::thread::spawn(move || loop {
+                if let Err(err) = tick.tick() {
+                    eprintln!("tick error: {err}");
                 }
+                std::thread::sleep(Duration::from_millis(250));
             });
             println!("Pale Blue Dot Runner (Rust)");
             println!("{}", gpu_summary_line());

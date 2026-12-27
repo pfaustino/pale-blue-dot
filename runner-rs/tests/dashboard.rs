@@ -34,7 +34,13 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     let base = format!("http://127.0.0.1:{port}");
     let mut ready = false;
     for _ in 0..40 {
-        if client.get(format!("{base}/api/status")).send().await.map(|r| r.status().is_success()).unwrap_or(false) {
+        if client
+            .get(format!("{base}/api/status"))
+            .send()
+            .await
+            .map(|r| r.status().is_success())
+            .unwrap_or(false)
+        {
             ready = true;
             break;
         }
@@ -42,20 +48,40 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     }
     assert!(ready, "dashboard server did not start");
 
-    let html = client.get(format!("{base}/")).send().await.unwrap().text().await.unwrap();
+    let html = client
+        .get(format!("{base}/"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert!(html.contains("Pale Blue Dot Runner"));
     assert!(html.contains("Volunteer Open-Science Pilot — No Real Payouts Yet"));
     assert!(html.contains("/app.js"));
     assert!(html.contains("id=\"researchBanner\""));
     assert!(html.contains("id=\"gpuReadout\""));
     assert!(html.contains("id=\"progressDash\""));
+    assert!(html.contains("id=\"coordinator\""));
 
-    let css = client.get(format!("{base}/styles.css")).send().await.unwrap();
+    let css = client
+        .get(format!("{base}/styles.css"))
+        .send()
+        .await
+        .unwrap();
     assert!(css.status().is_success());
-    let app_js = client.get(format!("{base}/app.js")).send().await.unwrap().text().await.unwrap();
+    let app_js = client
+        .get(format!("{base}/app.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
     assert!(app_js.contains("/api/status"));
     assert!(app_js.contains("/api/research-cause"));
     assert!(app_js.contains("Phase 1 Simulated Credits"));
+    assert!(app_js.contains("coordinatorStatus"));
 
     let status: Value = client
         .get(format!("{base}/api/status"))
@@ -76,6 +102,8 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         "balances",
         "researchCause",
         "researchCauses",
+        "coordinatorStatus",
+        "verificationStatus",
         "catalogs",
         "catalogProgress",
         "units",

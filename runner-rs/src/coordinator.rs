@@ -8,6 +8,7 @@ use crate::kernels;
 use crate::ledger::Ledger;
 use crate::paths::{offline, resolve_data_dir};
 use crate::project::{self, cause_by_id, default_cause_id, normalize_cause, rollover_order};
+use crate::remote::{coordinator_base, LeaseGuard, RemoteClient, RemoteError};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -43,6 +44,13 @@ struct Inner {
     boinc_error: Option<String>,
     active: Option<Value>,
     hardware: Value,
+    remote: Option<RemoteClient>,
+    coordinator_url: Option<String>,
+    coordinator_connected: bool,
+    coordinator_status: String,
+    verification_status: String,
+    registered_cause: Option<String>,
+    allow_cause_switch: bool,
 }
 
 impl Coordinator {
@@ -68,6 +76,14 @@ impl Coordinator {
             boinc_error: None,
             active: None,
             hardware: hardware_profile(),
+            remote: None,
+            coordinator_url: None,
+            coordinator_connected: false,
+            coordinator_status: "Looking for a coordinator.".into(),
+            verification_status:
+                "Results are checked on this machine until a coordinator is configured.".into(),
+            registered_cause: None,
+            allow_cause_switch: false,
         };
         inner.load_state();
         if inner.ledger.entries.is_empty() {
@@ -92,6 +108,8 @@ impl Coordinator {
     pub fn set_research_cause(&self, cause_id: &str) -> Result<Value> {
         let mut inner = self.inner.lock().unwrap();
         inner.research_cause = normalize_cause(cause_id);
+        inner.allow_cause_switch = true;
+        inner.registered_cause = None;
         inner.save()?;
         let cause = cause_by_id(&inner.research_cause);
         let research_cause = inner.research_cause.clone();
@@ -126,7 +144,9 @@ impl Coordinator {
         let mut inner = self.inner.lock().unwrap();
         inner.continuous = enabled;
         inner.save()?;
-        inner.ledger.append("continuous_updated", json!({"continuous": enabled}))?;
+        inner
+            .ledger
+            .append("continuous_updated", json!({"continuous": enabled}))?;
         Ok(inner.status())
     }
 
@@ -163,7 +183,9 @@ impl Coordinator {
             .data_dir
             .join("results")
             .join(format!("{unit_id}.json"));
-        fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok())
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
     }
 
     pub fn read_shader_source(&self, id: &str) -> Option<String> {
@@ -182,12 +204,17 @@ impl Coordinator {
                 inner.project_dir = Some(ready.project_dir);
                 inner.boinc_waiting = false;
                 inner.boinc_error = None;
+                if ready.source.contains("coordinator-unavailable") {
+                    inner.coordinator_status =
+                        "The coordinator is temporarily unavailable, possibly during a deploy. Cached workloads are still loaded.".into();
+                }
                 if inner.research_cause.is_empty() {
                     inner.research_cause = normalize_cause(&default_cause_id());
                 } else {
                     inner.research_cause = normalize_cause(&inner.research_cause);
                 }
-                if inner.units.is_empty() {
+                inner.sync_remote()?;
+                if inner.remote.is_none() && inner.units.is_empty() {
                     let count = std::env::var("PBD_QUEUE")
                         .ok()
                         .and_then(|s| s.parse().ok())
@@ -198,27 +225,374 @@ impl Coordinator {
             Err(err) => {
                 inner.boinc_waiting = true;
                 inner.boinc_error = Some(err.to_string());
+                inner.coordinator_connected = false;
+                if coordinator_base().is_some() {
+                    inner.coordinator_status =
+                        "The coordinator is temporarily unavailable, possibly during a deploy. The runner will keep retrying.".into();
+                    inner.verification_status =
+                        "Cross-checking is paused until the coordinator is reachable again.".into();
+                }
                 inner.push_log(&format!("{WAITING}: {err}"));
                 return Ok(());
             }
         }
-        if inner.next_assignment().is_none() && inner.continuous {
+        if inner.remote.is_some() {
+            inner.poll_remote_quorum()?;
+            if inner.next_assignment().is_none() {
+                inner.lease_remote_unit()?;
+            }
+        } else if inner.next_assignment().is_none() && inner.continuous {
             inner.advance_continuous()?;
         }
         let Some((index, role)) = inner.next_assignment() else {
             return Ok(());
         };
-        inner.execute(index, &role)?;
+        let job = inner.begin_execute(index, &role)?;
+        drop(inner);
+        let computed = Self::run_assigned_job(&job);
+        let mut inner = self.inner.lock().unwrap();
+        inner.finish_execute(index, &role, job, computed)?;
         Ok(())
+    }
+
+    fn run_assigned_job(job: &AssignedJob) -> Result<Value> {
+        let prepared = prepare_job(&job.cause, &job.unit, &job.data_dir)?;
+        let output_vals = if job.use_gpu {
+            let project_dir = job
+                .project_dir
+                .clone()
+                .ok_or_else(|| anyhow!("project dir missing"))?;
+            let (source, _) = read_shader(&project_dir, &prepared.shader_id)?;
+            let mut gpu = global_gpu();
+            let gpu = gpu.as_mut().ok_or_else(|| anyhow!("GPU missing"))?;
+            let bytes = gpu.run(
+                &prepared.shader_id,
+                &source,
+                &bytes_from_i32(&prepared.input),
+                prepared.output_length * 4,
+                [prepared.workgroup_count, 1, 1],
+                Some(&params_bytes(&prepared.params)),
+                Some(&prepared.resident_key),
+            )?;
+            i32_from_bytes(&bytes)
+        } else {
+            kernels::run_kernel(&prepared.shader_id, &prepared.input, &prepared.params)?
+        };
+        if output_vals.len() != prepared.output_length {
+            return Err(anyhow!("kernel output size mismatch"));
+        }
+        finish_job(&job.cause, &prepared.prepared, &output_vals)
     }
 }
 
 impl Inner {
+    fn sync_remote(&mut self) -> Result<()> {
+        let Some(url) = coordinator_base() else {
+            self.remote = None;
+            self.coordinator_url = None;
+            self.coordinator_connected = false;
+            self.coordinator_status =
+                "No coordinator is configured. Workloads load from the pilot-latest GitHub release.".into();
+            self.verification_status =
+                "This machine computes each unit and checks the same result a second time locally."
+                    .into();
+            return Ok(());
+        };
+        self.coordinator_url = Some(url.clone());
+        if self.remote.as_ref().map(|c| c.base.as_str()) != Some(url.as_str()) {
+            self.remote = Some(RemoteClient::new(url.clone(), &self.data_dir)?);
+        }
+        let client = self.remote.clone().unwrap();
+        match client.health() {
+            Ok(()) => {
+                self.coordinator_connected = true;
+            }
+            Err(err) => {
+                self.coordinator_connected = false;
+                self.coordinator_status =
+                    format!("Could not reach the coordinator at {url}: {err}");
+                self.verification_status =
+                    "Waiting to reconnect before results can be cross-checked.".into();
+                return Ok(());
+            }
+        }
+        let cause = self.research_cause.clone();
+        let needs_register = self.registered_cause.as_deref() != Some(cause.as_str());
+        if needs_register {
+            let allow_switch = self.allow_cause_switch || self.registered_cause.is_none();
+            match client.register(&cause, allow_switch) {
+                Ok(_) => {
+                    self.registered_cause = Some(cause.clone());
+                    self.allow_cause_switch = false;
+                    self.coordinator_status = format!(
+                        "Connected to the coordinator. This device is registered as {}.",
+                        client.identity.device_id
+                    );
+                    self.verification_status =
+                        "Waiting for a leased work unit. A second independent device must return the same SHA-256.".into();
+                }
+                Err(RemoteError::Http {
+                    status: 409,
+                    message,
+                }) => {
+                    self.coordinator_status = format!("Stay-on-cause: {message}");
+                    self.verification_status =
+                        "This device stays on its current cause until that catalog is exhausted."
+                            .into();
+                }
+                Err(err) => {
+                    self.coordinator_connected = false;
+                    self.coordinator_status = format!("Coordinator registration failed: {err}");
+                }
+            }
+        } else {
+            self.coordinator_status = format!(
+                "Connected to the coordinator. This device is registered as {}.",
+                client.identity.device_id
+            );
+        }
+        Ok(())
+    }
+
+    fn poll_remote_quorum(&mut self) -> Result<()> {
+        let Some(client) = self.remote.clone() else {
+            return Ok(());
+        };
+        let pending: Vec<(usize, String)> = self
+            .units
+            .iter()
+            .enumerate()
+            .filter(|(_, unit)| {
+                unit.get("status").and_then(|v| v.as_str()) == Some("awaiting_quorum")
+            })
+            .filter_map(|(i, unit)| {
+                unit.get("unitId")
+                    .and_then(|v| v.as_str())
+                    .map(|id| (i, id.to_string()))
+            })
+            .collect();
+        for (index, unit_id) in pending {
+            match client.unit_status(&unit_id) {
+                Ok(status) => {
+                    let state = status.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    if state == "verified" {
+                        let digest = status
+                            .get("verified_sha256")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        self.mark_remote_verified(index, &digest)?;
+                    } else if state == "quarantine" {
+                        self.quarantine(
+                            index,
+                            "quorum_mismatch",
+                            "coordinator quarantined this work unit",
+                        )?;
+                    } else if state == "tiebreak" {
+                        self.verification_status =
+                            "Two devices disagreed. The coordinator asked a third device to break the tie.".into();
+                    } else {
+                        self.verification_status =
+                            "This result is waiting for a second independent device to compute the same work unit.".into();
+                    }
+                }
+                Err(err) => {
+                    self.push_log(&format!("Could not refresh verification status: {err}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn lease_remote_unit(&mut self) -> Result<()> {
+        let Some(client) = self.remote.clone() else {
+            return Ok(());
+        };
+        if !self.coordinator_connected {
+            return Ok(());
+        }
+        if self.units.iter().any(|u| {
+            u.get("researchCause").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
+                && matches!(
+                    u.get("status").and_then(|v| v.as_str()),
+                    Some("queued" | "assigned")
+                )
+        }) {
+            return Ok(());
+        }
+        let cause = self.research_cause.clone();
+        match client.lease(&cause) {
+            Ok(lease) => {
+                let slice = lease.payload.get("slice").cloned().unwrap_or(Value::Null);
+                let cause_meta = cause_by_id(&lease.cause_id);
+                let unit = json!({
+                    "unitId": lease.work_unit_id,
+                    "experimentId": lease.cause_id,
+                    "experimentName": cause_meta.as_ref().map(|c| c.study_title().to_string()).unwrap_or_default(),
+                    "unitIndex": lease.payload.get("slice_index").and_then(|v| v.as_u64()).unwrap_or(0) + 1,
+                    "workload": cause_meta.as_ref().map(|c| c.study_title().to_string()).unwrap_or_default(),
+                    "dataset": cause_meta.as_ref().map(|c| c.dataset.clone()).unwrap_or_default(),
+                    "license": cause_meta.as_ref().map(|c| c.license.clone()).unwrap_or_default(),
+                    "researchCause": lease.cause_id,
+                    "researchLabel": cause_meta.as_ref().map(|c| c.cause.clone()).unwrap_or_default(),
+                    "studyTitle": cause_meta.as_ref().map(|c| c.study_title().to_string()).unwrap_or_default(),
+                    "lab": cause_meta.as_ref().map(|c| c.lab.clone()).unwrap_or_default(),
+                    "status": "queued",
+                    "seed": lease.payload.get("seed").cloned().unwrap_or(json!(0)),
+                    "slice": slice,
+                    "inputLabel": slice.get("progress").cloned().unwrap_or(Value::Null),
+                    "compute": Value::Null,
+                    "verify": Value::Null,
+                    "sha256": Value::Null,
+                    "replicaSlot": lease.replica_slot,
+                    "leaseTtlSec": lease.lease_ttl_sec,
+                    "remote": true,
+                });
+                if !self.units.iter().any(|u| {
+                    u.get("unitId") == unit.get("unitId")
+                        && u.get("status").and_then(|v| v.as_str()) != Some("verified")
+                }) {
+                    self.units.push(unit.clone());
+                    self.ledger.append(
+                        "unit_leased",
+                        json!({
+                            "unitId": unit.get("unitId"),
+                            "researchCause": unit.get("researchCause"),
+                            "replicaSlot": lease.replica_slot,
+                            "slice": unit.get("slice"),
+                        }),
+                    )?;
+                    self.coordinator_status = format!(
+                        "Connected. Leased work unit {} for {}.",
+                        lease.work_unit_id,
+                        cause_meta.map(|c| c.cause).unwrap_or(cause)
+                    );
+                    self.save()?;
+                }
+            }
+            Err(RemoteError::NoWork(message)) => {
+                self.coordinator_status =
+                    format!("Connected. No work is available right now for this cause. {message}");
+                self.verification_status =
+                    "The runner is staying on the selected cause and will retry when the coordinator has work.".into();
+                if self.continuous && self.remote_cause_exhausted(&cause) {
+                    self.allow_cause_switch = true;
+                    self.advance_remote_cause()?;
+                }
+            }
+            Err(err) => {
+                self.coordinator_connected = false;
+                self.coordinator_status = format!("Lease failed: {err}");
+            }
+        }
+        Ok(())
+    }
+
+    fn remote_cause_exhausted(&self, cause: &str) -> bool {
+        let Some(client) = self.remote.as_ref() else {
+            return false;
+        };
+        let Ok(stats) = client.stats() else {
+            return false;
+        };
+        stats
+            .get("causes")
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .find(|row| row.get("cause_id").and_then(|v| v.as_str()) == Some(cause))
+            .map(|row| {
+                if stats.get("catalog_ready").and_then(|v| v.as_bool()) == Some(false)
+                    || stats.get("catalog_expanding").and_then(|v| v.as_bool()) == Some(true)
+                {
+                    return false;
+                }
+                let total = row.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+                let verified = row.get("verified").and_then(|v| v.as_u64()).unwrap_or(0);
+                total > 0 && verified >= total
+            })
+            .unwrap_or(false)
+    }
+
+    fn advance_remote_cause(&mut self) -> Result<()> {
+        let cause = self.research_cause.clone();
+        let causes = rollover_order();
+        let start = causes.iter().position(|c| c == &cause).unwrap_or(0);
+        for step in 1..=causes.len() {
+            let next = &causes[(start + step) % causes.len()];
+            if next == &cause || self.remote_cause_exhausted(next) {
+                continue;
+            }
+            let previous = self.research_cause.clone();
+            self.research_cause = next.clone();
+            self.registered_cause = None;
+            self.allow_cause_switch = true;
+            self.ledger.append(
+                "cause_auto_advanced",
+                json!({"from": previous, "to": next, "researchCause": next}),
+            )?;
+            self.save()?;
+            self.sync_remote()?;
+            return Ok(());
+        }
+        Ok(())
+    }
+
+    fn mark_remote_verified(&mut self, index: usize, digest: &str) -> Result<()> {
+        if self.units[index].get("status").and_then(|v| v.as_str()) == Some("verified") {
+            return Ok(());
+        }
+        let unit_id = self.units[index]
+            .get("unitId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let cause = self.units[index]
+            .get("researchCause")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        self.units[index]["status"] = json!("verified");
+        if !digest.is_empty() {
+            self.units[index]["sha256"] = json!(digest);
+        }
+        self.ledger.append(
+            "unit_verified",
+            json!({"unitId": unit_id, "sha256": digest, "researchCause": cause, "quorum": "2-of-2"}),
+        )?;
+        let compute_ms = self.units[index]["compute"]
+            .get("elapsedMs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let pay = credits_for(compute_ms);
+        self.ledger.append(
+            "credit_granted",
+            json!({
+                "unitId": unit_id,
+                "role": "compute",
+                "credits": pay.0,
+                "usd": pay.1,
+                "sha256": digest,
+                "simulated": true,
+                "realUsd": 0,
+                "phase": 1,
+            }),
+        )?;
+        self.verification_status =
+            "Two independent devices returned the same SHA-256. This work unit is verified.".into();
+        self.save()?;
+        Ok(())
+    }
+
     fn load_state(&mut self) {
         let path = self.data_dir.join("state.json");
         if let Ok(text) = fs::read_to_string(path) {
             if let Ok(state) = serde_json::from_str::<Value>(&text) {
-                self.units = state.get("units").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+                self.units = state
+                    .get("units")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
                 if let Some(cause) = state.get("researchCause").and_then(|v| v.as_str()) {
                     self.research_cause = cause.to_string();
                 }
@@ -230,12 +604,14 @@ impl Inner {
                 }
                 if let Some(map) = state.get("causeCursors").and_then(|v| v.as_object()) {
                     for (k, v) in map {
-                        self.cause_cursors.insert(k.clone(), v.as_u64().unwrap_or(0) as usize);
+                        self.cause_cursors
+                            .insert(k.clone(), v.as_u64().unwrap_or(0) as usize);
                     }
                 }
                 if let Some(map) = state.get("causeTiers").and_then(|v| v.as_object()) {
                     for (k, v) in map {
-                        self.cause_tiers.insert(k.clone(), v.as_u64().unwrap_or(1) as u32);
+                        self.cause_tiers
+                            .insert(k.clone(), v.as_u64().unwrap_or(1) as u32);
                     }
                 }
                 if let Some(map) = state.get("expandedSlices").and_then(|v| v.as_object()) {
@@ -285,12 +661,30 @@ impl Inner {
     fn verified_slice_ids(&self, cause: &str) -> HashSet<String> {
         self.units
             .iter()
-            .filter(|u| u.get("researchCause").and_then(|v| v.as_str()) == Some(cause) && u.get("status").and_then(|v| v.as_str()) == Some("verified"))
-            .filter_map(|u| u.get("slice").and_then(|s| s.get("id")).and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .filter(|u| {
+                u.get("researchCause").and_then(|v| v.as_str()) == Some(cause)
+                    && u.get("status").and_then(|v| v.as_str()) == Some("verified")
+            })
+            .filter_map(|u| {
+                u.get("slice")
+                    .and_then(|s| s.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
             .filter(|id| {
                 self.units.iter().any(|u| {
-                    u.get("slice").and_then(|s| s.get("id")).and_then(|v| v.as_str()) == Some(id)
-                        && self.data_dir.join("results").join(format!("{}.json", u.get("unitId").and_then(|v| v.as_str()).unwrap_or(""))).is_file()
+                    u.get("slice")
+                        .and_then(|s| s.get("id"))
+                        .and_then(|v| v.as_str())
+                        == Some(id)
+                        && self
+                            .data_dir
+                            .join("results")
+                            .join(format!(
+                                "{}.json",
+                                u.get("unitId").and_then(|v| v.as_str()).unwrap_or("")
+                            ))
+                            .is_file()
                 })
             })
             .collect()
@@ -300,7 +694,12 @@ impl Inner {
         let verified = self.verified_slice_ids(cause);
         self.active_slices(cause)
             .iter()
-            .filter(|s| s.get("id").and_then(|v| v.as_str()).map(|id| verified.contains(id)).unwrap_or(false))
+            .filter(|s| {
+                s.get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|id| verified.contains(id))
+                    .unwrap_or(false)
+            })
             .count()
     }
 
@@ -335,7 +734,12 @@ impl Inner {
                     && u.get("status").and_then(|v| v.as_str()) == Some("quarantined")
                     && u.get("retryCount").and_then(|v| v.as_u64()).unwrap_or(0) >= 2
             })
-            .filter_map(|u| u.get("slice").and_then(|s| s.get("id")).and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .filter_map(|u| {
+                u.get("slice")
+                    .and_then(|s| s.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
             .collect()
     }
 
@@ -363,18 +767,30 @@ impl Inner {
             .units
             .iter()
             .filter(|u| u.get("researchCause").and_then(|v| v.as_str()) == Some(cause))
-            .filter_map(|u| u.get("slice").and_then(|s| s.get("id")).and_then(|v| v.as_str()).map(|s| s.to_string()))
+            .filter_map(|u| {
+                u.get("slice")
+                    .and_then(|s| s.get("id"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+            })
             .collect();
-        self.active_slices(cause)
-            .into_iter()
-            .find(|slice| slice.get("id").and_then(|v| v.as_str()).map(|id| !used.contains(id)).unwrap_or(false))
+        self.active_slices(cause).into_iter().find(|slice| {
+            slice
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|id| !used.contains(id))
+                .unwrap_or(false)
+        })
     }
 
     fn next_slice(&mut self, cause: &str) -> Option<Value> {
         let slice = self.next_slice_peek(cause)?;
         let catalog = self.active_slices(cause);
         if let Some(id) = slice.get("id").and_then(|v| v.as_str()) {
-            if let Some(idx) = catalog.iter().position(|s| s.get("id").and_then(|v| v.as_str()) == Some(id)) {
+            if let Some(idx) = catalog
+                .iter()
+                .position(|s| s.get("id").and_then(|v| v.as_str()) == Some(id))
+            {
                 self.cause_cursors.insert(cause.to_string(), idx + 1);
             }
         }
@@ -402,7 +818,10 @@ impl Inner {
         let mut records_text = String::new();
         if offline() {
             if let Some(spec) = &records {
-                let fixture = spec.get("fixture").and_then(|v| v.as_str()).unwrap_or("epilepsy/RECORDS");
+                let fixture = spec
+                    .get("fixture")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("epilepsy/RECORDS");
                 if let Some(root) = crate::paths::fixture_root() {
                     let path = root.join(fixture);
                     if path.is_file() {
@@ -416,7 +835,8 @@ impl Inner {
             return Ok(false);
         }
         self.cause_tiers.insert(cause.to_string(), next);
-        self.expanded_slices.insert(cause.to_string(), slices.clone());
+        self.expanded_slices
+            .insert(cause.to_string(), slices.clone());
         self.catalog_complete.insert(cause.to_string(), false);
         self.ledger.append(
             "catalog_expanded",
@@ -472,6 +892,15 @@ impl Inner {
     }
 
     fn queue_units(&mut self, count: usize) -> Result<Vec<Value>> {
+        if self.remote.is_some() {
+            self.lease_remote_unit()?;
+            return Ok(self
+                .units
+                .iter()
+                .filter(|u| u.get("status").and_then(|v| v.as_str()) == Some("queued"))
+                .cloned()
+                .collect());
+        }
         let n = count.clamp(1, 50);
         let mut fresh = Vec::new();
         for _ in 0..n {
@@ -522,27 +951,47 @@ impl Inner {
     }
 
     fn next_assignment(&self) -> Option<(usize, String)> {
-        if let Some(i) = self.units.iter().position(|u| u.get("status").and_then(|v| v.as_str()) == Some("unverified")) {
+        if let Some(i) = self
+            .units
+            .iter()
+            .position(|u| u.get("status").and_then(|v| v.as_str()) == Some("unverified"))
+        {
             return Some((i, "verify".into()));
         }
-        if let Some(i) = self.units.iter().position(|u| u.get("status").and_then(|v| v.as_str()) == Some("queued")) {
+        if let Some(i) = self
+            .units
+            .iter()
+            .position(|u| u.get("status").and_then(|v| v.as_str()) == Some("queued"))
+        {
             return Some((i, "compute".into()));
         }
         None
     }
 
-    fn execute(&mut self, index: usize, role: &str) -> Result<()> {
+    fn begin_execute(&mut self, index: usize, role: &str) -> Result<AssignedJob> {
         let unit = self.units[index].clone();
-        let cause = unit.get("researchCause").and_then(|v| v.as_str()).unwrap_or("lung-cancer").to_string();
-        let unit_id = unit.get("unitId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let cause = unit
+            .get("researchCause")
+            .and_then(|v| v.as_str())
+            .unwrap_or("lung-cancer")
+            .to_string();
+        let unit_id = unit
+            .get("unitId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         let started = now_ms();
-        self.units[index]["status"] = json!(if role == "verify" { "verifying" } else { "assigned" });
+        self.units[index]["status"] = json!(if role == "verify" {
+            "verifying"
+        } else {
+            "assigned"
+        });
         let gpu_guard = global_gpu();
         let gpu_available = gpu_guard.as_ref().map(|g| g.available).unwrap_or(false);
         let gpu_name = gpu_guard.as_ref().map(|g| g.adapter_name.clone());
         drop(gpu_guard);
         let use_gpu = role == "compute" && self.preference != "cpu" && gpu_available;
-        let lane = if use_gpu { "wgpu" } else { "local-cpu" };
+        let lane = if use_gpu { "wgpu" } else { "local-cpu" }.to_string();
         self.active = Some(json!({
             "unitId": unit_id,
             "role": role,
@@ -563,32 +1012,48 @@ impl Inner {
             }),
         )?;
         self.save()?;
-        let result = (|| -> Result<Value> {
-            let job = prepare_job(&cause, &unit, &self.data_dir)?;
-            let output_vals = if use_gpu {
-                let project_dir = self.project_dir.clone().ok_or_else(|| anyhow!("project dir missing"))?;
-                let (source, _) = read_shader(&project_dir, &job.shader_id)?;
-                let mut gpu = global_gpu();
-                let gpu = gpu.as_mut().ok_or_else(|| anyhow!("GPU missing"))?;
-                let bytes = gpu.run(
-                    &job.shader_id,
-                    &source,
-                    &bytes_from_i32(&job.input),
-                    job.output_length * 4,
-                    [job.workgroup_count, 1, 1],
-                    Some(&params_bytes(&job.params)),
-                    Some(&job.resident_key),
-                )?;
-                i32_from_bytes(&bytes)
-            } else {
-                kernels::run_kernel(&job.shader_id, &job.input, &job.params)?
-            };
-            if output_vals.len() != job.output_length {
-                return Err(anyhow!("kernel output size mismatch"));
-            }
-            finish_job(&cause, &job.prepared, &output_vals)
-        })();
-        let elapsed = now_ms().saturating_sub(started);
+        let lease_ttl = self.units[index]
+            .get("leaseTtlSec")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(120);
+        let lease_guard = if role == "compute" {
+            self.remote
+                .clone()
+                .map(|client| LeaseGuard::start(client, unit_id.clone(), lease_ttl))
+        } else {
+            None
+        };
+        Ok(AssignedJob {
+            unit,
+            cause,
+            unit_id,
+            data_dir: self.data_dir.clone(),
+            project_dir: self.project_dir.clone(),
+            use_gpu,
+            lane,
+            gpu_name: if use_gpu { gpu_name } else { None },
+            started,
+            _lease_guard: lease_guard,
+        })
+    }
+
+    fn finish_execute(
+        &mut self,
+        index: usize,
+        role: &str,
+        job: AssignedJob,
+        result: Result<Value>,
+    ) -> Result<()> {
+        let unit_id = job.unit_id.clone();
+        let cause = job.cause.clone();
+        let lane = job.lane.clone();
+        let elapsed = now_ms().saturating_sub(job.started);
+        let index = self
+            .units
+            .iter()
+            .position(|unit| unit.get("unitId").and_then(|v| v.as_str()) == Some(unit_id.as_str()))
+            .unwrap_or(index);
+        let remote_lease = job._lease_guard;
         match result {
             Ok(output) => {
                 let digest = hash_result(&output);
@@ -602,24 +1067,79 @@ impl Inner {
                     "role": role,
                     "elapsedMs": elapsed,
                     "computeLane": lane,
-                    "gpuName": if use_gpu { gpu_name } else { None },
+                    "gpuName": job.gpu_name,
                     "sha256": digest,
                     "claimedSha256": claimed,
                     "hashOk": true,
                 });
                 if role == "compute" {
                     self.units[index]["compute"] = record;
-                    self.units[index]["status"] = json!("unverified");
                     self.units[index]["sha256"] = json!(digest);
-                    self.ledger.append(
-                        "unit_returned",
-                        json!({"unitId": unit_id, "role": role, "status": "unverified", "sha256": digest, "elapsedMs": elapsed, "computeLane": lane}),
-                    )?;
+                    if let Some(client) = self.remote.clone() {
+                        drop(remote_lease);
+                        let summary = output.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+                        match client.submit(&unit_id, &digest, &lane, elapsed, summary) {
+                            Ok(outcome) => {
+                                self.ledger.append(
+                                    "unit_returned",
+                                    json!({"unitId": unit_id, "role": role, "status": outcome.status, "sha256": digest, "elapsedMs": elapsed, "computeLane": lane}),
+                                )?;
+                                fs::write(
+                                    self.data_dir
+                                        .join("results")
+                                        .join(format!("{unit_id}.json")),
+                                    serde_json::to_string_pretty(&output)?,
+                                )?;
+                                self.units[index]["resultSummary"] =
+                                    output.get("summary").cloned().unwrap_or(Value::Null);
+                                if outcome.status == "verified" {
+                                    self.units[index]["status"] = json!("unverified");
+                                    self.mark_remote_verified(
+                                        index,
+                                        outcome.result_sha256.as_deref().unwrap_or(&digest),
+                                    )?;
+                                } else if outcome.status == "tiebreak" {
+                                    self.units[index]["status"] = json!("awaiting_quorum");
+                                    self.verification_status =
+                                        "Two devices disagreed. The coordinator asked a third device to break the tie.".into();
+                                } else if outcome.status == "quarantine" {
+                                    self.quarantine(
+                                        index,
+                                        "quorum_mismatch",
+                                        "coordinator quarantined this work unit",
+                                    )?;
+                                } else {
+                                    self.units[index]["status"] = json!("awaiting_quorum");
+                                    self.verification_status =
+                                        "This result is waiting for a second independent device to compute the same work unit.".into();
+                                }
+                            }
+                            Err(err) => {
+                                self.units[index]["status"] = json!("queued");
+                                self.coordinator_status =
+                                    format!("Could not submit the result: {err}");
+                                self.push_log(&format!("{unit_id} submit failed: {err}"));
+                            }
+                        }
+                    } else {
+                        self.units[index]["status"] = json!("unverified");
+                        self.ledger.append(
+                            "unit_returned",
+                            json!({"unitId": unit_id, "role": role, "status": "unverified", "sha256": digest, "elapsedMs": elapsed, "computeLane": lane}),
+                        )?;
+                    }
                 } else {
                     self.units[index]["verify"] = record;
-                    let compute_hash = self.units[index]["compute"].get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+                    let compute_hash = self.units[index]["compute"]
+                        .get("sha256")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     if compute_hash != digest {
-                        self.quarantine(index, "duplicate_mismatch", "compute/verify SHA-256 mismatch")?;
+                        self.quarantine(
+                            index,
+                            "duplicate_mismatch",
+                            "compute/verify SHA-256 mismatch",
+                        )?;
                         return Ok(());
                     }
                     self.units[index]["status"] = json!("verified");
@@ -628,7 +1148,10 @@ impl Inner {
                         "unit_verified",
                         json!({"unitId": unit_id, "sha256": digest, "computeLane": self.units[index]["compute"].get("computeLane"), "verifyLane": lane, "researchCause": cause}),
                     )?;
-                    let compute_ms = self.units[index]["compute"].get("elapsedMs").and_then(|v| v.as_u64()).unwrap_or(0);
+                    let compute_ms = self.units[index]["compute"]
+                        .get("elapsedMs")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
                     let pay = credits_for(compute_ms);
                     self.ledger.append(
                         "credit_granted",
@@ -645,10 +1168,13 @@ impl Inner {
                         }),
                     )?;
                     fs::write(
-                        self.data_dir.join("results").join(format!("{unit_id}.json")),
+                        self.data_dir
+                            .join("results")
+                            .join(format!("{unit_id}.json")),
                         serde_json::to_string_pretty(&output)?,
                     )?;
-                    self.units[index]["resultSummary"] = output.get("summary").cloned().unwrap_or(Value::Null);
+                    self.units[index]["resultSummary"] =
+                        output.get("summary").cloned().unwrap_or(Value::Null);
                 }
             }
             Err(err) => {
@@ -662,18 +1188,27 @@ impl Inner {
 
     fn quarantine(&mut self, index: usize, reason: &str, error: &str) -> Result<()> {
         self.units[index]["status"] = json!("quarantined");
-        let unit_id = self.units[index].get("unitId").cloned().unwrap_or(Value::Null);
+        let unit_id = self.units[index]
+            .get("unitId")
+            .cloned()
+            .unwrap_or(Value::Null);
         self.ledger.append(
             "unit_quarantined",
             json!({"unitId": unit_id, "reason": reason, "error": error}),
         )?;
-        self.push_log(&format!("{} quarantined: {error}", unit_id.as_str().unwrap_or("unit")));
+        self.push_log(&format!(
+            "{} quarantined: {error}",
+            unit_id.as_str().unwrap_or("unit")
+        ));
         Ok(())
     }
 
     fn status(&self) -> Value {
         let gpu_guard = global_gpu();
-        let adapter = gpu_guard.as_ref().filter(|g| g.available).map(|g| g.adapter_name.clone());
+        let adapter = gpu_guard
+            .as_ref()
+            .filter(|g| g.available)
+            .map(|g| g.adapter_name.clone());
         let wgpu_ready = adapter.is_some();
         drop(gpu_guard);
         let (gpu, gpus) = detect_gpus(adapter.as_deref());
@@ -733,6 +1268,12 @@ impl Inner {
             "boincWaiting": self.boinc_waiting,
             "boincStatus": if self.boinc_waiting { WAITING } else { "BOINC workloads ready" },
             "boincError": self.boinc_error,
+            "coordinatorUrl": self.coordinator_url,
+            "coordinatorConnected": self.coordinator_connected,
+            "coordinatorStatus": self.coordinator_status,
+            "verificationStatus": self.verification_status,
+            "deviceId": self.remote.as_ref().map(|c| c.identity.device_id.clone()),
+            "contributorId": self.remote.as_ref().map(|c| c.identity.contributor_id.clone()),
             "defaultShader": project::current_project().map(|p| p.default_shader),
             "shaders": project::shaders(),
             "webgpuLoader": project::current_project().map(|p| p.loader).unwrap_or(json!({"id":"universal-loader","name":"Universal Loader"})),
@@ -776,7 +1317,11 @@ impl Inner {
         for unit in &self.units {
             if unit.get("status").and_then(|v| v.as_str()) == Some("verified") {
                 unique += 1;
-                compute_ms += unit.get("compute").and_then(|c| c.get("elapsedMs")).and_then(|v| v.as_u64()).unwrap_or(0);
+                compute_ms += unit
+                    .get("compute")
+                    .and_then(|c| c.get("elapsedMs"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
             }
         }
         let pay = credits_for(compute_ms);
@@ -805,7 +1350,10 @@ fn next_unit_index(units: &[Value]) -> usize {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }
 
 fn credits_for(elapsed_ms: u64) -> (f64, f64) {
@@ -813,7 +1361,23 @@ fn credits_for(elapsed_ms: u64) -> (f64, f64) {
     let researcher = POSTED_USD_PER_HOUR * hours;
     let cruncher = researcher * CRUNCHER_SHARE;
     let credits = cruncher / CREDIT_USD;
-    ((credits * 1e6).round() / 1e6, (cruncher * 1e6).round() / 1e6)
+    (
+        (credits * 1e6).round() / 1e6,
+        (cruncher * 1e6).round() / 1e6,
+    )
+}
+
+struct AssignedJob {
+    unit: Value,
+    cause: String,
+    unit_id: String,
+    data_dir: PathBuf,
+    project_dir: Option<PathBuf>,
+    use_gpu: bool,
+    lane: String,
+    gpu_name: Option<String>,
+    started: u64,
+    _lease_guard: Option<LeaseGuard>,
 }
 
 fn params_bytes(params: &[u32; 8]) -> Vec<u8> {

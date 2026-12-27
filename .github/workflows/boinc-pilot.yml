@@ -15,26 +15,68 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Lint
         run: ./boinc-pilot/scripts/lint.sh
       - name: Unit and coordinator tests
+        env:
+          PBD_OFFLINE: "1"
         run: ./boinc-pilot/scripts/test.sh
+      - name: Online catalog coordinator tests
+        run: python3 -m unittest tests.test_coordinator.OnlineCoordinatorTests -v
+        working-directory: boinc-pilot
 
   coordinator-image:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build Railway coordinator image
-        run: docker build -t pbd-coordinator:ci ./boinc-pilot
-      - name: Health check
+      - name: Confirm Railway Dockerfile has no VOLUME instruction
+        run: |
+          if grep -E '^[[:space:]]*VOLUME[[:space:]]' boinc-pilot/Dockerfile; then
+            echo "Railway rejects Dockerfile VOLUME instructions"
+            exit 1
+          fi
+      - name: Build Railway coordinator image from repository root
+        run: docker build -t pbd-coordinator:ci -f boinc-pilot/Dockerfile .
+      - name: Build Railway coordinator image from boinc-pilot root
+        run: docker build -t pbd-coordinator:pilot-root ./boinc-pilot
+      - name: Health check repo-root image
         run: |
           docker run -d --name pbd-coord -p 18080:8080 -e PORT=8080 -e PBD_DATA_DIR=/data pbd-coordinator:ci
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:18080/health; then
-              curl -fsS http://127.0.0.1:18080/boinc-manifest.json | head
+              curl -fsS -H "X-Forwarded-Proto: https" -H "Host: coordinator.example" http://127.0.0.1:18080/boinc-manifest.json | head
               exit 0
             fi
             sleep 1
           done
           docker logs pbd-coord
+          exit 1
+      - name: Health check boinc-pilot-root image
+        run: |
+          start=$(date +%s%3N)
+          docker run -d --name pbd-coord-pilot -p 18081:8080 -e PORT=8080 -e PBD_DATA_DIR=/data pbd-coordinator:pilot-root
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18081/health; then
+              end=$(date +%s%3N)
+              echo "pilot-root startup_ms=$((end-start))"
+              for j in $(seq 1 60); do
+                ready=$(curl -fsS http://127.0.0.1:18081/api/boinc/stats | python3 -c "import json,sys; print(json.load(sys.stdin).get('catalog_ready'))")
+                if [ "$ready" = "True" ]; then
+                  break
+                fi
+                sleep 1
+              done
+              docker stats --no-stream --format "pilot-root memory={{.MemUsage}} cpu={{.CPUPerc}}" pbd-coord-pilot
+              mem=$(docker stats --no-stream --format "{{.MemUsage}}" pbd-coord-pilot | awk '{print $1}')
+              echo "pilot-root steady_memory=$mem"
+              curl -fsS http://127.0.0.1:18081/api/boinc/stats | head
+              curl -fsS http://127.0.0.1:18081/boinc-manifest.json | head
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs pbd-coord-pilot
           exit 1

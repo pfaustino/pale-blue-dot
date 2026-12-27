@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod bench;
 pub mod boinc;
 pub mod canonical;
@@ -14,6 +16,7 @@ pub mod line_length;
 pub mod lock;
 pub mod paths;
 pub mod project;
+pub mod remote;
 pub mod resident;
 pub mod zip;
 

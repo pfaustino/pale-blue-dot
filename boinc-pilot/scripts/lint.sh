@@ -2,6 +2,11 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
+if ! command -v node >/dev/null 2>&1; then
+  echo "node is required to pack the Universal Loader bundle"
+  exit 1
+fi
+
 python3 -m py_compile \
   "${ROOT}/experiment/hash_sweep.py" \
   "${ROOT}/experiment/container/hash_sweep.py" \
@@ -13,6 +18,9 @@ python3 -m py_compile \
   "${ROOT}/coordinator/app.py" \
   "${ROOT}/coordinator/store.py" \
   "${ROOT}/coordinator/workloads.py" \
+  "${ROOT}/coordinator/catalog.py" \
+  "${ROOT}/coordinator/planner.py" \
+  "${ROOT}/healthcheck.py" \
   "${ROOT}/tests/test_hash_job.py" \
   "${ROOT}/tests/test_gateway_rpc.py" \
   "${ROOT}/tests/test_coordinator.py" \

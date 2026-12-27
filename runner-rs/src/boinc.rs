@@ -2,6 +2,7 @@ use crate::canonical::sha256_hex;
 use crate::datasets::fetch_buffer;
 use crate::paths::{offline, repo_root};
 use crate::project::{self, Project};
+use crate::remote::{coordinator_base, discover_coordinator_url};
 use crate::zip::extract_zip;
 use anyhow::{anyhow, Result};
 use serde_json::Value;
@@ -21,17 +22,28 @@ pub struct BundleReady {
 }
 
 fn server_base() -> Option<String> {
-    std::env::var("PBD_BOINC_SERVER_URL")
-        .ok()
-        .map(|s| s.trim_end_matches('/').to_string())
-        .filter(|s| !s.is_empty())
+    coordinator_base()
 }
 
 pub fn manifest_url() -> String {
     if let Some(base) = server_base() {
-        return format!("{base}/api/boinc/manifest");
+        return format!("{base}/boinc-manifest.json");
     }
     std::env::var("PBD_BOINC_MANIFEST_URL").unwrap_or_else(|_| DEFAULT_MANIFEST_URL.to_string())
+}
+
+fn manifest_sha256(manifest: &Value) -> Option<&str> {
+    manifest
+        .get("sha256")
+        .and_then(|v| v.as_str())
+        .or_else(|| manifest.get("workload_sha256").and_then(|v| v.as_str()))
+}
+
+fn manifest_bundle_name(manifest: &Value) -> &str {
+    manifest
+        .get("bundle")
+        .and_then(|v| v.as_str())
+        .unwrap_or("pale-blue-dot-workloads.zip")
 }
 
 fn pack_local(out_dir: &Path) -> Result<(PathBuf, Value)> {
@@ -50,7 +62,8 @@ fn pack_local(out_dir: &Path) -> Result<(PathBuf, Value)> {
         return Err(anyhow!("local BOINC packer failed"));
     }
     let bundle = out_dir.join("pale-blue-dot-workloads.zip");
-    let manifest: Value = serde_json::from_str(&fs::read_to_string(out_dir.join("boinc-manifest.json"))?)?;
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(out_dir.join("boinc-manifest.json"))?)?;
     Ok((bundle, manifest))
 }
 
@@ -59,12 +72,21 @@ pub fn ensure_workload_bundle(data_dir: &Path) -> Result<BundleReady> {
     let marker = project_dir.join("boinc-manifest.json");
     let project_json = project_dir.join("project.json");
 
+    if let Err(err) = discover_coordinator_url(data_dir) {
+        if crate::remote::env_coordinator_url().is_some() {
+            return Err(err);
+        }
+    }
+
     if offline() && server_base().is_none() && repo_root().is_some() {
         let packed_dir = data_dir.join("boinc-cache");
         let (bundle_path, manifest) = pack_local(&packed_dir)?;
         let zip = fs::read(&bundle_path)?;
         let digest = sha256_hex(&zip);
-        let expected = manifest.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
+        let expected = manifest
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
         if digest != expected {
             return Err(anyhow!("BOINC workload bundle SHA-256 mismatch"));
         }
@@ -80,39 +102,89 @@ pub fn ensure_workload_bundle(data_dir: &Path) -> Result<BundleReady> {
         });
     }
 
-    let manifest: Value = serde_json::from_slice(&fetch_buffer(&manifest_url())?)?;
-    let expected = manifest
-        .get("sha256")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("BOINC manifest is missing bundle metadata"))?;
-    if manifest.get("bundle").and_then(|v| v.as_str()).is_none() {
-        return Err(anyhow!("BOINC manifest is missing bundle metadata"));
+    match fetch_and_install_bundle(
+        data_dir,
+        &project_dir,
+        &marker,
+        &project_json,
+        &manifest_url(),
+    ) {
+        Ok(ready) => Ok(ready),
+        Err(err) => {
+            if server_base().is_some() {
+                if marker.is_file() && project_json.is_file() {
+                    let cached: Value = serde_json::from_str(&fs::read_to_string(&marker)?)?;
+                    project::load_project_file(&project_json)?;
+                    return Ok(BundleReady {
+                        project_dir,
+                        manifest: cached,
+                        source: "cache-coordinator-unavailable".into(),
+                    });
+                }
+                let release_url = std::env::var("PBD_BOINC_MANIFEST_URL")
+                    .unwrap_or_else(|_| DEFAULT_MANIFEST_URL.to_string());
+                if release_url != manifest_url() {
+                    if let Ok(ready) = fetch_and_install_bundle(
+                        data_dir,
+                        &project_dir,
+                        &marker,
+                        &project_json,
+                        &release_url,
+                    ) {
+                        return Ok(BundleReady {
+                            source: "release-coordinator-unavailable".into(),
+                            ..ready
+                        });
+                    }
+                }
+            }
+            Err(err)
+        }
     }
+}
+
+fn fetch_and_install_bundle(
+    data_dir: &Path,
+    project_dir: &Path,
+    marker: &Path,
+    project_json: &Path,
+    manifest_url: &str,
+) -> Result<BundleReady> {
+    let manifest: Value = serde_json::from_slice(&fetch_buffer(manifest_url)?)?;
+    let expected = manifest_sha256(&manifest)
+        .ok_or_else(|| anyhow!("BOINC manifest is missing bundle metadata"))?;
     if marker.is_file() && project_json.is_file() {
-        let cached: Value = serde_json::from_str(&fs::read_to_string(&marker)?)?;
-        if cached.get("sha256").and_then(|v| v.as_str()) == Some(expected) {
-            project::load_project_file(&project_json)?;
+        let cached: Value = serde_json::from_str(&fs::read_to_string(marker)?)?;
+        if manifest_sha256(&cached) == Some(expected) {
+            project::load_project_file(project_json)?;
             return Ok(BundleReady {
-                project_dir,
+                project_dir: project_dir.to_path_buf(),
                 manifest,
                 source: "cache".into(),
             });
         }
     }
 
-    let bundle_name = manifest.get("bundle").and_then(|v| v.as_str()).unwrap();
-    let bundle_url = if let Some(url) = manifest.get("url").and_then(|v| v.as_str()) {
+    let bundle_name = manifest_bundle_name(&manifest);
+    let bundle_url = if let Some(url) = manifest
+        .get("url")
+        .and_then(|v| v.as_str())
+        .or_else(|| manifest.get("workload_url").and_then(|v| v.as_str()))
+    {
         url.to_string()
     } else if let Some(base) = server_base() {
         let path = manifest
             .get("downloadPath")
             .and_then(|v| v.as_str())
             .map(|s| s.to_string())
-            .unwrap_or_else(|| format!("/api/boinc/download/{bundle_name}"));
-        format!("{base}{path}")
+            .unwrap_or_else(|| format!("/workloads/{bundle_name}"));
+        if path.starts_with("http://") || path.starts_with("https://") {
+            path
+        } else {
+            format!("{base}{path}")
+        }
     } else {
-        let base = manifest_url();
-        reqwest::Url::parse(&base)?
+        reqwest::Url::parse(manifest_url)?
             .join(bundle_name)?
             .to_string()
     };
@@ -123,16 +195,16 @@ pub fn ensure_workload_bundle(data_dir: &Path) -> Result<BundleReady> {
     }
     fs::create_dir_all(data_dir.join("boinc-cache"))?;
     fs::write(data_dir.join("boinc-cache").join(bundle_name), &zip)?;
-    let _ = fs::remove_dir_all(&project_dir);
-    fs::create_dir_all(&project_dir)?;
-    extract_zip(&zip, &project_dir)?;
-    fs::write(&marker, serde_json::to_string_pretty(&manifest)?)?;
-    project::load_project_file(&project_json)?;
+    let _ = fs::remove_dir_all(project_dir);
+    fs::create_dir_all(project_dir)?;
+    extract_zip(&zip, project_dir)?;
+    fs::write(marker, serde_json::to_string_pretty(&manifest)?)?;
+    project::load_project_file(project_json)?;
     Ok(BundleReady {
-        project_dir,
+        project_dir: project_dir.to_path_buf(),
         manifest,
         source: if server_base().is_some() {
-            "server".into()
+            "coordinator".into()
         } else {
             "release".into()
         },

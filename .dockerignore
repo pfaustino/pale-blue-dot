@@ -1,0 +1,11 @@
+.git
+**/__pycache__
+**/*.pyc
+**/.env
+**/node_modules
+runner-rs/target
+runner/data
+runner-rs/data
+boinc-pilot/data
+portal/node_modules
+dist

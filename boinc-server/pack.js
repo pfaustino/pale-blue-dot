@@ -158,10 +158,13 @@ function pack(outDir) {
   const bundlePath = path.join(outDir, BUNDLE_NAME);
   fs.writeFileSync(bundlePath, zip);
   const sha256 = crypto.createHash("sha256").update(zip).digest("hex");
+  const coordinatorUrl = String(process.env.PBD_COORDINATOR_URL || "https://coordinator-production-5ed09ed3.up.railway.app").replace(/\/$/, "");
   const manifest = {
     project: "pale-blue-dot",
     bundle: BUNDLE_NAME,
     sha256,
+    coordinatorUrl,
+    coordinator: { url: coordinatorUrl },
     bytes: zip.length,
     entry: "workloads/run-unit.js",
     downloadPath: "/api/boinc/download/" + BUNDLE_NAME,
