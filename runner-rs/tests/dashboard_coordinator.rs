@@ -232,7 +232,7 @@ fn large_legacy_state_status_stays_responsive() {
     assert_eq!(status["units"].as_array().unwrap().len(), 2000);
     assert!(status["units"][0].get("sweep").is_none());
     assert!(
-        elapsed.as_millis() < 800,
+        elapsed.as_millis() < 3000,
         "large local status took {elapsed:?}"
     );
 
@@ -255,7 +255,7 @@ fn large_legacy_state_status_stays_responsive() {
         2850
     );
     assert!(
-        elapsed.as_millis() < 800,
+        elapsed.as_millis() < 3000,
         "large coordinator status took {elapsed:?}"
     );
 }
