@@ -460,6 +460,45 @@
     return lineSums;
   }
 
+  async function runStorageComputeJob(raw, job) {
+    const input = new Int32Array(raw);
+    const outputLength = job.outputLength || job.outputCount || 0;
+    const out = new Int32Array(outputLength);
+    const chunks = job.chunkPlan && job.chunkPlan.length ? job.chunkPlan : [{
+      inputOffset: 0,
+      inputCount: input.length,
+      outputOffset: 0,
+      outputCount: outputLength,
+      params: job.params || [],
+      workgroupCount: job.workgroupCount || Math.max(1, Math.ceil(outputLength / 64)),
+    }];
+    for (const chunk of chunks) {
+      const slice = input.subarray(chunk.inputOffset || 0, (chunk.inputOffset || 0) + (chunk.inputCount || input.length));
+      const params = new Uint32Array(8);
+      const src = chunk.params || job.params || [];
+      for (let i = 0; i < Math.min(8, src.length); i++) params[i] = src[i] >>> 0;
+      const bytes = await UniversalLoader.run({
+        shaderId: job.shaderId,
+        input: new Uint8Array(slice.buffer, slice.byteOffset, slice.byteLength),
+        outputBytes: (chunk.outputCount || outputLength) * 4,
+        dispatch: [Math.max(1, chunk.workgroupCount || 1), 1, 1],
+        uniform: params.buffer,
+      });
+      const chunkOut = new Int32Array(bytes);
+      if (chunk.scatter) {
+        const s = chunk.scatter;
+        for (let w = 0; w < s.windowCount; w++) {
+          for (let c = 0; c < s.channelCount; c++) {
+            out[(s.windowStart + w) * s.totalChannels + (s.channelStart + c)] = chunkOut[w * s.channelCount + c];
+          }
+        }
+      } else {
+        out.set(chunkOut.subarray(0, chunk.outputCount || chunkOut.length), chunk.outputOffset || 0);
+      }
+    }
+    return out;
+  }
+
   async function pump(getStatus) {
     if (!state.available || state.busy) return;
     state.busy = true;
@@ -474,10 +513,10 @@
       claimedId = status.active.unitId;
       const unitRes = await fetch("/api/work-units/" + claimedId);
       const unit = await unitRes.json();
-      if (unit.input && unit.input.webgpu && unit.input.webgpu.shaderId === "epilepsy-line-length") {
-        const eeg = await fetch("/api/work-units/" + claimedId + "/eeg").then((r) => r.arrayBuffer());
+      if (unit.input && unit.input.webgpu && unit.input.webgpu.shaderId) {
+        const raw = await fetch("/api/webgpu-input/" + claimedId).then((r) => r.arrayBuffer());
         const job = unit.input.webgpu;
-        const lineSums = await runEpilepsyLineLength(eeg, job);
+        const values = await runStorageComputeJob(raw, job);
         await fetch("/api/work-units/" + claimedId + "/result", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -485,7 +524,7 @@
             role: status.active.role,
             computeLane: "webgpu",
             gpuName: state.adapterName,
-            output: { shaderId: job.shaderId, lineSums: Array.from(lineSums) },
+            output: { shaderId: job.shaderId, values: Array.from(values) },
           }),
         });
         return;

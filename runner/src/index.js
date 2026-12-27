@@ -167,10 +167,12 @@ const server = http.createServer(async (req, res) => {
       }
       return send(res, 200, { unit: coordinator.workUnitPayload(active.unitId) });
     }
-    const eegMatch = url.pathname.match(/^\/api\/work-units\/([^/]+)\/eeg$/);
-    if (req.method === "GET" && eegMatch) {
-      const packed = coordinator.epilepsyEegBuffer(decodeURIComponent(eegMatch[1]));
-      if (!packed) return send(res, 404, { error: "eeg buffer not found" });
+    if (req.method === "GET" && (url.pathname.startsWith("/api/webgpu-input/") || /^\/api\/work-units\/[^/]+\/eeg$/.test(url.pathname))) {
+      const unitId = url.pathname.startsWith("/api/webgpu-input/")
+        ? decodeURIComponent(url.pathname.slice("/api/webgpu-input/".length))
+        : decodeURIComponent(url.pathname.split("/")[3]);
+      const packed = coordinator.webgpuInputBuffer(unitId);
+      if (!packed) return send(res, 404, { error: "webgpu input buffer not found" });
       return send(res, 200, Buffer.from(packed.buffer, packed.byteOffset, packed.byteLength), {
         "Content-Type": "application/octet-stream",
       });

@@ -280,11 +280,62 @@ async function loadSliceInputs(slice, dataDir, offline, onProgress) {
 }
 
 async function run(unit, ctx) {
-  const slice = unit.slice || { file: "chb01/chb01_03.edf", caseId: "chb01", datasetId: "chbmit", progress: "Slice 1 · chb01_03.edf" };
-  const prepared = await loadSliceInputs(slice, ctx.dataDir, ctx.offline, (msg, pct) => ctx.progress(msg, pct));
+  const job = await prepareWebgpuJob(unit, ctx.dataDir, ctx.offline, ctx);
   ctx.progress("Running baseline line-length seizure detector", 60);
-  if (prepared.parsed.truncateReason) ctx.progress(prepared.parsed.truncateReason, 55);
-  return finishLineLengthJob(prepared, prepared.job.lineSums);
+  if (job.prepared.parsed.truncateReason) ctx.progress(job.prepared.parsed.truncateReason, 55);
+  return finishWebgpuJob(job.prepared, job.prepared.job.lineSums);
+}
+
+async function prepareWebgpuJob(unit, dataDir, offline, ctx) {
+  const slice = unit.slice || { file: "chb01/chb01_03.edf", caseId: "chb01", datasetId: "chbmit", progress: "Slice 1 · chb01_03.edf" };
+  const prepared = await loadSliceInputs(slice, dataDir, offline, ctx && ctx.progress ? (msg, pct) => ctx.progress(msg, pct) : null);
+  const plan = prepared.job.plan;
+  const { planEegChunks, extractEegChunk } = require("../lib/line-length");
+  const chunks = planEegChunks(plan);
+  const packed = prepared.job.packed;
+  const parts = [];
+  let cursor = 0;
+  const chunkPlan = chunks.map((chunk) => {
+    const sliceBuf = extractEegChunk(packed, plan, chunk);
+    const entry = {
+      inputOffset: cursor,
+      inputCount: sliceBuf.length,
+      outputOffset: 0,
+      outputCount: chunk.outputCount,
+      params: [chunk.channelCount, chunk.sampleCount, plan.window, plan.step, chunk.windowCount, 0, 0, 0],
+      workgroupCount: chunk.dispatch[0],
+      scatter: {
+        windowStart: chunk.windowStart,
+        windowCount: chunk.windowCount,
+        channelStart: chunk.channelStart,
+        channelCount: chunk.channelCount,
+        totalChannels: plan.channels,
+      },
+    };
+    parts.push(sliceBuf);
+    cursor += sliceBuf.length;
+    return entry;
+  });
+  const inputBuffer = new Int32Array(cursor);
+  let offset = 0;
+  for (const part of parts) {
+    inputBuffer.set(part, offset);
+    offset += part.length;
+  }
+  const params = new Uint32Array([plan.channels, plan.samples, plan.window, plan.step, plan.windows, 0, 0, 0]);
+  return {
+    shaderId: "epilepsy-line-length",
+    inputBuffer: chunkPlan.length ? inputBuffer : packed,
+    outputLength: plan.windows * plan.channels,
+    params,
+    workgroupCount: Math.max(1, Math.ceil((plan.windows * plan.channels) / 64)),
+    chunkPlan: chunkPlan.length ? chunkPlan : null,
+    prepared,
+  };
+}
+
+function finishWebgpuJob(prepared, outputInt32) {
+  return finishLineLengthJob(prepared, outputInt32);
 }
 
 async function prepareLineLengthJob(unit, dataDir, offline) {
@@ -356,5 +407,7 @@ module.exports = {
   lineLengthJob,
   prepareLineLengthJob,
   finishLineLengthJob,
+  prepareWebgpuJob,
+  finishWebgpuJob,
   isChbmitSlice,
 };

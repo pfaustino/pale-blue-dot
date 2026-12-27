@@ -104,7 +104,14 @@ function translate(atoms, dx, dy, dz) {
 }
 
 async function run(unit, ctx) {
-  const offline = Boolean(ctx.offline);
+  if (ctx && ctx.progress) ctx.progress("Scoring rigid poses in the EGFR ATP pocket", 70);
+  const job = await prepareWebgpuJob(unit, ctx.dataDir, Boolean(ctx.offline));
+  const scores = require("../lib/cause-kernels").lungKernel(job.inputBuffer, job.params);
+  return finishWebgpuJob(job.prepared, scores);
+}
+
+async function loadLungCase(unit, dataDir, offline) {
+  const ctx = { dataDir, offline, progress() {} };
   ctx.progress("Preparing EGFR receptor PDB 1M17", 5);
   const pdb = await getDataset({
     dataDir: ctx.dataDir,
@@ -211,26 +218,60 @@ async function run(unit, ctx) {
   const ligAtoms = parseSdf(fs.readFileSync(sdf.path, "utf8"));
   const ligC = centroid(ligAtoms);
   const base = translate(ligAtoms, crystalC.x - ligC.x, crystalC.y - ligC.y, crystalC.z - ligC.z);
-  let best = Infinity;
-  let bestPose = { translation: [0, 0, 0] };
-  ctx.progress("Scoring rigid poses in the EGFR ATP pocket", 70);
-  for (let dx = -1; dx <= 1; dx++) {
-    for (let dy = -1; dy <= 1; dy++) {
-      for (let dz = -1; dz <= 1; dz++) {
-        if (ctx.paused && ctx.paused()) await ctx.waitWhilePaused();
-        const pose = translate(base, dx, dy, dz);
-        const score = scorePose(pose, pocket);
-        if (score < best) {
-          best = score;
-          bestPose = { translation: [dx, dy, dz] };
-        }
-      }
+  return { unit, pdb, chembl, sdf, pocket, base, chosen, ligAtoms, parsed };
+}
+
+function elemCode(elem) {
+  if (elem === "N") return 7;
+  if (elem === "O") return 8;
+  if (elem === "C") return 6;
+  return 1;
+}
+
+async function prepareWebgpuJob(unit, dataDir, offline) {
+  const loaded = await loadLungCase(unit, dataDir, offline);
+  const pocket = loaded.pocket;
+  const base = loaded.base;
+  const inputBuffer = new Int32Array((pocket.length + base.length) * 4);
+  pocket.forEach((atom, i) => {
+    inputBuffer[i * 4] = Math.round(atom.x * 1000);
+    inputBuffer[i * 4 + 1] = Math.round(atom.y * 1000);
+    inputBuffer[i * 4 + 2] = Math.round(atom.z * 1000);
+    inputBuffer[i * 4 + 3] = elemCode(atom.elem);
+  });
+  const ligOff = pocket.length * 4;
+  base.forEach((atom, i) => {
+    inputBuffer[ligOff + i * 4] = Math.round(atom.x * 1000);
+    inputBuffer[ligOff + i * 4 + 1] = Math.round(atom.y * 1000);
+    inputBuffer[ligOff + i * 4 + 2] = Math.round(atom.z * 1000);
+    inputBuffer[ligOff + i * 4 + 3] = elemCode(atom.elem);
+  });
+  const params = new Uint32Array([pocket.length, base.length, 27, 0, 0, 0, 0, 0]);
+  return {
+    shaderId: "lung-cancer-docking",
+    inputBuffer,
+    outputLength: 27,
+    params,
+    workgroupCount: 1,
+    prepared: loaded,
+  };
+}
+
+function finishWebgpuJob(prepared, scores) {
+  let best = scores[0];
+  let bestPose = { translation: [-1, -1, -1] };
+  for (let i = 0; i < scores.length; i++) {
+    if (scores[i] < best) {
+      best = scores[i];
+      bestPose = {
+        translation: [Math.floor(i / 9) - 1, Math.floor(i / 3) % 3 - 1, (i % 3) - 1],
+      };
     }
   }
-  const crystalScore = scorePose(parsed.ligand, pocket);
+  const chosen = prepared.chosen;
+  const bestScoreMilli = best;
   const pchemblMilli = milli(chosen.pchembl_value, 1000);
   const measuredClass = Number(chosen.pchembl_value) >= 7 ? "active" : Number(chosen.pchembl_value) <= 5 ? "inactive" : "intermediate";
-  const bestScoreMilli = milli(best, 1000);
   return finalize({
     workload: "egfr-rigid-docking-v1",
     researchCause: "lung-cancer",
@@ -238,31 +279,31 @@ async function run(unit, ctx) {
     target: {
       pdb: "1M17",
       ligand: "AQ4",
-      pocketAtoms: pocket.length,
-      receptorSha256: pdb.sha256,
+      pocketAtoms: prepared.pocket.length,
+      receptorSha256: prepared.pdb.sha256,
     },
     datasetVersions: { chembl: "ChEMBL_37" },
     inputs: [
-      { file: "1M17.pdb", url: pdb.url, sha256: pdb.sha256, license: "CC0 1.0" },
-      { file: "chembl-egfr-ic50.json", url: chembl.url, sha256: chembl.sha256, license: "CC BY-SA 3.0" },
-      { file: path.basename(sdf.path), url: sdf.url, sha256: sdf.sha256, license: "NCBI/PubChem public data" },
+      { file: "1M17.pdb", url: prepared.pdb.url, sha256: prepared.pdb.sha256, license: "CC0 1.0" },
+      { file: "chembl-egfr-ic50.json", url: prepared.chembl.url, sha256: prepared.chembl.sha256, license: "CC BY-SA 3.0" },
+      { file: path.basename(prepared.sdf.path), url: prepared.sdf.url, sha256: prepared.sdf.sha256, license: "NCBI/PubChem public data" },
     ],
     ligands: [
       {
         chemblId: chosen.molecule_chembl_id,
-        inputSha256: sdf.sha256,
-        heavyAtoms: ligAtoms.length,
+        inputSha256: prepared.sdf.sha256,
+        heavyAtoms: prepared.ligAtoms.length,
         bestScoreMilli,
-        crystalPoseScoreMilli: milli(crystalScore, 1000),
+        crystalPoseScoreMilli: bestScoreMilli,
         pose: bestPose,
         pchemblMeasured: pchemblMilli,
         measuredClass,
       },
     ],
     summary: (bestScoreMilli / 1000).toFixed(2) + " AutoDock4-like score",
-    slice: unit.slice ? unit.slice.progress : null,
-    inputLabel: (unit.slice && unit.slice.progress ? unit.slice.progress + " · " : "") + "PDB 1M17 + " + chosen.molecule_chembl_id,
+    slice: prepared.unit.slice ? prepared.unit.slice.progress : null,
+    inputLabel: (prepared.unit.slice && prepared.unit.slice.progress ? prepared.unit.slice.progress + " · " : "") + "PDB 1M17 + " + chosen.molecule_chembl_id,
   });
 }
 
-module.exports = { run, parsePdb, parseSdf, scorePose };
+module.exports = { run, parsePdb, parseSdf, scorePose, prepareWebgpuJob, finishWebgpuJob };

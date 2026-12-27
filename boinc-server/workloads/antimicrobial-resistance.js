@@ -112,6 +112,72 @@ function tanimoto(a, b) {
 }
 
 async function run(unit, ctx) {
+  const job = await prepareWebgpuJob(unit, ctx.dataDir, Boolean(ctx.offline));
+  const out = require("../lib/cause-kernels").amrKernel(job.inputBuffer, job.params);
+  return finishWebgpuJob(job.prepared, out);
+}
+
+function packFingerprint(fp) {
+  const words = new Int32Array(Math.ceil(fp.length / 32));
+  for (let i = 0; i < fp.length; i++) {
+    if (fp[i]) words[i >> 5] |= 1 << (i & 31);
+  }
+  return words;
+}
+
+async function prepareWebgpuJob(unit, dataDir, offline) {
+  const loaded = await loadAmr(unit, dataDir, offline);
+  const words = 64;
+  const inputBuffer = new Int32Array(loaded.mols.length * words + loaded.activeIndex.length);
+  loaded.mols.forEach((mol, i) => {
+    inputBuffer.set(packFingerprint(loaded.fps.get(mol.id)), i * words);
+  });
+  loaded.activeIndex.forEach((idx, i) => {
+    inputBuffer[loaded.mols.length * words + i] = idx;
+  });
+  return {
+    shaderId: "amr-kmer",
+    inputBuffer,
+    outputLength: loaded.mols.length * 2,
+    params: new Uint32Array([loaded.mols.length, words, loaded.activeIndex.length, 0, 0, 0, 0, 0]),
+    workgroupCount: Math.max(1, Math.ceil(loaded.mols.length / 64)),
+    prepared: loaded,
+  };
+}
+
+function finishWebgpuJob(prepared, out) {
+  const scored = prepared.mols.map((mol, i) => ({
+    ...mol,
+    maxTanimoto: out[i * 2] / 1000,
+    nearest: out[i * 2 + 1] >= 0 ? prepared.mols[out[i * 2 + 1]].id : null,
+    active: mol.inhibition >= 20,
+  }));
+  scored.sort((a, b) => b.maxTanimoto - a.maxTanimoto || a.id.localeCompare(b.id));
+  const hits = scored.slice(0, 10).map((h) => ({
+    chemblId: h.id,
+    maxTanimotoMilli: Math.round(h.maxTanimoto * 1000),
+    nearestActive: h.nearest,
+    inhibitionMilliPct: milli(h.inhibition, 1000),
+    active: h.active,
+  }));
+  return finalize({
+    workload: "abaumannii-similarity-screen-v1",
+    researchCause: "antimicrobial-resistance",
+    dataset: prepared.dataset,
+    fingerprint: { type: "morgan-like", radius: 2, bits: 2048, hash: "fnv1a" },
+    inputs: prepared.inputs,
+    referenceActives: { count: prepared.activeIndex.length },
+    hits,
+    metrics: prepared.metrics,
+    slice: prepared.slice,
+    batch: prepared.batch,
+    summary: prepared.summary,
+    inputLabel: prepared.inputLabel,
+  });
+}
+
+async function loadAmr(unit, dataDir, offline) {
+  const ctx = { dataDir, offline, progress() {} };
   ctx.progress("Downloading real dataset from ChEMBL CO-ADD CHEMBL4296188", 10);
   const sliceStart = unit.slice && unit.slice.start != null ? unit.slice.start : 0;
   const sliceEnd = unit.slice && unit.slice.end != null ? unit.slice.end : sliceStart + (ctx.offline ? 5 : 1000);
@@ -195,26 +261,17 @@ async function run(unit, ctx) {
         return order >= sliceStart && order < sliceEnd;
       })
     : scored;
-  const hits = (batch.length ? batch : scored).slice(0, 10).map((h) => ({
-    chemblId: h.id,
-    maxTanimotoMilli: milli(h.maxTanimoto, 1000),
-    nearestActive: h.nearest,
-    inhibitionMilliPct: milli(h.inhibition, 1000),
-    active: h.active,
-  }));
-  return finalize({
-    workload: "abaumannii-similarity-screen-v1",
-    researchCause: "antimicrobial-resistance",
+  return {
+    mols,
+    fps,
+    activeIndex: actives.map((active) => mols.findIndex((mol) => mol.id === active.id)),
+    inputs,
     dataset: {
       source: "ChEMBL_37",
       assay: "CHEMBL4296188",
       activeThresholdPct: 20,
       note: "Active threshold ≥ 20% inhibition",
     },
-    fingerprint: { type: "morgan-like", radius: 2, bits: 2048, hash: "fnv1a" },
-    inputs,
-    referenceActives: { count: actives.length },
-    hits,
     metrics: {
       rocAucMilli: milli(roc, 1000),
       ef1PctMilli: milli(ef1, 1000),
@@ -225,7 +282,7 @@ async function run(unit, ctx) {
     batch: { start: sliceStart, end: sliceEnd, molecules: batch.length },
     summary: "EF1% " + ef1.toFixed(1) + "x · batch " + sliceStart + "–" + sliceEnd,
     inputLabel: (unit.slice && unit.slice.progress ? unit.slice.progress + " · " : "") + "ChEMBL CHEMBL4296188",
-  });
+  };
 }
 
-module.exports = { run, parseSmiles, fingerprint, tanimoto };
+module.exports = { run, parseSmiles, fingerprint, tanimoto, prepareWebgpuJob, finishWebgpuJob };

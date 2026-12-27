@@ -154,6 +154,66 @@ function fftMag(re) {
 }
 
 async function run(unit, ctx) {
+  const job = await prepareWebgpuJob(unit, ctx.dataDir, Boolean(ctx.offline));
+  const out = require("../lib/cause-kernels").alzheimersKernel(job.inputBuffer, job.params);
+  return finishWebgpuJob(job.prepared, out);
+}
+
+async function prepareWebgpuJob(unit, dataDir, offline) {
+  const loaded = await loadAlzheimers(unit, dataDir, offline);
+  const inputBuffer = Int32Array.from(loaded.samples);
+  const params = new Uint32Array([loaded.nbchan, loaded.pntsUse, loaded.srate, 0, 0, 0, 0, 0]);
+  return {
+    shaderId: "alzheimers-spectral",
+    inputBuffer,
+    outputLength: loaded.nbchan * 5,
+    params,
+    workgroupCount: Math.max(1, Math.ceil(loaded.nbchan / 64)),
+    prepared: loaded,
+  };
+}
+
+function finishWebgpuJob(prepared, out) {
+  let theta = 0;
+  let alpha = 0;
+  let peak = 0;
+  const channels = prepared.nbchan;
+  for (let c = 0; c < channels; c++) {
+    const total = (out[c * 5] + out[c * 5 + 1] + out[c * 5 + 2] + out[c * 5 + 3]) || 1;
+    theta += out[c * 5 + 1] / total;
+    alpha += out[c * 5 + 2] / total;
+    peak += out[c * 5 + 4];
+  }
+  theta /= channels || 1;
+  alpha = alpha / (channels || 1) || 1e-9;
+  peak /= channels || 1;
+  const ratio = theta / alpha;
+  return finalize({
+    workload: "ad-eeg-spectral-slowing-v1",
+    researchCause: "alzheimers",
+    dataset: { id: "ds004504", subset: "derivatives", license: "CC0" },
+    inputs: prepared.inputs,
+    subjects: [{
+      id: prepared.row.id,
+      inputSha256: prepared.setSha,
+      group: prepared.row.group,
+      mmse: prepared.row.mmse,
+      channels,
+      srate: prepared.srate,
+      samples: prepared.pnts,
+      relThetaMicro: milli(theta, 1e6),
+      relAlphaMicro: milli(alpha, 1e6),
+      thetaAlphaMilli: milli(ratio, 1000),
+      alphaPeakMilliHz: milli(peak, 1000),
+    }],
+    summary: "theta/alpha " + ratio.toFixed(2),
+    slice: prepared.slice,
+    inputLabel: prepared.inputLabel,
+  });
+}
+
+async function loadAlzheimers(unit, dataDir, offline) {
+  const ctx = { dataDir, offline, progress() {} };
   const sub = (unit.slice && unit.slice.subject) || "sub-001";
   ctx.progress("Downloading real dataset from OpenNeuro ds004504 " + sub, 10);
   const participants = await getDataset({
@@ -205,37 +265,30 @@ async function run(unit, ctx) {
     const b = welchBand(use, srate);
     if (b) bands.push(b);
   }
-  const theta = mean(bands.map((b) => b.theta));
-  const alpha = mean(bands.map((b) => b.alpha)) || 1e-9;
-  const ratio = theta / alpha;
-  const peak = mean(bands.map((b) => b.peakF));
-  return finalize({
-    workload: "ad-eeg-spectral-slowing-v1",
-    researchCause: "alzheimers",
-    dataset: { id: "ds004504", subset: "derivatives", license: "CC0" },
+  const samples = [];
+  let pntsUse = 0;
+  for (let c = 0; c < nbchan; c++) {
+    const channel = [];
+    for (let s = 0; s < pnts; s++) channel.push(data[c + nbchan * s] || 0);
+    const use = channel.slice(0, Math.min(channel.length, offline ? channel.length : srate * 60));
+    pntsUse = use.length;
+    for (const value of use) samples.push(Math.round(value * 1000));
+  }
+  return {
+    samples,
+    nbchan,
+    pnts,
+    pntsUse,
+    srate,
+    row,
+    setSha: setFile.sha256,
     inputs: [
       { file: "participants.tsv", url: participants.url, sha256: participants.sha256, license: "CC0" },
       { file: setName, url: setFile.url, sha256: setFile.sha256, license: "CC0" },
     ],
-    subjects: [
-      {
-        id: row.id,
-        inputSha256: setFile.sha256,
-        group: row.group,
-        mmse: row.mmse,
-        channels: nbchan,
-        srate,
-        samples: pnts,
-        relThetaMicro: milli(theta, 1e6),
-        relAlphaMicro: milli(alpha, 1e6),
-        thetaAlphaMilli: milli(ratio, 1000),
-        alphaPeakMilliHz: milli(peak, 1000),
-      },
-    ],
-    summary: "theta/alpha " + ratio.toFixed(2),
     slice: unit.slice ? unit.slice.progress : null,
     inputLabel: (unit.slice && unit.slice.progress ? unit.slice.progress + " · " : "") + "OpenNeuro ds004504 " + sub,
-  });
+  };
 }
 
-module.exports = { run, readMatV5, welchBand };
+module.exports = { run, readMatV5, welchBand, prepareWebgpuJob, finishWebgpuJob };

@@ -14,6 +14,7 @@ const RESEARCH_CAUSES = [
     accent: "#ff4f8b",
     accent2: "#ff9ec0",
     noun: "slices",
+    shaderId: "lung-cancer-docking",
   },
   {
     id: "parkinsons",
@@ -28,6 +29,7 @@ const RESEARCH_CAUSES = [
     accent: "#8b6cff",
     accent2: "#c4b5ff",
     noun: "slices",
+    shaderId: "parkinsons-gait",
   },
   {
     id: "alzheimers",
@@ -42,6 +44,7 @@ const RESEARCH_CAUSES = [
     accent: "#2ec8ff",
     accent2: "#9ae6ff",
     noun: "slices",
+    shaderId: "alzheimers-spectral",
   },
   {
     id: "epilepsy",
@@ -78,6 +81,7 @@ const RESEARCH_CAUSES = [
     accent: "#1fe0a8",
     accent2: "#8af0d0",
     noun: "slices",
+    shaderId: "climate-oceans",
   },
   {
     id: "antimicrobial-resistance",
@@ -93,6 +97,7 @@ const RESEARCH_CAUSES = [
     accent: "#ff7a3d",
     accent2: "#ffb089",
     noun: "slices",
+    shaderId: "amr-kmer",
   },
   {
     id: "clean-energy",
@@ -107,6 +112,7 @@ const RESEARCH_CAUSES = [
     accent: "#b6f04a",
     accent2: "#ddf7a0",
     noun: "slices",
+    shaderId: "clean-energy-battery",
   },
 ];
 

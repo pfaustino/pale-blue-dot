@@ -759,7 +759,8 @@ class Coordinator {
     }
     const selected = this.laneState();
     const cause = unit && (unit.researchCause || workunits.DEFAULT_CAUSE_ID);
-    if (cause === "epilepsy" && selected.lane === "webgpu" && this.webgpuReady()) {
+    const shaderId = causeById(cause) && causeById(cause).shaderId;
+    if (shaderId && selected.lane === "webgpu" && this.webgpuReady()) {
       return "webgpu";
     }
     if (selected.lane === "webgpu" || selected.lane === "docker-gpu") {
@@ -788,8 +789,8 @@ class Coordinator {
     this.save();
 
     const timeoutMs = Math.max(unit.timeoutMs || 0, 180000);
-    if (computeLane === "webgpu" && role === "compute" && (unit.researchCause || workunits.DEFAULT_CAUSE_ID) === "epilepsy") {
-      await this.executeEpilepsyWebgpu(unit, role, clientId, startedAt, timeoutMs, gpuName);
+    if (computeLane === "webgpu" && role === "compute") {
+      await this.executeWebgpu(unit, role, clientId, startedAt, timeoutMs, gpuName);
       return;
     }
     if (computeLane === "webgpu" || computeLane === "docker-gpu") {
@@ -1121,19 +1122,31 @@ class Coordinator {
     return null;
   }
 
-  epilepsyEegBuffer(unitId) {
+  webgpuInputBuffer(unitId) {
     if (!this.active || this.active.unitId !== unitId || !this.active.webgpuJob) return null;
-    return this.active.webgpuJob.packed;
+    return this.active.webgpuJob.inputBuffer;
   }
 
-  async executeEpilepsyWebgpu(unit, role, clientId, startedAt, timeoutMs, gpuName) {
-    const epilepsy = require(path.join(this.projectDir, "workloads", "epilepsy.js"));
+  epilepsyEegBuffer(unitId) {
+    if (!this.active || this.active.unitId !== unitId || !this.active.webgpuJob) return null;
+    return this.active.webgpuJob.packed || this.active.webgpuJob.inputBuffer;
+  }
+
+  workloadModule(causeId) {
+    return require(path.join(this.projectDir, "workloads", causeId + ".js"));
+  }
+
+  async executeWebgpu(unit, role, clientId, startedAt, timeoutMs, gpuName) {
+    const cause = unit.researchCause || workunits.DEFAULT_CAUSE_ID;
+    const workload = this.workloadModule(cause);
+    if (!workload || typeof workload.prepareWebgpuJob !== "function" || typeof workload.finishWebgpuJob !== "function") {
+      throw new Error("workload " + cause + " does not export the Universal Loader WebGPU contract");
+    }
     if (!process.env.PBD_FIXTURE_DIR) {
       const fixtures = path.join(__dirname, "..", "fixtures");
       if (fs.existsSync(fixtures)) process.env.PBD_FIXTURE_DIR = fixtures;
     }
-    const prepared = await epilepsy.prepareLineLengthJob(unit, this.dataDir, process.env.PBD_OFFLINE === "1");
-    const plan = prepared.job.plan;
+    const job = await workload.prepareWebgpuJob(unit, this.dataDir, process.env.PBD_OFFLINE === "1");
     const handle = new BrowserHandle();
     this.active = {
       unitId: unit.unitId,
@@ -1151,21 +1164,31 @@ class Coordinator {
       handle,
       input: inputFor(unit),
       webgpuJob: {
-        packed: prepared.job.packed,
-        prepared,
+        inputBuffer: job.inputBuffer,
+        packed: (job.prepared && job.prepared.job && job.prepared.job.packed) || job.inputBuffer,
+        prepared: job.prepared,
+        finish: workload.finishWebgpuJob.bind(workload),
         meta: {
-          shaderId: "epilepsy-line-length",
-          channels: plan.channels,
-          samples: plan.samples,
-          window: plan.window,
-          step: plan.step,
-          windows: plan.windows,
-          outputCount: plan.windows * plan.channels,
-          dispatch: [Math.max(1, Math.ceil((plan.windows * plan.channels) / 64)), 1, 1],
+          shaderId: job.shaderId,
+          outputCount: job.outputLength,
+          outputLength: job.outputLength,
+          params: Array.from(job.params || []),
+          workgroupCount: job.workgroupCount,
+          dispatch: [Math.max(1, job.workgroupCount || 1), 1, 1],
+          chunkPlan: job.chunkPlan || null,
+          ...(job.prepared && job.prepared.job && job.prepared.job.plan
+            ? {
+                channels: job.prepared.job.plan.channels,
+                samples: job.prepared.job.plan.samples,
+                window: job.prepared.job.plan.window,
+                step: job.prepared.job.plan.step,
+                windows: job.prepared.job.plan.windows,
+              }
+            : {}),
         },
       },
     };
-    this.pushLog("Assigned " + unit.unitId + " (compute) lane=webgpu Universal Loader shader=epilepsy-line-length");
+    this.pushLog("Assigned " + unit.unitId + " (compute) lane=webgpu Universal Loader shader=" + job.shaderId);
     const timer = setTimeout(() => {
       handle.appendLog(JSON.stringify({ event: "error", error: "WebGPU compute timed out", lane: "webgpu" }));
       handle.finish(1, null);
@@ -1256,13 +1279,13 @@ class Coordinator {
       return { ok: true };
     }
     let output = body.output || null;
-    if (this.active.webgpuJob && output && Array.isArray(output.lineSums)) {
+    const values = output && (output.values || output.lineSums);
+    if (this.active.webgpuJob && Array.isArray(values)) {
       const expected = this.active.webgpuJob.meta.outputCount;
-      if (output.lineSums.length !== expected) {
-        return { ok: false, error: "line-length result size mismatch" };
+      if (values.length !== expected) {
+        return { ok: false, error: "webgpu result size mismatch" };
       }
-      const epilepsy = require(path.join(this.projectDir, "workloads", "epilepsy.js"));
-      output = epilepsy.finishLineLengthJob(this.active.webgpuJob.prepared, output.lineSums);
+      output = this.active.webgpuJob.finish(this.active.webgpuJob.prepared, Int32Array.from(values));
     }
     this.active.handle.appendLog(
       JSON.stringify({ event: "done", sha256: output && output.sha256, lane: "webgpu" })

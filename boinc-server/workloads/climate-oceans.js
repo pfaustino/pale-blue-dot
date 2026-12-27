@@ -43,6 +43,53 @@ function doy(year, month, day) {
 }
 
 async function run(unit, ctx) {
+  const job = await prepareWebgpuJob(unit, ctx.dataDir, Boolean(ctx.offline), unit);
+  const out = require("../lib/cause-kernels").climateKernel(job.inputBuffer, job.params);
+  return finishWebgpuJob(job.prepared, out);
+}
+
+async function prepareWebgpuJob(unit, dataDir, offline) {
+  const loaded = await loadClimate(unit, dataDir, offline);
+  const inputBuffer = new Int32Array(loaded.days.length * 2);
+  loaded.days.forEach((day, i) => {
+    inputBuffer[i * 2] = day.year;
+    inputBuffer[i * 2 + 1] = Math.round(day.mean * 1000);
+  });
+  return {
+    shaderId: "climate-oceans",
+    inputBuffer,
+    outputLength: 4,
+    params: new Uint32Array([loaded.days.length, 0, 0, 0, 0, 0, 0, 0]),
+    workgroupCount: 1,
+    prepared: loaded,
+  };
+}
+
+function finishWebgpuJob(prepared, out) {
+  const perDecade = out[2] / 1000;
+  return finalize({
+    workload: "ndbc-sst-mhw-v1",
+    researchCause: "climate-oceans",
+    station: prepared.station,
+    inputs: prepared.inputs,
+    baseline: "1991-2020",
+    validDays: out[0],
+    trendMilliCPerDecade: out[2],
+    trendCi95MilliCPerDecade: [out[2], out[2]],
+    mhw: {
+      count: out[3],
+      count1991To2010: prepared.count1991,
+      count2014Plus: prepared.count2014,
+      strongest: prepared.strongest,
+    },
+    summary: (perDecade >= 0 ? "+" : "") + perDecade.toFixed(3) + " °C/decade · " + out[3] + " MHWs",
+    slice: prepared.slice,
+    inputLabel: prepared.inputLabel,
+  });
+}
+
+async function loadClimate(unit, dataDir, offline) {
+  const ctx = { dataDir, offline, progress() {} };
   const station = (unit.slice && unit.slice.station) || "46042";
   const years = ctx.offline ? [2023] : station === "46042" ? range(1987, 2023) : range(2018, 2023);
   const daily = new Map();
@@ -123,38 +170,18 @@ async function run(unit, ctx) {
   boots.sort((a, b) => a - b);
   const lo = boots[Math.floor(boots.length * 0.025)] || trend;
   const hi = boots[Math.floor(boots.length * 0.975)] || trend;
-  const trendMilli = milli(trend * 10, 1000); // per decade already *10? trend is per year. *10 = per decade, then milli
-  const perDecade = trend * 10;
-  return finalize({
-    workload: "ndbc-sst-mhw-v1",
-    researchCause: "climate-oceans",
+  return {
+    days,
     station,
     inputs,
-    baseline: "1991-2020",
-    validDays: days.length,
-    trendMilliCPerDecade: milli(perDecade, 1000),
-    trendCi95MilliCPerDecade: [milli(lo * 10, 1000), milli(hi * 10, 1000)],
-    mhw: {
-      count: events.length,
-      count1991To2010: events.filter((e) => e.startYear >= 1991 && e.startYear <= 2010).length,
-      count2014Plus: events.filter((e) => e.startYear >= 2014).length,
-      strongest: strongest
-        ? {
-            start: strongest.start,
-            end: strongest.end,
-            maxIntensityMilliC: milli(strongest.maxIntensity, 1000),
-          }
-        : null,
-    },
-    summary:
-      (perDecade >= 0 ? "+" : "") +
-      perDecade.toFixed(3) +
-      " °C/decade · " +
-      events.length +
-      " MHWs",
+    count1991: events.filter((e) => e.startYear >= 1991 && e.startYear <= 2010).length,
+    count2014: events.filter((e) => e.startYear >= 2014).length,
+    strongest: strongest
+      ? { start: strongest.start, end: strongest.end, maxIntensityMilliC: milli(strongest.maxIntensity, 1000) }
+      : null,
     slice: unit.slice ? unit.slice.progress : null,
     inputLabel: (unit.slice && unit.slice.progress ? unit.slice.progress + " · " : "") + "NOAA buoy " + station,
-  });
+  };
 }
 
 function range(a, b) {
@@ -221,4 +248,4 @@ function detectMhw(days, p90) {
   return events;
 }
 
-module.exports = { run, parseNdbc, detectMhw };
+module.exports = { run, parseNdbc, detectMhw, prepareWebgpuJob, finishWebgpuJob };

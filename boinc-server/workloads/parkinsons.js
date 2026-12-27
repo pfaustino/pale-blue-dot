@@ -188,6 +188,49 @@ function voiceLoso(rows) {
 }
 
 async function run(unit, ctx) {
+  const job = await prepareWebgpuJob(unit, ctx.dataDir, Boolean(ctx.offline));
+  const out = require("../lib/cause-kernels").parkinsonsKernel(job.inputBuffer, job.params);
+  return finishWebgpuJob(job.prepared, out);
+}
+
+async function prepareWebgpuJob(unit, dataDir, offline) {
+  const loaded = await loadParkinsons(unit, dataDir, offline);
+  const inputBuffer = Int32Array.from(loaded.strides.map((s) => Math.round(s * 1000000)));
+  const params = new Uint32Array([inputBuffer.length, 0, 0, 0, 0, 0, 0, 0]);
+  return {
+    shaderId: "parkinsons-gait",
+    inputBuffer,
+    outputLength: 4,
+    params,
+    workgroupCount: 1,
+    prepared: loaded,
+  };
+}
+
+function finishWebgpuJob(prepared, out) {
+  const cv = out[2] / 1000;
+  const acc = prepared.acc;
+  return finalize({
+    workload: "pd-gait-voice-v1",
+    researchCause: "parkinsons",
+    inputs: prepared.inputs,
+    gait: {
+      file: prepared.gaitName,
+      group: prepared.group,
+      strides: out[0],
+      strideMeanMs: Math.round(out[1] / 1000),
+      strideCvMilliPct: out[2],
+      dfaAlphaMilli: out[3],
+    },
+    voice: prepared.voice,
+    summary: "stride CV " + cv.toFixed(2) + "% · voice LOSO accuracy " + acc.toFixed(3),
+    slice: prepared.slice,
+    inputLabel: prepared.inputLabel,
+  });
+}
+
+async function loadParkinsons(unit, dataDir, offline) {
+  const ctx = { dataDir, offline, progress() {} };
   ctx.progress("Downloading real dataset from UCI Parkinson's voice", 10);
   const voice = await getDataset({
     dataDir: ctx.dataDir,
@@ -229,21 +272,15 @@ async function run(unit, ctx) {
   const spec = tn + fp ? tn / (tn + fp) : 0;
   const acc = (tp + tn) / Math.max(1, tp + tn + fp + fn);
   const group = gaitName.includes("Pt") ? "PD" : "control";
-  return finalize({
-    workload: "pd-gait-voice-v1",
-    researchCause: "parkinsons",
+  return {
+    strides,
+    gaitName,
+    group,
+    acc,
     inputs: [
       { file: gaitName, url: gait.url, sha256: gait.sha256, license: "ODC-BY 1.0" },
       { file: "parkinsons.data", url: voice.url, sha256: voice.sha256, license: "CC BY 4.0" },
     ],
-    gait: {
-      file: path.basename(gait.path),
-      group,
-      strides: strides.length,
-      strideMeanMs: milli(mean(strides), 1000),
-      strideCvMilliPct: milli(cv, 1000),
-      dfaAlphaMilli: milli(alpha, 1000),
-    },
     voice: {
       subjects: loso.subjects,
       confusion: loso.confusion,
@@ -251,10 +288,9 @@ async function run(unit, ctx) {
       specificityMilli: milli(spec, 1000),
       accuracyMilli: milli(acc, 1000),
     },
-    summary: "stride CV " + cv.toFixed(2) + "% · voice LOSO accuracy " + acc.toFixed(3),
     slice: unit.slice ? unit.slice.progress : null,
     inputLabel: (unit.slice && unit.slice.progress ? unit.slice.progress + " · " : "") + gaitName + " + UCI 174 voice",
-  });
+  };
 }
 
-module.exports = { run, parseGait, strideCv, parseVoice, voiceLoso, auc };
+module.exports = { run, parseGait, strideCv, parseVoice, voiceLoso, auc, prepareWebgpuJob, finishWebgpuJob };

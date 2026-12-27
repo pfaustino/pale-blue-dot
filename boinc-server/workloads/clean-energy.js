@@ -57,6 +57,96 @@ function liCoordination(mat) {
 }
 
 async function run(unit, ctx) {
+  const job = await prepareWebgpuJob(unit, ctx.dataDir, Boolean(ctx.offline));
+  const out = require("../lib/cause-kernels").cleanEnergyKernel(job.inputBuffer, job.params);
+  return finishWebgpuJob(job.prepared, out);
+}
+
+async function prepareWebgpuJob(unit, dataDir, offline) {
+  const loaded = await loadClean(unit, dataDir, offline);
+  const inputBuffer = new Int32Array(loaded.slice.length * 4);
+  loaded.slice.forEach((mat, i) => {
+    const ehull = num(mat.ehull);
+    const gap = num(mat.mbj_bandgap) != null ? num(mat.mbj_bandgap) : num(mat.optb88vdw_bandgap);
+    const slme = num(mat.slme);
+    const hasLi = /Li/.test(mat.formula || "");
+    const anion = /[OSFPCl]/.test(mat.formula || "");
+    inputBuffer[i * 4] = ehull == null ? -1 : Math.round(ehull * 1e6);
+    inputBuffer[i * 4 + 1] = gap == null ? -1 : Math.round(gap * 1000);
+    inputBuffer[i * 4 + 2] = slme == null ? 0 : Math.round(slme * 1000);
+    inputBuffer[i * 4 + 3] = hasLi && anion ? 1 : 0;
+  });
+  return {
+    shaderId: "clean-energy-battery",
+    inputBuffer,
+    outputLength: loaded.slice.length * 3,
+    params: new Uint32Array([loaded.slice.length, 0, 0, 0, 0, 0, 0, 0]),
+    workgroupCount: Math.max(1, Math.ceil(loaded.slice.length / 64)),
+    prepared: loaded,
+  };
+}
+
+function finishWebgpuJob(prepared, out) {
+  let liBattery = 0;
+  let stable = 0;
+  const electrolytes = [];
+  const pv = [];
+  prepared.slice.forEach((mat, i) => {
+    if ((inputFlags(mat) & 1) !== 0) liBattery++;
+    if (out[i * 3 + 2]) stable++;
+    if (out[i * 3]) {
+      const geo = liCoordination(mat);
+      electrolytes.push({
+        jid: mat.jid,
+        formula: mat.formula || "",
+        ehullMicroEv: Math.round(num(mat.ehull) * 1e6),
+        bandgapMilliEv: Math.round((num(mat.mbj_bandgap) != null ? num(mat.mbj_bandgap) : num(mat.optb88vdw_bandgap)) * 1000),
+        liCoordinationMilli: milli(geo.coord, 1000),
+        liLiMinDistanceMilliAng: milli(geo.minLiLi, 1000),
+        spacegroup: mat.spg_symbol || null,
+        cartesian: Boolean(mat.atoms && mat.atoms.cartesian),
+      });
+    }
+    if (out[i * 3 + 1] > 0) {
+      pv.push({
+        jid: mat.jid,
+        formula: mat.formula || "",
+        slmeMilliPct: out[i * 3 + 1],
+        bandgapMilliEv: Math.round((num(mat.mbj_bandgap) != null ? num(mat.mbj_bandgap) : num(mat.optb88vdw_bandgap) || 0) * 1000),
+      });
+    }
+  });
+  electrolytes.sort((a, b) => b.bandgapMilliEv - a.bandgapMilliEv || a.jid.localeCompare(b.jid));
+  pv.sort((a, b) => b.slmeMilliPct - a.slmeMilliPct || a.jid.localeCompare(b.jid));
+  return finalize({
+    workload: "jarvis-clean-energy-screen-v1",
+    researchCause: "clean-energy",
+    dataset: prepared.dataset,
+    inputs: prepared.inputs,
+    slice: { startJid: prepared.slice[0] ? prepared.slice[0].jid : null, endJid: prepared.slice.length ? prepared.slice[prepared.slice.length - 1].jid : null },
+    counts: {
+      materials: prepared.slice.length,
+      liBatteryRelevant: liBattery,
+      stable,
+      electrolyteLike: electrolytes.length,
+    },
+    electrolyteCandidates: electrolytes.slice(0, 20),
+    pvCandidates: pv.slice(0, 10),
+    summary: electrolytes.length + " solid-electrolyte candidates",
+    sliceProgress: prepared.sliceProgress,
+    pass: prepared.pass,
+    inputLabel: prepared.inputLabel,
+  });
+}
+
+function inputFlags(mat) {
+  const hasLi = /Li/.test(mat.formula || "");
+  const anion = /[OSFPCl]/.test(mat.formula || "");
+  return hasLi && anion ? 1 : 0;
+}
+
+async function loadClean(unit, dataDir, offline) {
+  const ctx = { dataDir, offline, progress() {}, paused() { return false; }, async waitWhilePaused() {} };
   ctx.progress("Downloading real dataset from NIST JARVIS-DFT", 10);
   const zip = await getDataset({
     dataDir: ctx.dataDir,
@@ -112,11 +202,9 @@ async function run(unit, ctx) {
       });
     }
   }
-  electrolytes.sort((a, b) => b.bandgapMilliEv - a.bandgapMilliEv || a.jid.localeCompare(b.jid));
-  pv.sort((a, b) => b.slmeMilliPct - a.slmeMilliPct || a.jid.localeCompare(b.jid));
-  return finalize({
-    workload: "jarvis-clean-energy-screen-v1",
-    researchCause: "clean-energy",
+  return {
+    slice,
+    inputs: [{ file: path.basename(zip.path), url: zip.url, sha256: zip.sha256 }],
     dataset: {
       name: "JARVIS-DFT 3D",
       snapshot: "jdft_3d-12-12-2022",
@@ -124,24 +212,10 @@ async function run(unit, ctx) {
       license: "NIST / US Government work, public domain",
       note: "atoms.coords are Cartesian when atoms.cartesian is true",
     },
-    inputs: [{ file: path.basename(zip.path), url: zip.url, sha256: zip.sha256 }],
-    slice: {
-      startJid: slice[0] ? slice[0].jid : null,
-      endJid: slice.length ? slice[slice.length - 1].jid : null,
-    },
-    counts: {
-      materials: slice.length,
-      liBatteryRelevant: liBattery,
-      stable,
-      electrolyteLike: electrolytes.length,
-    },
-    electrolyteCandidates: electrolytes.slice(0, 20),
-    pvCandidates: pv.slice(0, 10),
-    summary: electrolytes.length + " solid-electrolyte candidates",
-    slice: unit.slice ? unit.slice.progress : null,
+    sliceProgress: unit.slice ? unit.slice.progress : null,
     pass: unit.slice && unit.slice.pass ? unit.slice.pass : "screen",
     inputLabel: (unit.slice && unit.slice.progress ? unit.slice.progress : "JARVIS-DFT batch") + (slice[0] ? " · " + slice[0].jid : ""),
-  });
+  };
 }
 
-module.exports = { run, loadMaterials, liCoordination };
+module.exports = { run, loadMaterials, liCoordination, prepareWebgpuJob, finishWebgpuJob };
