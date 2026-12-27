@@ -36,9 +36,9 @@ function readMatV5(buf) {
 function parseMatrix(buf, start, size) {
   let off = start;
   const end = start + size;
-  // flags
-  off = skipElement(buf, off);
-  // dims
+  const flagsEl = readElement(buf, off);
+  off = flagsEl.next;
+  const cls = flagsEl.data.length >= 4 ? flagsEl.data.readUInt32LE(0) & 0xff : 0;
   const dimsEl = readElement(buf, off);
   off = dimsEl.next;
   const dims = [];
@@ -46,6 +46,10 @@ function parseMatrix(buf, start, size) {
   const nameEl = readElement(buf, off);
   off = nameEl.next;
   const name = nameEl.data.toString("ascii").replace(/\0/g, "");
+  // Struct, cell, object, and sparse arrays are not EEG sample buffers.
+  if (cls === 1 || cls === 2 || cls === 3 || cls === 5 || off + 4 > end) {
+    return { name, value: null, dims };
+  }
   const dataEl = readElement(buf, off);
   const value = decodeNumeric(dataEl.type, dataEl.data, dims);
   return { name, value, dims };
@@ -77,14 +81,20 @@ function skipElement(buf, off) {
 function decodeNumeric(type, data, dims) {
   const n = dims.reduce((a, b) => a * b, 1) || 0;
   const out = [];
+  const width = type === 9 ? 8 : type === 7 || type === 5 || type === 6 ? 4 : type === 3 || type === 4 ? 2 : 1;
+  if (n > 0 && data.length < n * width) return null;
   if (type === 7) {
     for (let i = 0; i < n; i++) out.push(data.readFloatLE(i * 4));
   } else if (type === 9) {
     for (let i = 0; i < n; i++) out.push(data.readDoubleLE(i * 8));
+  } else if (type === 6) {
+    for (let i = 0; i < n; i++) out.push(data.readUInt32LE(i * 4));
   } else if (type === 5) {
     for (let i = 0; i < n; i++) out.push(data.readInt32LE(i * 4));
-  } else if (type === 3) {
+  } else if (type === 4) {
     for (let i = 0; i < n; i++) out.push(data.readUInt16LE(i * 2));
+  } else if (type === 3) {
+    for (let i = 0; i < n; i++) out.push(data.readInt16LE(i * 2));
   } else if (type === 2) {
     for (let i = 0; i < n; i++) out.push(data.readUInt8(i));
   } else if (type === 1) {
@@ -161,14 +171,39 @@ async function run(unit, ctx) {
 
 async function prepareWebgpuJob(unit, dataDir, offline) {
   const loaded = await loadAlzheimers(unit, dataDir, offline);
-  const inputBuffer = Int32Array.from(loaded.samples);
+  if (!loaded.samples.length || !loaded.nbchan || !loaded.pntsUse) {
+    throw new Error("Alzheimer EEG prepare found no usable samples for " + ((unit.slice && unit.slice.subject) || "sub-001"));
+  }
+  let maxAbs = 1;
+  for (const sample of loaded.samples) maxAbs = Math.max(maxAbs, Math.abs(sample));
+  let scale = 1;
+  while (Math.trunc(maxAbs / scale) > 2) scale *= 2;
+  const inputBuffer = new Int32Array(loaded.samples.length);
+  for (let i = 0; i < loaded.samples.length; i++) inputBuffer[i] = Math.trunc(loaded.samples[i] / scale);
   const params = new Uint32Array([loaded.nbchan, loaded.pntsUse, loaded.srate, 0, 0, 0, 0, 0]);
+  const bytes = inputBuffer.byteLength;
+  const chunkPlan = [];
+  if (bytes > 64 * 1024 * 1024) {
+    const channelsPerChunk = Math.max(1, Math.floor((64 * 1024 * 1024) / (loaded.pntsUse * 4)));
+    for (let start = 0; start < loaded.nbchan; start += channelsPerChunk) {
+      const channelCount = Math.min(channelsPerChunk, loaded.nbchan - start);
+      chunkPlan.push({
+        inputOffset: start * loaded.pntsUse,
+        inputCount: channelCount * loaded.pntsUse,
+        outputOffset: start * 5,
+        outputCount: channelCount * 5,
+        params: [channelCount, loaded.pntsUse, loaded.srate, 0, 0, 0, 0, 0],
+        workgroupCount: Math.max(1, Math.min(65535, Math.ceil(channelCount / 64))),
+      });
+    }
+  }
   return {
     shaderId: "alzheimers-spectral",
     inputBuffer,
     outputLength: loaded.nbchan * 5,
     params,
-    workgroupCount: Math.max(1, Math.ceil(loaded.nbchan / 64)),
+    workgroupCount: Math.max(1, Math.min(65535, Math.ceil(loaded.nbchan / 64))),
+    chunkPlan: chunkPlan.length ? chunkPlan : null,
     prepared: loaded,
   };
 }
@@ -253,18 +288,12 @@ async function loadAlzheimers(unit, dataDir, offline) {
   ctx.progress("Computing Welch band power and theta/alpha ratio", 60);
   const vars = readMatV5(fs.readFileSync(setFile.path));
   const data = vars.data;
+  if (!Array.isArray(data)) {
+    throw new Error("Alzheimer EEG file " + setName + " has no numeric data array");
+  }
   const srate = Array.isArray(vars.srate) ? vars.srate[0] : 500;
   const nbchan = Array.isArray(vars.nbchan) ? vars.nbchan[0] : 19;
   const pnts = Array.isArray(vars.pnts) ? vars.pnts[0] : Math.floor((data.length || 0) / nbchan);
-  const bands = [];
-  for (let c = 0; c < nbchan; c++) {
-    const channel = [];
-    for (let s = 0; s < pnts; s++) channel.push(data[c + nbchan * s] || 0);
-    // Use a prefix for speed on long recordings while remaining deterministic.
-    const use = channel.slice(0, Math.min(channel.length, ctx.offline ? channel.length : srate * 60));
-    const b = welchBand(use, srate);
-    if (b) bands.push(b);
-  }
   const samples = [];
   let pntsUse = 0;
   for (let c = 0; c < nbchan; c++) {
