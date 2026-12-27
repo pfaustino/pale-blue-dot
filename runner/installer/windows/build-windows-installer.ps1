@@ -2,46 +2,26 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 
 $Root = Resolve-Path (Join-Path $PSScriptRoot "..\..\..")
-$Runner = Join-Path $Root "runner"
 $Stage = Join-Path $PSScriptRoot "stage"
 $Dist = Join-Path $Root "dist"
-$NodeVersion = if ($env:PBD_NODE_VERSION) { $env:PBD_NODE_VERSION } else { "22.14.0" }
-$NodeZipName = "node-v$NodeVersion-win-x64.zip"
-$NodeUrl = "https://nodejs.org/dist/v$NodeVersion/$NodeZipName"
-$ShasumsUrl = "https://nodejs.org/dist/v$NodeVersion/SHASUMS256.txt"
-$Cache = Join-Path $env:TEMP "pale-blue-dot-node"
+$RunnerRs = Join-Path $Root "runner-rs"
 
-New-Item -ItemType Directory -Force -Path $Cache, $Dist | Out-Null
+New-Item -ItemType Directory -Force -Path $Dist | Out-Null
 if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 
-$ZipPath = Join-Path $Cache $NodeZipName
-if (-not (Test-Path $ZipPath)) {
-  Write-Host "Downloading $NodeUrl"
-  Invoke-WebRequest -UseBasicParsing -Uri $NodeUrl -OutFile $ZipPath
+Push-Location $RunnerRs
+try {
+  cargo build --release --locked
+  if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
+} finally {
+  Pop-Location
 }
 
-$ShasumsPath = Join-Path $Cache "SHASUMS256.txt"
-Invoke-WebRequest -UseBasicParsing -Uri $ShasumsUrl -OutFile $ShasumsPath
-$Shasums = Get-Content -Path $ShasumsPath -Raw
-$Expected = ($Shasums -split "`n" | Where-Object { $_ -match [regex]::Escape($NodeZipName) } | Select-Object -First 1).Split(" ")[0].Trim().ToLower()
-if (-not $Expected) { throw "Could not find SHA-256 for $NodeZipName in SHASUMS256.txt" }
-$Actual = (Get-FileHash -Algorithm SHA256 -Path $ZipPath).Hash.ToLower()
-if ($Actual -ne $Expected) { throw "Node.js zip SHA-256 mismatch. Expected $Expected got $Actual" }
-Write-Host "Verified Node.js $NodeVersion SHA-256 $Actual"
-
-$Extract = Join-Path $Cache "extract"
-if (Test-Path $Extract) { Remove-Item $Extract -Recurse -Force }
-Expand-Archive -Path $ZipPath -DestinationPath $Extract -Force
-$NodeHome = Get-ChildItem $Extract | Select-Object -First 1
-New-Item -ItemType Directory -Force -Path (Join-Path $Stage "runtime") | Out-Null
-Copy-Item (Join-Path $NodeHome.FullName "node.exe") (Join-Path $Stage "runtime\node.exe")
-
-Copy-Item (Join-Path $Runner "src") (Join-Path $Stage "src") -Recurse
-if (Test-Path (Join-Path $Stage "src\workloads")) { Remove-Item (Join-Path $Stage "src\workloads") -Recurse -Force }
-Copy-Item (Join-Path $Runner "fixtures") (Join-Path $Stage "fixtures") -Recurse
-Copy-Item (Join-Path $Runner "package.json") (Join-Path $Stage "package.json")
-Copy-Item (Join-Path $Runner "src\public") (Join-Path $Stage "public") -Recurse
+$RustExe = Join-Path $RunnerRs "target\release\pale-blue-dot-rs.exe"
+if (-not (Test-Path $RustExe)) { throw "pale-blue-dot-rs.exe was not built." }
+Copy-Item $RustExe (Join-Path $Stage "pale-blue-dot-rs.exe")
+Copy-Item (Join-Path $RunnerRs "public") (Join-Path $Stage "public") -Recurse
 Copy-Item (Join-Path $PSScriptRoot "Stop-PaleBlueDot.ps1") (Join-Path $Stage "Stop-PaleBlueDot.ps1")
 
 $PublishDir = Join-Path $PSScriptRoot "desktop-host\publish"
@@ -52,15 +32,19 @@ Copy-Item (Join-Path $PublishDir "PaleBlueDot.exe") (Join-Path $Stage "PaleBlueD
 
 $Forbidden = @(
   (Join-Path $Stage "workload"),
-  (Join-Path $Stage "src\workloads")
+  (Join-Path $Stage "src"),
+  (Join-Path $Stage "runtime"),
+  (Join-Path $Stage "fixtures")
 )
 foreach ($Path in $Forbidden) {
-  if (Test-Path $Path) { throw "Installer stage must not contain research workloads: $Path" }
+  if (Test-Path $Path) { throw "Installer stage must not contain $Path" }
 }
 $Bundled = Get-ChildItem -Path $Stage -Recurse -File | Where-Object {
-  $_.FullName -match '[\\/](workload|src[\\/]workloads)[\\/]' -or $_.Extension -eq ".wgsl"
+  $_.FullName -match '[\\/](workload|src[\\/]workloads|fixtures)[\\/]' -or $_.Extension -eq ".wgsl"
 }
-if ($Bundled) { throw "Installer stage contains research workload or shader files." }
+if ($Bundled) { throw "Installer stage contains research workload, dataset, or shader files." }
+if (-not (Test-Path (Join-Path $Stage "pale-blue-dot-rs.exe"))) { throw "Installer stage is missing pale-blue-dot-rs.exe" }
+if (-not (Test-Path (Join-Path $Stage "public\index.html"))) { throw "Installer stage is missing the dashboard UI" }
 
 $IsccCandidates = @(
   "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",

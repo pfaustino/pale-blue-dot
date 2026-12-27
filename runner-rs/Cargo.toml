@@ -1,0 +1,38 @@
+[package]
+name = "pale-blue-dot-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Pale Blue Dot native runner shell and wgpu Universal Loader"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "pale-blue-dot-rs"
+path = "src/main.rs"
+
+[lib]
+name = "pale_blue_dot_rs"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+axum = "0.7"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+flate2 = "1"
+hex = "0.4"
+pollster = "0.3"
+rayon = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "1"
+tokio = { version = "1", features = ["full"] }
+wgpu = "22"
+sysinfo = "0.31"
+
+[dev-dependencies]
+naga = { version = "22.1", features = ["wgsl-in"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tempfile = "3"

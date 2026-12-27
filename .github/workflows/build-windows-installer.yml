@@ -5,6 +5,7 @@ on:
   pull_request:
     paths:
       - "runner/**"
+      - "runner-rs/**"
       - "boinc-server/**"
       - ".github/workflows/build-windows-installer.yml"
 
@@ -21,6 +22,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "8.0.x"
@@ -34,9 +36,12 @@ jobs:
         run: |
           $stage = "runner/installer/windows/stage"
           if (Test-Path "$stage/workload") { throw "PaleBlueDot-Setup.exe stage contains workload/" }
-          if (Test-Path "$stage/src/workloads") { throw "PaleBlueDot-Setup.exe stage contains src/workloads/" }
-          $hits = Get-ChildItem -Path $stage -Recurse -File | Where-Object { $_.FullName -match '[\\/](workload|src[\\/]workloads)[\\/]' -or $_.Extension -eq ".wgsl" }
-          if ($hits) { throw "PaleBlueDot-Setup.exe stage contains research workload or shader files." }
+          if (Test-Path "$stage/src") { throw "PaleBlueDot-Setup.exe stage contains Node runner src/" }
+          if (Test-Path "$stage/runtime") { throw "PaleBlueDot-Setup.exe stage contains Node runtime/" }
+          if (Test-Path "$stage/fixtures") { throw "PaleBlueDot-Setup.exe stage contains fixtures/" }
+          if (-not (Test-Path "$stage/pale-blue-dot-rs.exe")) { throw "PaleBlueDot-Setup.exe stage is missing pale-blue-dot-rs.exe" }
+          $hits = Get-ChildItem -Path $stage -Recurse -File | Where-Object { $_.FullName -match '[\\/](workload|src[\\/]workloads|fixtures)[\\/]' -or $_.Extension -eq ".wgsl" }
+          if ($hits) { throw "PaleBlueDot-Setup.exe stage contains research workload, dataset, or shader files." }
           if (-not (Test-Path "dist/PaleBlueDot-Setup.exe")) { throw "PaleBlueDot-Setup.exe was not built." }
           if (-not (Test-Path "dist/boinc/boinc-manifest.json")) { throw "boinc-manifest.json was not packed." }
           if (-not (Test-Path "dist/boinc/pale-blue-dot-workloads.zip")) { throw "workload bundle was not packed." }
@@ -61,6 +66,6 @@ jobs:
             gh release create pilot-latest "$EXE" "$BUNDLE" "$MANIFEST" \
               --prerelease \
               --title "Pale Blue Dot Windows Pilot (Latest)" \
-              --notes "Standalone single-window Windows installer (bundled Node.js + WebView2 desktop app)." \
-              --target cursor/local-runner-pilot-5115
+              --notes "Standalone single-window Windows installer (native pale-blue-dot-rs + WebView2 desktop app)." \
+              --target cursor/rust-runner-port-fb7c
           fi

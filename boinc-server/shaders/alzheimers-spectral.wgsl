@@ -25,7 +25,9 @@ var<private> GOERTZEL_Q13: array<i32, 128> = array<i32, 128>(
 );
 
 fn goertzel(start: u32, n: u32, k: u32) -> i32 {
-  let coeff = GOERTZEL_Q13[k];
+  // Naga/WGSL cannot dynamically index a const array; copy into a local var.
+  var table = GOERTZEL_Q13;
+  let coeff = table[k];
   var s1 = 0;
   var s2 = 0;
   for (var i = 0u; i < n; i = i + 1u) {

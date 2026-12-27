@@ -30,8 +30,7 @@ Name: "desktopicon"; Description: "Create a &Desktop shortcut"; GroupDescription
 Name: "startup"; Description: "Start Pale Blue Dot when Windows starts"; GroupDescription: "Startup:"; Flags: unchecked
 
 [Files]
-Source: "stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "workload\*,src\workloads\*"
-Source: "stage\package.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "workload\*,src\*,runtime\*,fixtures\*,*.wgsl"
 
 [Icons]
 Name: "{group}\Pale Blue Dot"; Filename: "{app}\PaleBlueDot.exe"; WorkingDir: "{app}"
