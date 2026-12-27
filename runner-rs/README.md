@@ -50,3 +50,15 @@ Open [http://localhost:4180](http://localhost:4180) for the dashboard.
 Useful environment variables match the Node runner: `PBD_DATA_DIR`,
 `PBD_OFFLINE`, `PBD_BOINC_SERVER_URL`, `PBD_BOINC_MANIFEST_URL`,
 `PBD_RESEARCH_CAUSE`, `PBD_COMPUTE_LANE`, `PBD_FIXTURE_DIR`.
+
+To cross-verify with other devices, point the runner at a coordinator:
+
+```bash
+PBD_BOINC_SERVER_URL=https://coordinator.example run --port 4180
+```
+
+If that variable is unset, the runner reads `coordinatorUrl` from the
+pilot-latest `boinc-manifest.json` at runtime. The coordinator address is
+not compiled into `pale-blue-dot-rs`. If the coordinator is down during a
+deploy, the runner keeps the cached workloads, shows that status on the
+dashboard, and retries.

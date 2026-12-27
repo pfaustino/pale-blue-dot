@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sys
 import tempfile
 import threading
@@ -18,14 +19,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from coordinator.app import CoordinatorApp, serve  # noqa: E402
-from coordinator.workloads import sha256_file  # noqa: E402
-from experiment.hash_sweep import format_output, sweep_digest  # noqa: E402
+from coordinator.workloads import CAUSE_IDS, sha256_file  # noqa: E402
 
-
-def result_sha_for_payload(payload: dict) -> str:
-    digest = sweep_digest(payload["seed"], int(payload["start"]), int(payload["count"]))
-    text = format_output(payload["seed"], int(payload["start"]), int(payload["count"]), digest)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+DUMMY_A = "aa" * 32
+DUMMY_B = "bb" * 32
 
 
 class CoordinatorClient:
@@ -41,7 +38,7 @@ class CoordinatorClient:
             headers={"Content-Type": "application/json"} if body is not None else {},
         )
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with urllib.request.urlopen(req, timeout=10) as resp:
                 raw = resp.read()
                 ctype = resp.headers.get("Content-Type", "")
                 if "json" in ctype:
@@ -58,6 +55,7 @@ class CoordinatorClient:
 
 class CoordinatorTests(unittest.TestCase):
     def setUp(self) -> None:
+        os.environ["PBD_OFFLINE"] = "1"
         self.tmp = tempfile.TemporaryDirectory()
         self.app = CoordinatorApp(Path(self.tmp.name), lease_ttl_sec=1)
         self.server = serve("127.0.0.1", 0, self.app)
@@ -114,10 +112,22 @@ class CoordinatorTests(unittest.TestCase):
         status, manifest = self.client.request("GET", "/boinc-manifest.json")
         self.assertEqual(status, 200)
         self.assertEqual(manifest["workload_sha256"], self.app.zip_sha256)
+        self.assertEqual(manifest["sha256"], self.app.zip_sha256)
+        self.assertEqual(manifest["bundle"], "pale-blue-dot-workloads.zip")
+        self.assertEqual(manifest["protocol"], "pbd-boinc-coordinator/1")
+        self.assertTrue(manifest["coordinatorUrl"].startswith("http://"))
+        self.assertEqual(manifest["coordinator"]["url"], manifest["coordinatorUrl"])
+        cause_ids = [cause["id"] for cause in manifest["causes"]]
+        self.assertEqual(cause_ids, list(CAUSE_IDS))
+
+        status, alias = self.client.request("GET", "/api/boinc/manifest")
+        self.assertEqual(status, 200)
+        self.assertEqual(alias["sha256"], manifest["sha256"])
 
         status, blob = self.client.request("GET", "/workloads/pale-blue-dot-workloads.zip")
         self.assertEqual(status, 200)
         self.assertEqual(hashlib.sha256(blob).hexdigest(), self.app.zip_sha256)
+        self.assertIn(b"project.json", blob)
 
         status, checksum = self.client.request(
             "GET", "/workloads/pale-blue-dot-workloads.zip.sha256"
@@ -125,6 +135,30 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(checksum.decode("utf-8").strip(), self.app.zip_sha256)
         self.assertEqual(sha256_file(self.app.zip_path), self.app.zip_sha256)
+
+    def test_all_seven_causes_lease_catalog_slices(self) -> None:
+        for cause_id in CAUSE_IDS:
+            device = f"dev-{cause_id}"
+            self.register(device, f"contrib-{cause_id}", cause_id)
+            status, lease = self.lease(device, cause_id)
+            self.assertEqual(status, 200, lease)
+            self.assertEqual(lease["cause_id"], cause_id)
+            payload = lease["payload"]
+            self.assertEqual(payload["cause_id"], cause_id)
+            self.assertIsInstance(payload["slice"], dict)
+            self.assertTrue(payload["slice"].get("id"))
+            self.assertEqual(lease["work_unit_id"], f"{cause_id}-t{payload['tier']}-{payload['slice_index']:04d}")
+
+    def test_two_replicas_receive_identical_catalog_payloads(self) -> None:
+        self.register("dev-a", "contrib-a", "lung-cancer")
+        self.register("dev-b", "contrib-b", "lung-cancer")
+        status_a, lease_a = self.lease("dev-a", "lung-cancer")
+        status_b, lease_b = self.lease("dev-b", "lung-cancer")
+        self.assertEqual(status_a, 200, lease_a)
+        self.assertEqual(status_b, 200, lease_b)
+        self.assertEqual(lease_a["work_unit_id"], lease_b["work_unit_id"])
+        self.assertEqual(lease_a["payload"], lease_b["payload"])
+        self.assertNotEqual(lease_a["replica_slot"], lease_b["replica_slot"])
 
     def test_two_of_two_quorum_match_records_contributors(self) -> None:
         self.register("dev-a", "contrib-a", "lung-cancer")
@@ -137,14 +171,16 @@ class CoordinatorTests(unittest.TestCase):
         self.assertNotEqual(lease_a["device_id"], lease_b["device_id"])
         self.assertNotEqual(lease_a["replica_slot"], lease_b["replica_slot"])
 
-        digest = result_sha_for_payload(lease_a["payload"])
-        status, first = self.submit(lease_a, digest, "contrib-a")
+        status, first = self.submit(lease_a, DUMMY_A, "contrib-a")
         self.assertEqual(status, 200, first)
         self.assertEqual(first["status"], "awaiting_quorum")
-        status, second = self.submit(lease_b, digest, "contrib-b")
+        status, unit = self.client.request("GET", f"/api/boinc/unit/{lease_a['work_unit_id']}")
+        self.assertEqual(status, 200, unit)
+        self.assertEqual(unit["status"], "leased")
+        status, second = self.submit(lease_b, DUMMY_A, "contrib-b")
         self.assertEqual(status, 200, second)
         self.assertEqual(second["status"], "verified")
-        self.assertEqual(second["result_sha256"], digest)
+        self.assertEqual(second["result_sha256"], DUMMY_A)
 
         records = self.app.store.ledger_records()
         self.assertEqual(len(records), 1)
@@ -157,6 +193,9 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertGreaterEqual(stats["verified_work_units"], 1)
         self.assertEqual(stats["recent_verified"][0]["work_unit_id"], lease_a["work_unit_id"])
+        status, unit = self.client.request("GET", f"/api/boinc/unit/{lease_a['work_unit_id']}")
+        self.assertEqual(unit["status"], "verified")
+        self.assertEqual(unit["verified_sha256"], DUMMY_A)
 
     def test_same_device_cannot_take_both_replicas(self) -> None:
         self.register("dev-a", "contrib-a", "lung-cancer")
@@ -173,10 +212,8 @@ class CoordinatorTests(unittest.TestCase):
         _, lease_a = self.lease("dev-a", "alzheimers")
         _, lease_b = self.lease("dev-b", "alzheimers")
         self.assertEqual(lease_a["work_unit_id"], lease_b["work_unit_id"])
-        good = result_sha_for_payload(lease_a["payload"])
-        bad = "ab" * 32
-        self.submit(lease_a, good, "contrib-a")
-        status, mismatch = self.submit(lease_b, bad, "contrib-b")
+        self.submit(lease_a, DUMMY_A, "contrib-a")
+        status, mismatch = self.submit(lease_b, DUMMY_B, "contrib-b")
         self.assertEqual(status, 200, mismatch)
         self.assertEqual(mismatch["status"], "tiebreak")
 
@@ -184,7 +221,7 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(status, 200, lease_c)
         self.assertEqual(lease_c["work_unit_id"], lease_a["work_unit_id"])
         self.assertEqual(lease_c["replica_slot"], 3)
-        status, verified = self.submit(lease_c, good, "contrib-c")
+        status, verified = self.submit(lease_c, DUMMY_A, "contrib-c")
         self.assertEqual(status, 200, verified)
         self.assertEqual(verified["status"], "verified")
         record = self.app.store.ledger_records()[-1]
@@ -192,17 +229,34 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(contributors, {"contrib-a", "contrib-c"})
 
     def test_lease_expiry_reassigns_replica(self) -> None:
-        self.register("dev-a", "contrib-a", "ocean-modeling")
-        self.register("dev-b", "contrib-b", "ocean-modeling")
-        status, lease_a = self.lease("dev-a", "ocean-modeling")
+        self.register("dev-a", "contrib-a", "climate-oceans")
+        self.register("dev-b", "contrib-b", "climate-oceans")
+        status, lease_a = self.lease("dev-a", "climate-oceans")
         self.assertEqual(status, 200, lease_a)
         time.sleep(1.2)
-        status, lease_b = self.lease("dev-b", "ocean-modeling")
+        status, lease_b = self.lease("dev-b", "climate-oceans")
         self.assertEqual(status, 200, lease_b)
         self.assertEqual(lease_b["work_unit_id"], lease_a["work_unit_id"])
         self.assertEqual(lease_b["replica_slot"], lease_a["replica_slot"])
-        status, expired = self.submit(lease_a, "cd" * 32, "contrib-a")
+        status, expired = self.submit(lease_a, DUMMY_A, "contrib-a")
         self.assertEqual(status, 409, expired)
+
+    def test_renew_keeps_long_jobs_from_expiring(self) -> None:
+        self.register("dev-a", "contrib-a", "parkinsons")
+        status, lease = self.lease("dev-a", "parkinsons")
+        self.assertEqual(status, 200, lease)
+        time.sleep(0.6)
+        status, renewed = self.client.request(
+            "POST",
+            "/api/boinc/renew",
+            {"work_unit_id": lease["work_unit_id"], "device_id": "dev-a"},
+        )
+        self.assertEqual(status, 200, renewed)
+        self.assertGreater(renewed["lease_expires_at"], lease["lease_expires_at"])
+        time.sleep(0.6)
+        status, submitted = self.submit(lease, DUMMY_A, "contrib-a")
+        self.assertEqual(status, 200, submitted)
+        self.assertEqual(submitted["status"], "awaiting_quorum")
 
     def test_stay_on_cause_rejects_other_cause(self) -> None:
         self.register("dev-a", "contrib-a", "lung-cancer")
@@ -212,6 +266,30 @@ class CoordinatorTests(unittest.TestCase):
         status, lease = self.lease("dev-a", "lung-cancer")
         self.assertEqual(status, 200, lease)
         self.assertEqual(lease["cause_id"], "lung-cancer")
+
+    def test_upstream_manifest_does_not_loop_back_to_self(self) -> None:
+        host, port = self.server.server_address
+        self.app.upstream_manifest_url = f"http://{host}:{port}/boinc-manifest.json"
+        status, manifest = self.client.request("GET", "/boinc-manifest.json")
+        self.assertEqual(status, 200, manifest)
+        self.assertEqual(
+            manifest.get("upstream_manifest_error"),
+            "skipped upstream manifest that points at this coordinator",
+        )
+        self.assertEqual(manifest["sha256"], self.app.zip_sha256)
+
+    def test_no_work_available_when_cause_is_exhausted_for_device_pair(self) -> None:
+        self.register("dev-a", "contrib-a", "clean-energy")
+        leased = []
+        while True:
+            status, payload = self.lease("dev-a", "clean-energy")
+            if status == 404:
+                self.assertIn("no work available", payload["error"])
+                break
+            self.assertEqual(status, 200, payload)
+            leased.append(payload["work_unit_id"])
+            self.assertLess(len(leased), 50)
+        self.assertGreaterEqual(len(leased), 1)
 
 
 if __name__ == "__main__":

@@ -12,7 +12,12 @@ from typing import Any
 from urllib.parse import urlparse
 
 from coordinator.store import CoordinatorError, Store
-from coordinator.workloads import build_workload_zip, manifest_dict, sha256_file
+from coordinator.workloads import (
+    BUNDLE_NAME,
+    manifest_dict,
+    pack_universal_loader,
+    seed_units_from_project,
+)
 
 
 class CoordinatorApp:
@@ -24,12 +29,19 @@ class CoordinatorApp:
         upstream_manifest_url: str = "",
     ):
         self.data_dir = data_dir
-        self.store = Store(data_dir, lease_ttl_sec=lease_ttl_sec)
         self.public_base_url = public_base_url.rstrip("/")
         self.upstream_manifest_url = upstream_manifest_url
-        self.zip_path = data_dir / "pale-blue-dot-workloads.zip"
-        self.zip_sha256 = build_workload_zip(self.zip_path)
-        (data_dir / "pale-blue-dot-workloads.zip.sha256").write_text(
+        packed = pack_universal_loader(data_dir)
+        self.zip_path = packed["bundle_path"]
+        self.zip_sha256 = packed["sha256"]
+        self.packed_manifest = packed["manifest"]
+        self.project = packed["project"]
+        self.store = Store(
+            data_dir,
+            lease_ttl_sec=lease_ttl_sec,
+            units=seed_units_from_project(self.project),
+        )
+        (data_dir / f"{BUNDLE_NAME}.sha256").write_text(
             self.zip_sha256 + "\n", encoding="utf-8"
         )
 
@@ -39,17 +51,38 @@ class CoordinatorApp:
         host = handler.headers.get("Host") or "127.0.0.1"
         return f"http://{host}"
 
+    def _upstream_points_at_self(self, handler: BaseHTTPRequestHandler) -> bool:
+        raw = (self.upstream_manifest_url or "").strip()
+        if not raw:
+            return False
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        self_hosts = {"127.0.0.1", "localhost", "0.0.0.0"}
+        request_host = (handler.headers.get("Host") or "").split(":")[0].lower()
+        if request_host:
+            self_hosts.add(request_host)
+        if self.public_base_url:
+            public_host = urlparse(self.public_base_url).hostname
+            if public_host:
+                self_hosts.add(public_host.lower())
+        path = parsed.path.rstrip("/") or "/"
+        self_paths = {"/boinc-manifest.json", "/api/boinc/manifest"}
+        return host in self_hosts and path in self_paths
+
     def manifest(self, handler: BaseHTTPRequestHandler) -> dict[str, Any]:
-        local = manifest_dict(self.base_url(handler), self.zip_sha256)
-        if not self.upstream_manifest_url:
+        local = manifest_dict(self.base_url(handler), self.zip_sha256, self.packed_manifest)
+        if not self.upstream_manifest_url or self._upstream_points_at_self(handler):
+            if self.upstream_manifest_url and self._upstream_points_at_self(handler):
+                local["upstream_manifest_error"] = "skipped upstream manifest that points at this coordinator"
             return local
         try:
             with urllib.request.urlopen(self.upstream_manifest_url, timeout=10) as resp:
                 upstream = json.loads(resp.read().decode("utf-8"))
             if isinstance(upstream, dict):
-                merged = dict(upstream)
-                merged.setdefault("coordinator", local)
-                merged.setdefault("workload_sha256", self.zip_sha256)
+                merged = dict(local)
+                for key in ("releaseNotes", "publishedAt"):
+                    if key in upstream and key not in merged:
+                        merged[key] = upstream[key]
                 return merged
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError):
             local["upstream_manifest_error"] = "upstream manifest unavailable"
@@ -98,10 +131,13 @@ def make_handler(app: CoordinatorApp):
                 if path == "/health":
                     self._json(200, {"ok": True, "service": "pbd-boinc-coordinator"})
                     return
-                if path == "/boinc-manifest.json":
+                if path in ("/boinc-manifest.json", "/api/boinc/manifest"):
                     self._json(200, app.manifest(self))
                     return
-                if path == "/workloads/pale-blue-dot-workloads.zip":
+                if path in (
+                    "/workloads/pale-blue-dot-workloads.zip",
+                    "/api/boinc/download/pale-blue-dot-workloads.zip",
+                ):
                     data = app.zip_path.read_bytes()
                     self._send(200, data, "application/zip")
                     return
@@ -114,6 +150,10 @@ def make_handler(app: CoordinatorApp):
                     return
                 if path == "/api/boinc/stats":
                     self._json(200, app.store.stats())
+                    return
+                if path.startswith("/api/boinc/unit/"):
+                    work_unit_id = path[len("/api/boinc/unit/") :]
+                    self._json(200, app.store.unit_status(work_unit_id))
                     return
                 self._json(404, {"error": "not found"})
             except CoordinatorError as exc:
@@ -128,6 +168,9 @@ def make_handler(app: CoordinatorApp):
                     return
                 if path == "/api/boinc/lease":
                     self._json(200, app.store.lease(body))
+                    return
+                if path == "/api/boinc/renew":
+                    self._json(200, app.store.renew(body))
                     return
                 if path == "/api/boinc/submit":
                     self._json(200, app.store.submit(body))

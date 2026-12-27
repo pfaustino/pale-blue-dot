@@ -15,17 +15,30 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Lint
         run: ./boinc-pilot/scripts/lint.sh
       - name: Unit and coordinator tests
+        env:
+          PBD_OFFLINE: "1"
         run: ./boinc-pilot/scripts/test.sh
 
   coordinator-image:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Build Railway coordinator image
-        run: docker build -t pbd-coordinator:ci ./boinc-pilot
+      - name: Confirm Railway Dockerfile has no VOLUME instruction
+        run: |
+          if grep -E '^[[:space:]]*VOLUME[[:space:]]' boinc-pilot/Dockerfile; then
+            echo "Railway rejects Dockerfile VOLUME instructions"
+            exit 1
+          fi
+      - name: Build Railway coordinator image from repository root
+        run: docker build -t pbd-coordinator:ci -f boinc-pilot/Dockerfile .
+      - name: Build Railway coordinator image from boinc-pilot root
+        run: docker build -t pbd-coordinator:pilot-root ./boinc-pilot
       - name: Health check
         run: |
           docker run -d --name pbd-coord -p 18080:8080 -e PORT=8080 -e PBD_DATA_DIR=/data pbd-coordinator:ci

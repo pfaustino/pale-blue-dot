@@ -1,31 +1,34 @@
-"""Build and describe the runtime workload bundle runners download."""
+"""Build and describe the runtime Universal Loader bundle runners download."""
 
 from __future__ import annotations
 
 import hashlib
 import json
+import os
+import shutil
+import subprocess
+import urllib.request
 import zipfile
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
-EXPERIMENT = ROOT / "experiment"
-
-CAUSES = (
-    {
-        "cause_id": "lung-cancer",
-        "title": "Lung cancer",
-        "units": 4,
-    },
-    {
-        "cause_id": "alzheimers",
-        "title": "Alzheimer's",
-        "units": 4,
-    },
-    {
-        "cause_id": "ocean-modeling",
-        "title": "Ocean modeling",
-        "units": 4,
-    },
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BUNDLE_NAME = "pale-blue-dot-workloads.zip"
+CAUSE_IDS = (
+    "lung-cancer",
+    "parkinsons",
+    "alzheimers",
+    "epilepsy",
+    "climate-oceans",
+    "antimicrobial-resistance",
+    "clean-energy",
+)
+DEFAULT_RELEASE_MANIFEST_URL = (
+    "https://github.com/pfaustino/pale-blue-dot/releases/download/pilot-latest/boinc-manifest.json"
+)
+DEFAULT_RELEASE_BUNDLE_URL = (
+    "https://github.com/pfaustino/pale-blue-dot/releases/download/pilot-latest/pale-blue-dot-workloads.zip"
 )
 
 
@@ -37,59 +40,196 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def build_workload_zip(dest: Path) -> str:
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _pack_js_candidates() -> list[Path]:
+    env_path = os.environ.get("PBD_PACK_JS")
+    candidates = []
+    if env_path:
+        candidates.append(Path(env_path))
+    candidates.extend(
+        [
+            REPO_ROOT / "boinc-server" / "pack.js",
+            Path("/app/boinc-server/pack.js"),
+            ROOT / "boinc-server" / "pack.js",
+        ]
+    )
+    return candidates
+
+
+def find_pack_js() -> Path | None:
+    for candidate in _pack_js_candidates():
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _node_bin() -> str | None:
+    return shutil.which("node") or shutil.which("nodejs")
+
+
+def _download(url: str, dest: Path) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.write(EXPERIMENT / "hash_sweep.py", arcname="hash_sweep.py")
-        archive.write(EXPERIMENT / "sample-input.txt", arcname="sample-input.txt")
-        archive.writestr(
-            "README.txt",
-            "Pale Blue Dot Phase 1 workload bundle.\n"
-            "Run hash_sweep.py against the leased payload and return the SHA-256 "
-            "of the output file bytes.\n",
-        )
-    return sha256_file(dest)
+    with urllib.request.urlopen(url, timeout=60) as resp:
+        dest.write_bytes(resp.read())
 
 
-def seed_units() -> list[dict]:
+def _download_release_bundle(out_dir: Path) -> dict[str, Any]:
+    manifest_url = os.environ.get("PBD_RELEASE_MANIFEST_URL") or DEFAULT_RELEASE_MANIFEST_URL
+    bundle_url = os.environ.get("PBD_RELEASE_BUNDLE_URL") or DEFAULT_RELEASE_BUNDLE_URL
+    manifest_path = out_dir / "boinc-manifest.json"
+    bundle_path = out_dir / BUNDLE_NAME
+    _download(manifest_url, manifest_path)
+    _download(bundle_url, bundle_path)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    digest = sha256_file(bundle_path)
+    expected = manifest.get("sha256") or manifest.get("workload_sha256")
+    if expected and expected != digest:
+        raise RuntimeError("downloaded Universal Loader bundle SHA-256 mismatch")
+    manifest["sha256"] = digest
+    return {
+        "bundle_path": bundle_path,
+        "manifest": manifest,
+        "sha256": digest,
+        "project": read_project_from_zip(bundle_path),
+    }
+
+
+def pack_universal_loader(out_dir: Path) -> dict[str, Any]:
+    """Pack the Universal Loader bundle, or download the published release bundle."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pack_js = find_pack_js()
+    node = _node_bin()
+    if pack_js is None or node is None:
+        return _download_release_bundle(out_dir)
+    env = os.environ.copy()
+    subprocess.run(
+        [node, str(pack_js), str(out_dir)],
+        check=True,
+        env=env,
+        cwd=str(pack_js.parent),
+    )
+    manifest_path = out_dir / "boinc-manifest.json"
+    bundle_path = out_dir / BUNDLE_NAME
+    if not manifest_path.is_file() or not bundle_path.is_file():
+        raise RuntimeError("Universal Loader packer did not write the manifest and bundle")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    digest = sha256_file(bundle_path)
+    if manifest.get("sha256") != digest:
+        raise RuntimeError("packed Universal Loader bundle SHA-256 mismatch")
+    return {
+        "bundle_path": bundle_path,
+        "manifest": manifest,
+        "sha256": digest,
+        "project": read_project_from_zip(bundle_path),
+    }
+
+
+def read_project_from_zip(bundle_path: Path) -> dict[str, Any]:
+    with zipfile.ZipFile(bundle_path) as archive:
+        raw = archive.read("project.json")
+    project = json.loads(raw.decode("utf-8"))
+    if not isinstance(project, dict) or not project.get("causes"):
+        raise RuntimeError("workload bundle is missing project.json causes")
+    return project
+
+
+def _tier_slices(spec: dict[str, Any], offline: bool) -> list[dict[str, Any]]:
+    if offline:
+        slices = spec.get("offlineSlices") or spec.get("slices") or []
+    else:
+        slices = spec.get("slices") or spec.get("offlineSlices") or []
+    return [item for item in slices if isinstance(item, dict)]
+
+
+def seed_units_from_project(project: dict[str, Any], offline: bool | None = None) -> list[dict]:
+    """Turn packed catalog slices into coordinator work units for all 7 causes."""
+    if offline is None:
+        offline = os.environ.get("PBD_OFFLINE") == "1"
+    catalogs = project.get("catalogs") or {}
+    causes = project.get("causes") or []
     units: list[dict] = []
-    for cause in CAUSES:
-        for index in range(cause["units"]):
-            start = index * 250
-            payload = {
-                "seed": f"pale-blue-dot:{cause['cause_id']}:{index}",
-                "start": start,
-                "count": 250,
-            }
-            units.append(
-                {
-                    "work_unit_id": f"{cause['cause_id']}-{index:03d}",
-                    "cause_id": cause["cause_id"],
-                    "payload": payload,
+    for cause in causes:
+        cause_id = cause.get("id")
+        if not cause_id:
+            continue
+        catalog = catalogs.get(cause_id) or {}
+        max_tier = int(catalog.get("maxTier") or 1)
+        seed_offset = int(cause.get("seedOffset") or 0)
+        unit_index = 0
+        tiers = catalog.get("tiers") or {}
+        for tier in range(1, max_tier + 1):
+            spec = tiers.get(str(tier)) or tiers.get(tier) or {}
+            if not isinstance(spec, dict):
+                continue
+            for slice_index, slice_obj in enumerate(_tier_slices(spec, offline)):
+                unit_index += 1
+                slice_id = str(slice_obj.get("id") or f"slice-{slice_index}")
+                payload = {
+                    "cause_id": cause_id,
+                    "tier": tier,
+                    "slice_index": slice_index,
+                    "slice_id": slice_id,
+                    "seed": 1000 + unit_index * 17 + seed_offset,
+                    "slice": slice_obj,
                 }
-            )
+                units.append(
+                    {
+                        "work_unit_id": f"{cause_id}-t{tier}-{slice_index:04d}",
+                        "cause_id": cause_id,
+                        "payload": payload,
+                    }
+                )
+    if not units:
+        raise RuntimeError("packed catalogs produced no work units")
+    missing = [cause_id for cause_id in CAUSE_IDS if not any(u["cause_id"] == cause_id for u in units)]
+    if missing:
+        raise RuntimeError(f"packed catalogs missing work units for: {', '.join(missing)}")
     return units
 
 
-def manifest_dict(base_url: str, zip_sha256: str) -> dict:
+def seed_units() -> list[dict]:
+    """Compatibility helper used by tests that pack into a temp directory."""
+    packed_dir = Path(os.environ.get("PBD_PACKED_DIR") or "")
+    if packed_dir and (packed_dir / BUNDLE_NAME).is_file():
+        project = read_project_from_zip(packed_dir / BUNDLE_NAME)
+        return seed_units_from_project(project)
+    raise RuntimeError("seed_units requires a packed Universal Loader bundle")
+
+
+def manifest_dict(base_url: str, zip_sha256: str, packed_manifest: dict[str, Any] | None = None) -> dict:
     base = base_url.rstrip("/")
-    return {
-        "name": "pale-blue-dot",
-        "protocol": "pbd-boinc-coordinator/1",
-        "workload_url": f"{base}/workloads/pale-blue-dot-workloads.zip",
-        "workload_sha256": zip_sha256,
-        "checksum_url": f"{base}/workloads/pale-blue-dot-workloads.zip.sha256",
-        "causes": [
-            {"cause_id": cause["cause_id"], "title": cause["title"]} for cause in CAUSES
-        ],
-        "endpoints": {
-            "health": f"{base}/health",
-            "register": f"{base}/api/boinc/register",
-            "lease": f"{base}/api/boinc/lease",
-            "submit": f"{base}/api/boinc/submit",
-            "stats": f"{base}/api/boinc/stats",
-        },
-    }
+    packed = dict(packed_manifest or {})
+    bundle_url = f"{base}/workloads/{BUNDLE_NAME}"
+    packed.update(
+        {
+            "name": packed.get("name") or packed.get("project") or "pale-blue-dot",
+            "project": packed.get("project") or "pale-blue-dot",
+            "protocol": "pbd-boinc-coordinator/1",
+            "bundle": BUNDLE_NAME,
+            "sha256": zip_sha256,
+            "url": bundle_url,
+            "downloadPath": f"/workloads/{BUNDLE_NAME}",
+            "workload_url": bundle_url,
+            "workload_sha256": zip_sha256,
+            "checksum_url": f"{base}/workloads/{BUNDLE_NAME}.sha256",
+            "coordinatorUrl": base,
+            "coordinator": {"url": base},
+            "endpoints": {
+                "health": f"{base}/health",
+                "manifest": f"{base}/boinc-manifest.json",
+                "register": f"{base}/api/boinc/register",
+                "lease": f"{base}/api/boinc/lease",
+                "renew": f"{base}/api/boinc/renew",
+                "submit": f"{base}/api/boinc/submit",
+                "stats": f"{base}/api/boinc/stats",
+                "unit": f"{base}/api/boinc/unit",
+            },
+        }
+    )
+    return packed
 
 
 def write_json(path: Path, payload: dict) -> None:

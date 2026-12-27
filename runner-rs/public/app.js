@@ -265,6 +265,14 @@ function renderGpuReadout(status) {
 function render(status) {
   renderGpuReadout(status);
   renderProgress(status);
+  kv(document.getElementById("coordinator"), [
+    ["Connection", status.coordinatorConnected ? "Connected" : (status.coordinatorUrl ? "Not connected" : "Not configured")],
+    ["Coordinator", status.coordinatorUrl || "pilot-latest GitHub release"],
+    ["Device", status.deviceId || "local only"],
+    ["Status", status.coordinatorStatus || status.boincStatus || "—"],
+    ["Verification", status.verificationStatus || "—"],
+  ]);
+
   const hw = status.hardware;
   kv(document.getElementById("hardware"), [
     ["OS", hw.platformLabel + " " + hw.osRelease],
@@ -375,6 +383,8 @@ function render(status) {
       activeEmpty.textContent = status.boincStatus || "Waiting for BOINC scheduling server";
     } else if (lane.selected && lane.selected.waiting) {
       activeEmpty.textContent = lane.selected.reason;
+    } else if (status.coordinatorUrl && status.coordinatorStatus) {
+      activeEmpty.textContent = status.coordinatorStatus;
     } else if (status.catalogComplete && status.catalogComplete[status.researchCause]) {
       activeEmpty.textContent = status.catalogProgress || "Catalog complete.";
     } else if (!status.continuous && status.queueDrained) {

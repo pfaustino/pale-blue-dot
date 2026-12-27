@@ -2,6 +2,14 @@ name: Build Windows installer
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "runner/**"
+      - "runner-rs/**"
+      - "boinc-server/**"
+      - ".github/workflows/build-windows-installer.yml"
   pull_request:
     paths:
       - "runner/**"
@@ -52,6 +60,7 @@ jobs:
           path: dist/PaleBlueDot-Setup.exe
           if-no-files-found: error
       - name: Publish pilot-latest release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

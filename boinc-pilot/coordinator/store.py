@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from coordinator.workloads import seed_units
+from coordinator.workloads import seed_units_from_project
 
 
 class CoordinatorError(Exception):
@@ -20,7 +20,13 @@ class CoordinatorError(Exception):
 
 
 class Store:
-    def __init__(self, data_dir: Path, lease_ttl_sec: int = 120):
+    def __init__(
+        self,
+        data_dir: Path,
+        lease_ttl_sec: int = 120,
+        units: list[dict[str, Any]] | None = None,
+        project: dict[str, Any] | None = None,
+    ):
         self.data_dir = data_dir
         self.lease_ttl_sec = lease_ttl_sec
         self.data_dir.mkdir(parents=True, exist_ok=True)
@@ -32,7 +38,11 @@ class Store:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._init_schema()
-        self._seed_if_empty()
+        if units is None:
+            if project is None:
+                raise CoordinatorError(500, "coordinator store requires packed catalog work units")
+            units = seed_units_from_project(project)
+        self._seed_if_empty(units)
 
     def close(self) -> None:
         with self._lock:
@@ -84,12 +94,28 @@ class Store:
         )
         self._conn.commit()
 
-    def _seed_if_empty(self) -> None:
+    def _payload_is_catalog_unit(self, payload_json: str) -> bool:
+        try:
+            payload = json.loads(payload_json)
+        except json.JSONDecodeError:
+            return False
+        return isinstance(payload, dict) and isinstance(payload.get("slice"), dict)
+
+    def _reseed(self) -> None:
+        self._conn.execute("DELETE FROM replicas")
+        self._conn.execute("DELETE FROM work_units")
+        self._conn.execute("DELETE FROM quorum_events")
+        self._conn.commit()
+
+    def _seed_if_empty(self, units: list[dict[str, Any]]) -> None:
         count = self._conn.execute("SELECT COUNT(*) FROM work_units").fetchone()[0]
         if count:
-            return
+            sample = self._conn.execute("SELECT payload_json FROM work_units LIMIT 1").fetchone()
+            if sample and self._payload_is_catalog_unit(sample["payload_json"]):
+                return
+            self._reseed()
         now = time.time()
-        for unit in seed_units():
+        for unit in units:
             self._conn.execute(
                 """
                 INSERT INTO work_units (work_unit_id, cause_id, payload_json, status, created_at)
@@ -154,6 +180,18 @@ class Store:
                 "SELECT cause_id FROM volunteers WHERE device_id = ?", (device_id,)
             ).fetchone()
             stay_cause = cause_id or (existing["cause_id"] if existing else None)
+            allow_switch = bool(body.get("allow_cause_switch") or body.get("allowCauseSwitch"))
+            if (
+                existing
+                and existing["cause_id"]
+                and cause_id
+                and existing["cause_id"] != cause_id
+                and not allow_switch
+            ):
+                raise CoordinatorError(
+                    409,
+                    f"stay-on-cause: device is bound to {existing['cause_id']}, not {cause_id}",
+                )
             self._conn.execute(
                 """
                 INSERT INTO volunteers (
@@ -267,6 +305,7 @@ class Store:
                 now,
             )
             self._conn.commit()
+            payload = json.loads(candidate["payload_json"])
             return {
                 "work_unit_id": candidate["work_unit_id"],
                 "replica_slot": candidate["slot"],
@@ -275,8 +314,85 @@ class Store:
                 "contributor_id": volunteer["contributor_id"],
                 "lease_expires_at": expires,
                 "lease_ttl_sec": self.lease_ttl_sec,
-                "payload": json.loads(candidate["payload_json"]),
+                "payload": payload,
             }
+
+    def renew(self, body: dict[str, Any]) -> dict[str, Any]:
+        work_unit_id = _require(body, "work_unit_id")
+        device_id = _require(body, "device_id")
+        now = time.time()
+        with self._lock:
+            self._expire_leases(now)
+            replica = self._conn.execute(
+                """
+                SELECT * FROM replicas
+                WHERE work_unit_id = ? AND device_id = ? AND status = 'leased'
+                """,
+                (work_unit_id, device_id),
+            ).fetchone()
+            if replica is None:
+                raise CoordinatorError(409, "no active lease for this device and work unit")
+            expires = now + self.lease_ttl_sec
+            self._conn.execute(
+                """
+                UPDATE replicas SET lease_expires_at = ? WHERE replica_id = ?
+                """,
+                (expires, replica["replica_id"]),
+            )
+            self._conn.execute(
+                "UPDATE volunteers SET last_seen = ? WHERE device_id = ?",
+                (now, device_id),
+            )
+            self._event(
+                work_unit_id,
+                "lease_renewed",
+                {"device_id": device_id, "replica_id": replica["replica_id"], "lease_expires_at": expires},
+                now,
+            )
+            self._conn.commit()
+            return {
+                "work_unit_id": work_unit_id,
+                "device_id": device_id,
+                "replica_slot": replica["slot"],
+                "lease_expires_at": expires,
+                "lease_ttl_sec": self.lease_ttl_sec,
+            }
+
+    def unit_status(self, work_unit_id: str) -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            self._expire_leases(now)
+            self._conn.commit()
+            unit = self._conn.execute(
+                "SELECT * FROM work_units WHERE work_unit_id = ?", (work_unit_id,)
+            ).fetchone()
+            if unit is None:
+                raise CoordinatorError(404, "unknown work unit")
+            replicas = self._conn.execute(
+                """
+                SELECT slot, device_id, status, result_sha256
+                FROM replicas WHERE work_unit_id = ? ORDER BY slot ASC
+                """,
+                (work_unit_id,),
+            ).fetchall()
+        submitted = [row for row in replicas if row["status"] == "submitted"]
+        return {
+            "work_unit_id": unit["work_unit_id"],
+            "cause_id": unit["cause_id"],
+            "status": unit["status"],
+            "verified_sha256": unit["verified_sha256"],
+            "submitted": len(submitted),
+            "needed": 2 if unit["status"] != "tiebreak" else 3,
+            "replicas": [
+                {
+                    "slot": row["slot"],
+                    "device_id": row["device_id"],
+                    "status": row["status"],
+                    "result_sha256": row["result_sha256"],
+                }
+                for row in replicas
+            ],
+        }
 
     def submit(self, body: dict[str, Any]) -> dict[str, Any]:
         work_unit_id = _require(body, "work_unit_id")

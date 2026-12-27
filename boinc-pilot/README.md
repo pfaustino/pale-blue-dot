@@ -23,7 +23,9 @@ Target footprint: one small Railway service, about $5/month, plus a volume.
    repo root, set `RAILWAY_DOCKERFILE_PATH=boinc-pilot/Dockerfile`.
 4. Attach a volume mounted at `/data`.
 5. Set the health check path to `/health`.
-6. Generate a public domain. Runners use that URL as `PBD_BOINC_SERVER_URL`.
+6. Generate a public domain. After this coordinator is live, the
+   pilot-latest runtime manifest advertises that address as `coordinatorUrl`.
+   Runners can also override it with `PBD_BOINC_SERVER_URL`.
 
 `railway.json` records the Dockerfile builder and `/health` check for
 services that still read config-as-code. On newer Railway projects, set
@@ -66,6 +68,8 @@ Docker:
 ```bash
 docker build -t pbd-coordinator ./boinc-pilot
 docker run --rm -p 8080:8080 -v pbd-data:/data -e PORT=8080 pbd-coordinator
+# or from the repository root:
+# docker build -t pbd-coordinator -f boinc-pilot/Dockerfile .
 ```
 
 ## Phase 0.5 stock BOINC harness
