@@ -60,12 +60,16 @@ jobs:
           EXE="dist/PaleBlueDot-Setup.exe"
           BUNDLE="dist/boinc/pale-blue-dot-workloads.zip"
           MANIFEST="dist/boinc/boinc-manifest.json"
+          NOTES="Standalone single-window Windows installer powered by the native pale-blue-dot-rs runner and WebView2 desktop host. Workloads and WGSL shaders download separately from the BOINC bundle."
           if gh release view pilot-latest >/dev/null 2>&1; then
             gh release upload pilot-latest "$EXE" "$BUNDLE" "$MANIFEST" --clobber
+            gh release edit pilot-latest \
+              --title "Pale Blue Dot Windows Pilot (Latest)" \
+              --notes "$NOTES"
           else
             gh release create pilot-latest "$EXE" "$BUNDLE" "$MANIFEST" \
               --prerelease \
               --title "Pale Blue Dot Windows Pilot (Latest)" \
-              --notes "Standalone single-window Windows installer (native pale-blue-dot-rs + WebView2 desktop app)." \
-              --target cursor/rust-runner-port-fb7c
+              --notes "$NOTES" \
+              --target "${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
           fi

@@ -48,3 +48,9 @@ runner/installer/windows/desktop-host/obj/
 runner/installer/windows/desktop-host/publish/
 runner-rs/target/
 runner-rs/data/
+
+# BOINC pilot runtime
+boinc-pilot/.env
+boinc-pilot/**/__pycache__/
+boinc-pilot/**/*.pyc
+boinc-pilot/data/

@@ -1,0 +1,536 @@
+"""Durable coordinator state: SQLite for leases, JSONL for the verified ledger."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from coordinator.workloads import seed_units
+
+
+class CoordinatorError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+class Store:
+    def __init__(self, data_dir: Path, lease_ttl_sec: int = 120):
+        self.data_dir = data_dir
+        self.lease_ttl_sec = lease_ttl_sec
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.data_dir / "coordinator.sqlite"
+        self.ledger_path = self.data_dir / "verified.jsonl"
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._init_schema()
+        self._seed_if_empty()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _init_schema(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS volunteers (
+                device_id TEXT PRIMARY KEY,
+                contributor_id TEXT NOT NULL,
+                cause_id TEXT,
+                capabilities_json TEXT NOT NULL,
+                registered_at REAL NOT NULL,
+                last_seen REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS work_units (
+                work_unit_id TEXT PRIMARY KEY,
+                cause_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                verified_sha256 TEXT,
+                created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS replicas (
+                replica_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                work_unit_id TEXT NOT NULL,
+                slot INTEGER NOT NULL,
+                device_id TEXT,
+                contributor_id TEXT,
+                status TEXT NOT NULL,
+                lease_expires_at REAL,
+                result_sha256 TEXT,
+                compute_lane TEXT,
+                compute_ms INTEGER,
+                summary TEXT,
+                submitted_at REAL,
+                UNIQUE(work_unit_id, slot),
+                FOREIGN KEY(work_unit_id) REFERENCES work_units(work_unit_id)
+            );
+            CREATE TABLE IF NOT EXISTS quorum_events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                work_unit_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                detail_json TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
+            """
+        )
+        self._conn.commit()
+
+    def _seed_if_empty(self) -> None:
+        count = self._conn.execute("SELECT COUNT(*) FROM work_units").fetchone()[0]
+        if count:
+            return
+        now = time.time()
+        for unit in seed_units():
+            self._conn.execute(
+                """
+                INSERT INTO work_units (work_unit_id, cause_id, payload_json, status, created_at)
+                VALUES (?, ?, ?, 'open', ?)
+                """,
+                (unit["work_unit_id"], unit["cause_id"], json.dumps(unit["payload"]), now),
+            )
+            for slot in (1, 2):
+                self._conn.execute(
+                    """
+                    INSERT INTO replicas (work_unit_id, slot, status)
+                    VALUES (?, ?, 'available')
+                    """,
+                    (unit["work_unit_id"], slot),
+                )
+        self._conn.commit()
+
+    def _expire_leases(self, now: float) -> None:
+        expired = self._conn.execute(
+            """
+            SELECT replica_id, work_unit_id, device_id FROM replicas
+            WHERE status = 'leased' AND lease_expires_at IS NOT NULL AND lease_expires_at < ?
+            """,
+            (now,),
+        ).fetchall()
+        for row in expired:
+            self._conn.execute(
+                """
+                UPDATE replicas
+                SET status = 'available', device_id = NULL, contributor_id = NULL,
+                    lease_expires_at = NULL
+                WHERE replica_id = ?
+                """,
+                (row["replica_id"],),
+            )
+            self._event(
+                row["work_unit_id"],
+                "lease_expired",
+                {"device_id": row["device_id"], "replica_id": row["replica_id"]},
+                now,
+            )
+
+    def _event(self, work_unit_id: str, kind: str, detail: dict, now: float) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO quorum_events (work_unit_id, kind, detail_json, created_at)
+            VALUES (?, ?, ?, ?)
+            """,
+            (work_unit_id, kind, json.dumps(detail, sort_keys=True), now),
+        )
+
+    def register(self, body: dict[str, Any]) -> dict[str, Any]:
+        device_id = _require(body, "device_id")
+        contributor_id = _require(body, "contributor_id")
+        capabilities = body.get("capabilities") or {}
+        if not isinstance(capabilities, dict):
+            raise CoordinatorError(400, "capabilities must be an object")
+        cause_id = body.get("cause_id") or body.get("causeId")
+        now = time.time()
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT cause_id FROM volunteers WHERE device_id = ?", (device_id,)
+            ).fetchone()
+            stay_cause = cause_id or (existing["cause_id"] if existing else None)
+            self._conn.execute(
+                """
+                INSERT INTO volunteers (
+                    device_id, contributor_id, cause_id, capabilities_json, registered_at, last_seen
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(device_id) DO UPDATE SET
+                    contributor_id = excluded.contributor_id,
+                    cause_id = COALESCE(excluded.cause_id, volunteers.cause_id),
+                    capabilities_json = excluded.capabilities_json,
+                    last_seen = excluded.last_seen
+                """,
+                (
+                    device_id,
+                    contributor_id,
+                    stay_cause,
+                    json.dumps(capabilities, sort_keys=True),
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM volunteers WHERE device_id = ?", (device_id,)
+            ).fetchone()
+        return {
+            "device_id": row["device_id"],
+            "contributor_id": row["contributor_id"],
+            "cause_id": row["cause_id"],
+            "capabilities": json.loads(row["capabilities_json"]),
+        }
+
+    def lease(self, body: dict[str, Any]) -> dict[str, Any]:
+        device_id = _require(body, "device_id")
+        cause_id = body.get("causeId") or body.get("cause_id")
+        if not cause_id:
+            raise CoordinatorError(400, "causeId is required")
+        now = time.time()
+        with self._lock:
+            self._expire_leases(now)
+            volunteer = self._conn.execute(
+                "SELECT * FROM volunteers WHERE device_id = ?", (device_id,)
+            ).fetchone()
+            if volunteer is None:
+                raise CoordinatorError(404, "device is not registered")
+            stay = volunteer["cause_id"]
+            if stay and stay != cause_id:
+                raise CoordinatorError(
+                    409,
+                    f"stay-on-cause: device is bound to {stay}, not {cause_id}",
+                )
+            if not stay:
+                self._conn.execute(
+                    "UPDATE volunteers SET cause_id = ?, last_seen = ? WHERE device_id = ?",
+                    (cause_id, now, device_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE volunteers SET last_seen = ? WHERE device_id = ?",
+                    (now, device_id),
+                )
+
+            # Prefer a unit that already has one submitted replica from another device.
+            candidate = self._conn.execute(
+                """
+                SELECT r.replica_id, r.work_unit_id, r.slot, u.payload_json, u.cause_id
+                FROM replicas r
+                JOIN work_units u ON u.work_unit_id = r.work_unit_id
+                WHERE u.cause_id = ?
+                  AND u.status IN ('open', 'leased', 'tiebreak')
+                  AND r.status = 'available'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM replicas other
+                    WHERE other.work_unit_id = r.work_unit_id
+                      AND other.device_id = ?
+                      AND other.status IN ('leased', 'submitted')
+                  )
+                ORDER BY (
+                    SELECT COUNT(*) FROM replicas s
+                    WHERE s.work_unit_id = r.work_unit_id
+                      AND s.status IN ('leased', 'submitted')
+                ) DESC, u.created_at ASC, r.work_unit_id ASC, r.slot ASC
+                LIMIT 1
+                """,
+                (cause_id, device_id),
+            ).fetchone()
+            if candidate is None:
+                self._conn.commit()
+                raise CoordinatorError(404, f"no work available for cause {cause_id}")
+
+            expires = now + self.lease_ttl_sec
+            self._conn.execute(
+                """
+                UPDATE replicas
+                SET status = 'leased', device_id = ?, contributor_id = ?, lease_expires_at = ?
+                WHERE replica_id = ?
+                """,
+                (device_id, volunteer["contributor_id"], expires, candidate["replica_id"]),
+            )
+            self._conn.execute(
+                "UPDATE work_units SET status = 'leased' WHERE work_unit_id = ? AND status = 'open'",
+                (candidate["work_unit_id"],),
+            )
+            self._event(
+                candidate["work_unit_id"],
+                "leased",
+                {
+                    "device_id": device_id,
+                    "slot": candidate["slot"],
+                    "lease_expires_at": expires,
+                },
+                now,
+            )
+            self._conn.commit()
+            return {
+                "work_unit_id": candidate["work_unit_id"],
+                "replica_slot": candidate["slot"],
+                "cause_id": candidate["cause_id"],
+                "device_id": device_id,
+                "contributor_id": volunteer["contributor_id"],
+                "lease_expires_at": expires,
+                "lease_ttl_sec": self.lease_ttl_sec,
+                "payload": json.loads(candidate["payload_json"]),
+            }
+
+    def submit(self, body: dict[str, Any]) -> dict[str, Any]:
+        work_unit_id = _require(body, "work_unit_id")
+        device_id = _require(body, "device_id")
+        contributor_id = _require(body, "contributor_id")
+        result_sha256 = _require(body, "result_sha256").lower()
+        if len(result_sha256) != 64 or any(c not in "0123456789abcdef" for c in result_sha256):
+            raise CoordinatorError(400, "result_sha256 must be a 64-character hex digest")
+        compute_lane = body.get("compute_lane") or "cpu"
+        compute_ms = int(body.get("compute_ms") or 0)
+        summary = body.get("summary") or ""
+        now = time.time()
+        with self._lock:
+            self._expire_leases(now)
+            replica = self._conn.execute(
+                """
+                SELECT * FROM replicas
+                WHERE work_unit_id = ? AND device_id = ? AND status = 'leased'
+                """,
+                (work_unit_id, device_id),
+            ).fetchone()
+            if replica is None:
+                raise CoordinatorError(409, "no active lease for this device and work unit")
+            if replica["lease_expires_at"] is not None and replica["lease_expires_at"] < now:
+                raise CoordinatorError(409, "lease expired")
+            unit = self._conn.execute(
+                "SELECT * FROM work_units WHERE work_unit_id = ?", (work_unit_id,)
+            ).fetchone()
+            if unit is None:
+                raise CoordinatorError(404, "unknown work unit")
+            if unit["status"] == "verified":
+                raise CoordinatorError(409, "work unit already verified")
+
+            self._conn.execute(
+                """
+                UPDATE replicas
+                SET status = 'submitted', contributor_id = ?, result_sha256 = ?,
+                    compute_lane = ?, compute_ms = ?, summary = ?, submitted_at = ?,
+                    lease_expires_at = NULL
+                WHERE replica_id = ?
+                """,
+                (
+                    contributor_id,
+                    result_sha256,
+                    compute_lane,
+                    compute_ms,
+                    summary,
+                    now,
+                    replica["replica_id"],
+                ),
+            )
+            self._conn.execute(
+                "UPDATE volunteers SET last_seen = ? WHERE device_id = ?",
+                (now, device_id),
+            )
+            outcome = self._evaluate_quorum(work_unit_id, now)
+            self._conn.commit()
+            return outcome
+
+    def _evaluate_quorum(self, work_unit_id: str, now: float) -> dict[str, Any]:
+        submitted = self._conn.execute(
+            """
+            SELECT * FROM replicas
+            WHERE work_unit_id = ? AND status = 'submitted'
+            ORDER BY slot ASC
+            """,
+            (work_unit_id,),
+        ).fetchall()
+        hashes = [row["result_sha256"] for row in submitted]
+        devices = [row["device_id"] for row in submitted]
+        if len(set(devices)) != len(devices):
+            raise CoordinatorError(409, "replicas must come from different devices")
+
+        if len(submitted) < 2:
+            return {
+                "work_unit_id": work_unit_id,
+                "status": "awaiting_quorum",
+                "submitted": len(submitted),
+                "needed": 2,
+            }
+
+        counts: dict[str, int] = {}
+        for digest in hashes:
+            counts[digest] = counts.get(digest, 0) + 1
+        winner = next((digest for digest, n in counts.items() if n >= 2), None)
+
+        if winner and len(submitted) == 2 and hashes[0] == hashes[1]:
+            return self._verify(work_unit_id, winner, submitted, now, "quorum_match")
+
+        if len(submitted) == 2 and hashes[0] != hashes[1]:
+            existing_third = self._conn.execute(
+                "SELECT replica_id FROM replicas WHERE work_unit_id = ? AND slot = 3",
+                (work_unit_id,),
+            ).fetchone()
+            if existing_third is None:
+                self._conn.execute(
+                    """
+                    INSERT INTO replicas (work_unit_id, slot, status)
+                    VALUES (?, 3, 'available')
+                    """,
+                    (work_unit_id,),
+                )
+            self._conn.execute(
+                "UPDATE work_units SET status = 'tiebreak' WHERE work_unit_id = ?",
+                (work_unit_id,),
+            )
+            self._event(
+                work_unit_id,
+                "quorum_mismatch",
+                {"hashes": hashes, "devices": devices},
+                now,
+            )
+            return {
+                "work_unit_id": work_unit_id,
+                "status": "tiebreak",
+                "submitted": 2,
+                "needed": 3,
+            }
+
+        if winner:
+            matching = [row for row in submitted if row["result_sha256"] == winner]
+            return self._verify(work_unit_id, winner, matching, now, "tiebreak_match")
+
+        self._conn.execute(
+            "UPDATE work_units SET status = 'quarantine' WHERE work_unit_id = ?",
+            (work_unit_id,),
+        )
+        self._event(
+            work_unit_id,
+            "quarantine",
+            {"hashes": hashes, "devices": devices},
+            now,
+        )
+        return {
+            "work_unit_id": work_unit_id,
+            "status": "quarantine",
+            "submitted": len(submitted),
+        }
+
+    def _verify(
+        self,
+        work_unit_id: str,
+        digest: str,
+        rows: list[sqlite3.Row],
+        now: float,
+        kind: str,
+    ) -> dict[str, Any]:
+        unit = self._conn.execute(
+            "SELECT * FROM work_units WHERE work_unit_id = ?", (work_unit_id,)
+        ).fetchone()
+        self._conn.execute(
+            """
+            UPDATE work_units
+            SET status = 'verified', verified_sha256 = ?
+            WHERE work_unit_id = ?
+            """,
+            (digest, work_unit_id),
+        )
+        record = {
+            "work_unit_id": work_unit_id,
+            "cause_id": unit["cause_id"],
+            "result_sha256": digest,
+            "verified_at": now,
+            "replicas": [
+                {
+                    "device_id": row["device_id"],
+                    "contributor_id": row["contributor_id"],
+                    "compute_lane": row["compute_lane"],
+                    "compute_ms": row["compute_ms"],
+                    "summary": row["summary"],
+                    "result_sha256": row["result_sha256"],
+                }
+                for row in rows
+            ],
+        }
+        with self.ledger_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, sort_keys=True) + "\n")
+        self._event(work_unit_id, kind, {"result_sha256": digest}, now)
+        return {
+            "work_unit_id": work_unit_id,
+            "status": "verified",
+            "result_sha256": digest,
+            "cause_id": unit["cause_id"],
+        }
+
+    def stats(self, active_window_sec: int = 300) -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            self._expire_leases(now)
+            self._conn.commit()
+            active = self._conn.execute(
+                "SELECT COUNT(*) FROM volunteers WHERE last_seen >= ?",
+                (now - active_window_sec,),
+            ).fetchone()[0]
+            volunteers = self._conn.execute("SELECT COUNT(*) FROM volunteers").fetchone()[0]
+            verified = self._conn.execute(
+                "SELECT COUNT(*) FROM work_units WHERE status = 'verified'"
+            ).fetchone()[0]
+            total = self._conn.execute("SELECT COUNT(*) FROM work_units").fetchone()[0]
+            matches = self._conn.execute(
+                "SELECT COUNT(*) FROM quorum_events WHERE kind IN ('quorum_match', 'tiebreak_match')"
+            ).fetchone()[0]
+            mismatches = self._conn.execute(
+                "SELECT COUNT(*) FROM quorum_events WHERE kind = 'quorum_mismatch'"
+            ).fetchone()[0]
+            decided = matches + mismatches
+            causes = []
+            for row in self._conn.execute(
+                """
+                SELECT cause_id,
+                       COUNT(*) AS total,
+                       SUM(CASE WHEN status = 'verified' THEN 1 ELSE 0 END) AS verified
+                FROM work_units
+                GROUP BY cause_id
+                ORDER BY cause_id
+                """
+            ):
+                causes.append(
+                    {
+                        "cause_id": row["cause_id"],
+                        "total": row["total"],
+                        "verified": row["verified"],
+                    }
+                )
+            recent = []
+            if self.ledger_path.exists():
+                lines = self.ledger_path.read_text(encoding="utf-8").splitlines()
+                for line in lines[-10:]:
+                    if line.strip():
+                        recent.append(json.loads(line))
+        return {
+            "active_volunteers": active,
+            "registered_volunteers": volunteers,
+            "verified_work_units": verified,
+            "total_work_units": total,
+            "quorum_pass_rate": (matches / decided) if decided else None,
+            "quorum_matches": matches,
+            "quorum_mismatches": mismatches,
+            "causes": causes,
+            "recent_verified": list(reversed(recent)),
+        }
+
+    def ledger_records(self) -> list[dict[str, Any]]:
+        if not self.ledger_path.exists():
+            return []
+        records = []
+        for line in self.ledger_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                records.append(json.loads(line))
+        return records
+
+
+def _require(body: dict[str, Any], key: str) -> str:
+    value = body.get(key)
+    if value is None or str(value).strip() == "":
+        raise CoordinatorError(400, f"{key} is required")
+    return str(value).strip()

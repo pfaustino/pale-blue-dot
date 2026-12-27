@@ -153,8 +153,12 @@ describe("persistent WebGPU cache and batched docking", () => {
 
   it("keeps the Windows installer free of workloads and WGSL shaders", () => {
     const build = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "build-windows-installer.ps1"), "utf8");
-    assert.match(build, /must not contain research workloads/);
+    assert.match(build, /pale-blue-dot-rs\.exe/);
+    assert.match(build, /Installer stage contains research workload, dataset, or shader files/);
+    assert.match(build, /Join-Path \$Stage "runtime"/);
+    assert.match(build, /Join-Path \$Stage "fixtures"/);
     assert.match(build, /\.wgsl/);
+    assert.doesNotMatch(build, /node\.exe|nodejs|Node\.js/);
     assert.equal(fs.existsSync(path.join(__dirname, "..", "src", "workloads")), false);
     assert.equal(fs.existsSync(path.join(__dirname, "..", "src", "public", "lung-cancer-docking.wgsl")), false);
   });

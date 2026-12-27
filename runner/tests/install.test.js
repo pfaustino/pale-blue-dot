@@ -27,9 +27,13 @@ describe("installed runner paths and process launch", () => {
   it("excludes research workloads from the Windows installer", () => {
     const build = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "build-windows-installer.ps1"), "utf8");
     const iss = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "pale-blue-dot.iss"), "utf8");
-    assert.match(build, /must not contain research workloads/);
+    assert.match(build, /pale-blue-dot-rs\.exe/);
+    assert.match(build, /Installer stage contains research workload, dataset, or shader files/);
+    assert.match(build, /Join-Path \$Stage "runtime"/);
+    assert.match(build, /Join-Path \$Stage "fixtures"/);
     assert.doesNotMatch(build, /Copy-Item \(Join-Path \$Runner "workload"\)/);
-    assert.match(iss, /Excludes: "workload\\\*,src\\workloads\\\*"/);
+    assert.doesNotMatch(build, /node\.exe|nodejs|Node\.js/);
+    assert.match(iss, /Excludes: "workload\\\*,src\\\*,runtime\\\*,fixtures\\\*,\*\.wgsl"/);
     const sandbox = fs.readFileSync(path.join(__dirname, "..", "src", "sandbox.js"), "utf8");
     assert.doesNotMatch(sandbox, /copyFileSync\(WORKLOAD_SRC/);
     assert.equal(fs.existsSync(path.join(__dirname, "..", "src", "workloads")), false);
