@@ -39,3 +39,10 @@ dist/
 build/
 coverage/
 .nyc_output/
+
+# BOINC pilot runtime
+boinc-pilot/.env
+boinc-pilot/**/__pycache__/
+boinc-pilot/**/*.pyc
+boinc-pilot/data/
+
