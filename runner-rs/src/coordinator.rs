@@ -338,17 +338,38 @@ impl Inner {
     fn recover_interrupted_units(&mut self) {
         let mut changed = false;
         for unit in &mut self.units {
-            if !Self::is_remote(unit) {
+            let status = unit.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if Self::is_remote(unit) {
+                if status == "assigned" || status == "verifying" {
+                    unit["status"] = json!("queued");
+                    changed = true;
+                }
                 continue;
             }
-            let status = unit.get("status").and_then(|v| v.as_str()).unwrap_or("");
-            if status == "assigned" || status == "verifying" {
+            // Node requeues interrupted local work on load. Keep that so a leftover
+            // assigned unit cannot stall Continuous Mode after the upgrade.
+            if status == "assigned" {
                 unit["status"] = json!("queued");
+                changed = true;
+            } else if status == "verifying" {
+                unit["status"] = json!("unverified");
                 changed = true;
             }
         }
         if changed {
             let _ = self.save();
+        }
+    }
+
+    fn coordinator_configured(&self) -> bool {
+        self.remote.is_some() || coordinator_base().is_some()
+    }
+
+    fn coordinator_schedules(&self, unit: &Value) -> bool {
+        if self.coordinator_configured() {
+            Self::is_remote(unit) && self.current_generation_unit(unit)
+        } else {
+            self.current_generation_unit(unit)
         }
     }
 
@@ -573,7 +594,8 @@ impl Inner {
             return Ok(());
         }
         if self.units.iter().any(|u| {
-            self.current_generation_unit(u)
+            Self::is_remote(u)
+                && self.current_generation_unit(u)
                 && u.get("researchCause").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
                 && matches!(
                     u.get("status").and_then(|v| v.as_str()),
@@ -811,8 +833,15 @@ impl Inner {
                             .insert(k.clone(), v.as_array().cloned().unwrap_or_default());
                     }
                 }
+                if let Some(map) = state.get("catalogComplete").and_then(|v| v.as_object()) {
+                    for (k, v) in map {
+                        self.catalog_complete
+                            .insert(k.clone(), v.as_bool().unwrap_or(false));
+                    }
+                }
             }
         }
+        self.recover_interrupted_units();
     }
 
     fn save(&self) -> Result<()> {
@@ -1145,13 +1174,13 @@ impl Inner {
 
     fn next_assignment(&self) -> Option<(usize, String)> {
         if let Some(i) = self.units.iter().position(|u| {
-            self.current_generation_unit(u)
+            self.coordinator_schedules(u)
                 && u.get("status").and_then(|v| v.as_str()) == Some("unverified")
         }) {
             return Some((i, "verify".into()));
         }
         if let Some(i) = self.units.iter().position(|u| {
-            self.current_generation_unit(u)
+            self.coordinator_schedules(u)
                 && u.get("status").and_then(|v| v.as_str()) == Some("queued")
         }) {
             return Some((i, "compute".into()));
@@ -1536,14 +1565,19 @@ impl Inner {
         let mut compute_ms = 0u64;
         let mut unique = 0u64;
         for unit in &self.units {
-            if unit.get("status").and_then(|v| v.as_str()) == Some("verified") {
-                unique += 1;
-                compute_ms += unit
-                    .get("compute")
-                    .and_then(|c| c.get("elapsedMs"))
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
+            if unit.get("status").and_then(|v| v.as_str()) != Some("verified") {
+                continue;
             }
+            // Node local-pilot units were never coordinator 2-of-2 verified.
+            if self.coordinator_configured() && !Self::is_remote(unit) {
+                continue;
+            }
+            unique += 1;
+            compute_ms += unit
+                .get("compute")
+                .and_then(|c| c.get("elapsedMs"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
         }
         let pay = credits_for(compute_ms);
         json!({

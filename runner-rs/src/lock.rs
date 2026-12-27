@@ -78,7 +78,20 @@ impl Drop for RunnerLock {
 
 fn read_lock(path: &Path) -> Option<LockInfo> {
     let text = fs::read_to_string(path).ok()?;
-    serde_json::from_str(&text).ok()
+    if let Ok(info) = serde_json::from_str::<LockInfo>(&text) {
+        return Some(info);
+    }
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    Some(LockInfo {
+        pid: value.get("pid")?.as_u64()? as u32,
+        port: value.get("port").and_then(|v| v.as_u64()).unwrap_or(4180) as u16,
+        started_at: value
+            .get("started_at")
+            .or_else(|| value.get("startedAt"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+    })
 }
 
 fn pid_alive(pid: u32) -> bool {

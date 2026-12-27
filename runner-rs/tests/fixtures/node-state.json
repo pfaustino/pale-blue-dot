@@ -1,0 +1,58 @@
+{
+  "units": [
+    {
+      "unitId": "wu-0001",
+      "experimentId": "lung-cancer",
+      "researchCause": "lung-cancer",
+      "researchLabel": "Lung Cancer",
+      "status": "verified",
+      "sha256": "eedc641798cf06712677729f04ff3d4e24f0cfebeb64311f2542876f21cfe5f7",
+      "slice": {
+        "index": 0,
+        "total": 100,
+        "id": "ligand-0",
+        "label": "EGFR ligand slice 1",
+        "progress": "Slice 1 of 100 \u00b7 EGFR ligand slice 1"
+      },
+      "compute": {
+        "elapsedMs": 188,
+        "sha256": "eedc641798cf06712677729f04ff3d4e24f0cfebeb64311f2542876f21cfe5f7"
+      },
+      "creditedUsd": 9e-06,
+      "creditedComputeMs": 188
+    },
+    {
+      "unitId": "wu-0002",
+      "experimentId": "epilepsy",
+      "researchCause": "epilepsy",
+      "researchLabel": "Epilepsy",
+      "status": "assigned",
+      "slice": {
+        "index": 1,
+        "id": "slice-1",
+        "label": "slice-1"
+      }
+    }
+  ],
+  "limits": {
+    "cpus": 1,
+    "memoryMb": 512,
+    "pidsLimit": 64
+  },
+  "preference": "auto",
+  "researchCause": "epilepsy",
+  "continuous": true,
+  "causeCursors": {
+    "epilepsy": 2,
+    "lung-cancer": 1
+  },
+  "catalogComplete": {
+    "epilepsy": false,
+    "lung-cancer": false
+  },
+  "causeTiers": {
+    "epilepsy": 1,
+    "lung-cancer": 1
+  },
+  "expandedSlices": {}
+}
