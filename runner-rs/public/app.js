@@ -240,10 +240,12 @@ function renderProgress(status) {
   const livePct = status.active && status.active.progress && status.active.progress.percent != null
     ? status.active.progress.percent
     : 0;
+  const sliceCounts = { verified: 0, running: 0, pending: 0, queued: 0, idle: 0, failed: 0 };
   document.getElementById("sliceMap").innerHTML = activeCatalog.slices
     .map((slice) => {
       const unit = unitForSlice(causeUnits, status.researchCause, slice);
       const state = sliceState(unit);
+      sliceCounts[state] = (sliceCounts[state] || 0) + 1;
       const tip = [
         slice.progress,
         unit ? unit.unitId + " · " + statusLabel(unit) : "not started",
@@ -257,6 +259,10 @@ function renderProgress(status) {
       );
     })
     .join("");
+  document.querySelectorAll("#sliceLegend [data-count]").forEach((el) => {
+    const key = el.getAttribute("data-count");
+    el.textContent = String(sliceCounts[key] || 0);
+  });
 
   const recent = (status.units || [])
     .filter((u) => u.compute && u.compute.elapsedMs != null)

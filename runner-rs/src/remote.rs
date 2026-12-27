@@ -242,11 +242,16 @@ pub fn load_or_create_identity(data_dir: &Path) -> Result<DeviceIdentity> {
 }
 
 fn client() -> Result<reqwest::blocking::Client> {
-    Ok(reqwest::blocking::Client::builder()
+    static CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
+    if let Some(existing) = CLIENT.get() {
+        return Ok(existing.clone());
+    }
+    let built = reqwest::blocking::Client::builder()
         .user_agent("PaleBlueDotRunner/0.1")
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::limited(8))
-        .build()?)
+        .build()?;
+    Ok(CLIENT.get_or_init(|| built).clone())
 }
 
 fn retryable_status(status: u16) -> bool {

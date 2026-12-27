@@ -298,11 +298,14 @@ td { white-space: normal; }
 .tile-head { display: flex; justify-content: space-between; gap: 12px; align-items: center; flex-wrap: wrap; }
 .legend { display: flex; gap: 10px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
 .legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend b { color: var(--text); font-weight: 650; }
 .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
-.swatch.verified { background: var(--cause); }
-.swatch.running { background: var(--cause-2); box-shadow: 0 0 8px var(--cause); }
-.swatch.queued { background: color-mix(in srgb, var(--cause) 45%, #173044); }
-.swatch.pending { background: #e0b15a; }
+.swatch.verified { background: #3dcc8a; }
+.swatch.running { background: #4f9cc7; box-shadow: 0 0 8px #4f9cc7; }
+.swatch.queued { background: #3d5d78; }
+.swatch.pending {
+  background: repeating-linear-gradient(135deg, #e0b15a 0 3px, #8a6230 3px 6px);
+}
 .swatch.idle { background: #1a2c3a; }
 .swatch.failed { background: #e08a8a; }
 .slice-map {
@@ -324,11 +327,14 @@ td { white-space: normal; }
   padding: 0;
   cursor: default;
 }
-.slice-tile.verified { background: var(--cause); cursor: pointer; }
-.slice-tile.queued { background: color-mix(in srgb, var(--cause) 42%, #173044); }
-.slice-tile.pending { background: #e0b15a; cursor: pointer; }
+.slice-tile.verified { background: #3dcc8a; cursor: pointer; }
+.slice-tile.queued { background: #3d5d78; }
+.slice-tile.pending {
+  background: repeating-linear-gradient(135deg, #e0b15a 0 3px, #8a6230 3px 6px);
+  cursor: pointer;
+}
 .slice-tile.running {
-  background: linear-gradient(180deg, var(--cause-2), var(--cause));
+  background: #4f9cc7;
   outline: 2px solid #fff;
   animation: pulse 1.1s ease-in-out infinite;
   cursor: pointer;

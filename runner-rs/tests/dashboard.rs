@@ -63,6 +63,9 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(html.contains("id=\"gpuReadout\""));
     assert!(html.contains("id=\"progressDash\""));
     assert!(html.contains("id=\"coordinator\""));
+    assert!(html.contains("Waiting for confirmation"));
+    assert!(html.contains("Recent compute times"));
+    assert!(html.contains("id=\"sliceLegend\""));
 
     let css = client
         .get(format!("{base}/styles.css"))
@@ -82,6 +85,8 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(app_js.contains("/api/research-cause"));
     assert!(app_js.contains("Phase 1 Simulated Credits"));
     assert!(app_js.contains("coordinatorStatus"));
+    assert!(app_js.contains("sliceLegend"));
+    assert!(app_js.contains("Waiting for confirmation") || html.contains("Waiting for confirmation"));
 
     let status: Value = client
         .get(format!("{base}/api/status"))

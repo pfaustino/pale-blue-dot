@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use pale_blue_dot_rs::bench::run_bench;
 use pale_blue_dot_rs::coordinator::Coordinator;
-use pale_blue_dot_rs::gpu::gpu_summary_line;
+use pale_blue_dot_rs::gpu::{ensure_gpu, gpu_summary_line};
 use pale_blue_dot_rs::http;
 use pale_blue_dot_rs::lock::{LockError, RunnerLock};
 use pale_blue_dot_rs::paths::resolve_data_dir;
@@ -47,6 +47,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 Err(err) => return Err(err.into()),
             };
+            ensure_gpu();
             let coordinator = Coordinator::new(data_dir.clone())?;
             let tick = coordinator.clone();
             std::thread::spawn(move || loop {
@@ -54,6 +55,13 @@ async fn main() -> anyhow::Result<()> {
                     eprintln!("tick error: {err}");
                 }
                 std::thread::sleep(Duration::from_millis(250));
+            });
+            let quorum = coordinator.clone();
+            std::thread::spawn(move || loop {
+                if let Err(err) = quorum.refresh_quorum() {
+                    eprintln!("quorum error: {err}");
+                }
+                std::thread::sleep(Duration::from_millis(1500));
             });
             println!("Pale Blue Dot Runner (Rust)");
             println!("{}", gpu_summary_line());

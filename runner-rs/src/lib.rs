@@ -21,3 +21,4 @@ pub mod resident;
 pub mod zip;
 
 pub use coordinator::Coordinator;
+pub use lock::process_is_runner;
