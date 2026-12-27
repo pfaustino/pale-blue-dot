@@ -37,6 +37,7 @@ pub struct Lease {
     pub lease_ttl_sec: u64,
     pub payload: Value,
     pub bundle_sha256: String,
+    pub bundle_generation: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -348,13 +349,20 @@ impl RemoteClient {
         .map(|(_, v)| v)
     }
 
-    pub fn lease(&self, cause_id: &str, bundle_sha256: &str) -> Result<Lease, RemoteError> {
+    pub fn lease(
+        &self,
+        cause_id: &str,
+        bundle_sha256: &str,
+        bundle_generation: u64,
+    ) -> Result<Lease, RemoteError> {
         let body = json!({
             "device_id": self.identity.device_id,
             "causeId": cause_id,
             "cause_id": cause_id,
             "bundle_sha256": bundle_sha256,
             "bundleSha256": bundle_sha256,
+            "bundle_generation": bundle_generation,
+            "bundleGeneration": bundle_generation,
         });
         let (_, value) = request_json(
             "POST",
@@ -386,6 +394,10 @@ impl RemoteClient {
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
+            bundle_generation: value
+                .get("bundle_generation")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
         })
     }
 
@@ -410,6 +422,7 @@ impl RemoteClient {
         compute_ms: u64,
         summary: &str,
         bundle_sha256: &str,
+        bundle_generation: u64,
     ) -> Result<SubmitOutcome, RemoteError> {
         let body = json!({
             "work_unit_id": work_unit_id,
@@ -421,6 +434,8 @@ impl RemoteClient {
             "summary": summary,
             "bundle_sha256": bundle_sha256,
             "bundleSha256": bundle_sha256,
+            "bundle_generation": bundle_generation,
+            "bundleGeneration": bundle_generation,
         });
         let (_, value) = request_json(
             "POST",

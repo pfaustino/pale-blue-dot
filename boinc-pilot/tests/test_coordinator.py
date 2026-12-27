@@ -96,6 +96,7 @@ class CoordinatorTests(unittest.TestCase):
                 "device_id": device_id,
                 "causeId": cause_id,
                 "bundle_sha256": bundle_sha256 or self.app.zip_sha256,
+                "bundle_generation": self.app.store.generation,
             },
         )
 
@@ -112,6 +113,7 @@ class CoordinatorTests(unittest.TestCase):
                 "compute_ms": 12,
                 "summary": f"digest={digest}",
                 "bundle_sha256": bundle_sha256 or self.app.zip_sha256,
+                "bundle_generation": lease.get("bundle_generation", self.app.store.generation),
             },
         )
 
@@ -394,6 +396,7 @@ class PlannerTests(unittest.TestCase):
                     "device_id": device_id,
                     "causeId": "lung-cancer",
                     "bundle_sha256": self.store.bundle_sha256,
+                    "bundle_generation": self.store.generation,
                 }
             )
             leased += 1
@@ -446,6 +449,7 @@ class PlannerTests(unittest.TestCase):
                         "device_id": "dev-a",
                         "causeId": "lung-cancer",
                         "bundle_sha256": store.bundle_sha256,
+                        "bundle_generation": store.generation,
                     }
                 )
             planner.ensure_cause_work("lung-cancer", "dev-a")
@@ -660,6 +664,7 @@ class BundleRefreshTests(unittest.TestCase):
                 "device_id": device_id,
                 "causeId": cause_id,
                 "bundle_sha256": bundle_sha256 or self.app.zip_sha256,
+                "bundle_generation": self.app.store.generation,
             },
         )
 
@@ -679,6 +684,7 @@ class BundleRefreshTests(unittest.TestCase):
                 "contributor_id": contributor_id,
                 "result_sha256": digest,
                 "bundle_sha256": bundle_sha256 or self.app.zip_sha256,
+                "bundle_generation": lease.get("bundle_generation", self.app.store.generation),
             },
         )
 
@@ -719,7 +725,12 @@ class BundleRefreshTests(unittest.TestCase):
         status, lease = self.client.request(
             "POST",
             "/api/boinc/lease",
-            {"device_id": "dev-a", "causeId": "lung-cancer", "bundle_sha256": new_sha},
+            {
+                "device_id": "dev-a",
+                "causeId": "lung-cancer",
+                "bundle_sha256": new_sha,
+                "bundle_generation": self.app.store.generation,
+            },
         )
         self.assertEqual(status, 200, lease)
         self.assertEqual(lease["bundle_sha256"], new_sha)
@@ -796,7 +807,10 @@ class BundleRefreshTests(unittest.TestCase):
 
         status, rejected = self.submit(lease_b, DUMMY_A, "contrib-b", bundle_sha256=new_sha)
         self.assertEqual(status, 409, rejected)
-        self.assertIn("lease", rejected["error"])
+        self.assertTrue(
+            "lease" in rejected["error"] or "bundle mismatch" in rejected["error"],
+            rejected,
+        )
         self.assertEqual(self.app.store.ledger_records(), verified_before)
 
         status, lease_a2 = self.lease("dev-a", "lung-cancer")
@@ -914,6 +928,7 @@ class ReviewFixTests(unittest.TestCase):
                 "device_id": "dev-a",
                 "causeId": "lung-cancer",
                 "bundle_sha256": self.original_sha,
+                "bundle_generation": self.app.store.generation,
             },
         )
         self.assertEqual(status, 200, lease)
@@ -931,6 +946,7 @@ class ReviewFixTests(unittest.TestCase):
                 "contributor_id": "contrib-dev-a",
                 "result_sha256": DUMMY_A,
                 "bundle_sha256": new_sha,
+                "bundle_generation": self.app.store.generation,
             },
         )
         self.assertEqual(status, 409, rejected)
@@ -942,6 +958,7 @@ class ReviewFixTests(unittest.TestCase):
                 "device_id": "dev-a",
                 "causeId": "lung-cancer",
                 "bundle_sha256": new_sha,
+                "bundle_generation": self.app.store.generation,
             },
         )
         self.assertEqual(status, 200, fresh)
@@ -969,6 +986,7 @@ class ReviewFixTests(unittest.TestCase):
                 "device_id": "dev-a",
                 "causeId": "lung-cancer",
                 "bundle_sha256": self.original_sha,
+                "bundle_generation": self.app.store.generation,
             },
         )
         self.assertEqual(status, 200, lease)
@@ -1011,6 +1029,7 @@ class ReviewFixTests(unittest.TestCase):
                 "device_id": "dev-a",
                 "causeId": "lung-cancer",
                 "bundle_sha256": self.original_sha,
+                "bundle_generation": self.app.store.generation,
             },
         )
         self.assertEqual(status, 200, lease)
@@ -1039,6 +1058,17 @@ class ReviewFixTests(unittest.TestCase):
         )
         self.assertEqual(status, 409, wrong)
         self.assertIn("bundle mismatch", wrong["error"])
+        status, missing_generation = self.client.request(
+            "POST",
+            "/api/boinc/lease",
+            {
+                "device_id": "dev-a",
+                "causeId": "lung-cancer",
+                "bundle_sha256": self.original_sha,
+            },
+        )
+        self.assertEqual(status, 409, missing_generation)
+        self.assertIn("bundle_generation is required", missing_generation["error"])
 
     def test_retired_planner_thread_cannot_write_new_generation(self) -> None:
         os.environ.pop("PBD_OFFLINE", None)
@@ -1136,6 +1166,8 @@ class ReviewFixTests(unittest.TestCase):
         self.app.planner.reload_project = original  # type: ignore[method-assign]
         self.assertFalse(result["changed"], result)
         self.assertEqual(self.app.zip_sha256, self.original_sha)
+        disk_manifest = json.loads((self.data_dir / "boinc-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(disk_manifest["sha256"], self.original_sha)
         status, manifest = self.client.request("GET", "/boinc-manifest.json")
         self.assertEqual(manifest["sha256"], self.original_sha)
         self.register("dev-a", "lung-cancer")
@@ -1146,6 +1178,7 @@ class ReviewFixTests(unittest.TestCase):
                 "device_id": "dev-a",
                 "causeId": "lung-cancer",
                 "bundle_sha256": self.original_sha,
+                "bundle_generation": self.app.store.generation,
             },
         )
         self.assertEqual(status, 200, lease)

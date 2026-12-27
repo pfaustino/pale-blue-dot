@@ -52,6 +52,7 @@ struct Inner {
     registered_cause: Option<String>,
     allow_cause_switch: bool,
     bundle_sha256: String,
+    bundle_generation: u64,
 }
 
 impl Coordinator {
@@ -86,6 +87,7 @@ impl Coordinator {
             registered_cause: None,
             allow_cause_switch: false,
             bundle_sha256: String::new(),
+            bundle_generation: 0,
         };
         inner.load_state();
         if inner.ledger.entries.is_empty() {
@@ -207,6 +209,7 @@ impl Coordinator {
                 inner.boinc_waiting = false;
                 inner.boinc_error = None;
                 inner.adopt_bundle_if_changed(&ready)?;
+                inner.recover_interrupted_units();
                 if ready.source.contains("coordinator-unavailable") {
                     inner.coordinator_status =
                         "The coordinator is temporarily unavailable, possibly during a deploy. Cached workloads are still loaded.".into();
@@ -217,6 +220,8 @@ impl Coordinator {
                     inner.research_cause = normalize_cause(&inner.research_cause);
                 }
                 inner.sync_remote()?;
+                inner.sync_generation_from_coordinator();
+                inner.drop_stale_remote_units();
                 if inner.remote.is_none() && inner.units.is_empty() {
                     let count = std::env::var("PBD_QUEUE")
                         .ok()
@@ -289,6 +294,86 @@ impl Coordinator {
 }
 
 impl Inner {
+    fn unit_sha(unit: &Value) -> &str {
+        unit.get("bundleSha256")
+            .and_then(|v| v.as_str())
+            .or_else(|| unit.get("bundle_sha256").and_then(|v| v.as_str()))
+            .unwrap_or("")
+    }
+
+    fn unit_generation(unit: &Value) -> Option<u64> {
+        unit.get("bundleGeneration")
+            .and_then(|v| v.as_u64())
+            .or_else(|| unit.get("bundle_generation").and_then(|v| v.as_u64()))
+    }
+
+    fn is_remote(unit: &Value) -> bool {
+        unit.get("remote").and_then(|v| v.as_bool()) == Some(true)
+    }
+
+    fn current_generation_unit(&self, unit: &Value) -> bool {
+        if !Self::is_remote(unit) {
+            return true;
+        }
+        let sha = Self::unit_sha(unit);
+        let generation = Self::unit_generation(unit);
+        !self.bundle_sha256.is_empty()
+            && sha == self.bundle_sha256
+            && generation == Some(self.bundle_generation)
+    }
+
+    fn drop_stale_remote_units(&mut self) {
+        let sha = self.bundle_sha256.clone();
+        let generation = self.bundle_generation;
+        self.units.retain(|unit| {
+            if !Self::is_remote(unit) {
+                return true;
+            }
+            let unit_sha = Self::unit_sha(unit);
+            let unit_generation = Self::unit_generation(unit);
+            !sha.is_empty() && unit_sha == sha && unit_generation == Some(generation)
+        });
+    }
+
+    fn recover_interrupted_units(&mut self) {
+        let mut changed = false;
+        for unit in &mut self.units {
+            if !Self::is_remote(unit) {
+                continue;
+            }
+            let status = unit.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if status == "assigned" || status == "verifying" {
+                unit["status"] = json!("queued");
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.save();
+        }
+    }
+
+    fn sync_generation_from_coordinator(&mut self) {
+        let Some(client) = self.remote.clone() else {
+            return;
+        };
+        let Ok(stats) = client.stats() else {
+            return;
+        };
+        if let Some(generation) = stats.get("bundle_generation").and_then(|v| v.as_u64()) {
+            if self.bundle_generation != 0 && generation != self.bundle_generation {
+                self.bundle_generation = generation;
+                self.drop_stale_remote_units();
+            } else {
+                self.bundle_generation = generation;
+            }
+        }
+        if let Some(sha) = stats.get("bundle_sha256").and_then(|v| v.as_str()) {
+            if !sha.is_empty() && self.bundle_sha256.is_empty() {
+                self.bundle_sha256 = sha.to_string();
+            }
+        }
+    }
+
     fn adopt_bundle_if_changed(&mut self, ready: &crate::boinc::BundleReady) -> Result<()> {
         let next = ready
             .manifest
@@ -297,33 +382,42 @@ impl Inner {
             .or_else(|| ready.manifest.get("workload_sha256").and_then(|v| v.as_str()))
             .unwrap_or("")
             .to_string();
-        if next.is_empty() || next == self.bundle_sha256 {
-            if self.bundle_sha256.is_empty() {
-                self.bundle_sha256 = next;
-            }
-            return Ok(());
-        }
+        let next_generation = ready
+            .manifest
+            .get("bundle_generation")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(self.bundle_generation);
         let previous = self.bundle_sha256.clone();
-        self.bundle_sha256 = next.clone();
-        if previous.is_empty() {
-            return Ok(());
+        let previous_generation = self.bundle_generation;
+        if !next.is_empty() {
+            self.bundle_sha256 = next.clone();
         }
-        self.expanded_slices.clear();
-        self.cause_tiers.clear();
-        self.catalog_complete.clear();
-        self.units.retain(|unit| {
-            unit.get("remote").and_then(|v| v.as_bool()) != Some(true)
-                || unit.get("status").and_then(|v| v.as_str()) == Some("verified")
-        });
-        self.push_log(&format!(
-            "Reloaded workload bundle {} (was {})",
-            &next[..next.len().min(12)],
-            &previous[..previous.len().min(12)]
-        ));
-        self.ledger.append(
-            "bundle_reloaded",
-            json!({"previousSha256": previous, "sha256": next, "source": ready.source}),
-        )?;
+        if next_generation != 0 {
+            self.bundle_generation = next_generation;
+        }
+        self.drop_stale_remote_units();
+        let changed = (!previous.is_empty() && previous != self.bundle_sha256)
+            || (previous_generation != 0 && previous_generation != self.bundle_generation);
+        if changed {
+            self.expanded_slices.clear();
+            self.cause_tiers.clear();
+            self.catalog_complete.clear();
+            self.push_log(&format!(
+                "Reloaded workload bundle {} generation {}",
+                &self.bundle_sha256[..self.bundle_sha256.len().min(12)],
+                self.bundle_generation
+            ));
+            self.ledger.append(
+                "bundle_reloaded",
+                json!({
+                    "previousSha256": previous,
+                    "sha256": self.bundle_sha256,
+                    "previousGeneration": previous_generation,
+                    "generation": self.bundle_generation,
+                    "source": ready.source
+                }),
+            )?;
+        }
         self.save()?;
         Ok(())
     }
@@ -400,22 +494,39 @@ impl Inner {
         let Some(client) = self.remote.clone() else {
             return Ok(());
         };
-        let pending: Vec<(usize, String)> = self
+        let pending: Vec<(usize, String, String, u64)> = self
             .units
             .iter()
             .enumerate()
             .filter(|(_, unit)| {
                 unit.get("status").and_then(|v| v.as_str()) == Some("awaiting_quorum")
+                    && self.current_generation_unit(unit)
             })
             .filter_map(|(i, unit)| {
-                unit.get("unitId")
-                    .and_then(|v| v.as_str())
-                    .map(|id| (i, id.to_string()))
+                unit.get("unitId").and_then(|v| v.as_str()).map(|id| {
+                    (
+                        i,
+                        id.to_string(),
+                        Self::unit_sha(unit).to_string(),
+                        Self::unit_generation(unit).unwrap_or(0),
+                    )
+                })
             })
             .collect();
-        for (index, unit_id) in pending {
+        for (index, unit_id, sha, generation) in pending {
             match client.unit_status(&unit_id) {
                 Ok(status) => {
+                    let remote_sha = status
+                        .get("bundle_sha256")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let remote_generation = status
+                        .get("bundle_generation")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if remote_sha != sha || remote_generation != generation {
+                        continue;
+                    }
                     let state = status.get("status").and_then(|v| v.as_str()).unwrap_or("");
                     if state == "verified" {
                         let digest = status
@@ -454,7 +565,8 @@ impl Inner {
             return Ok(());
         }
         if self.units.iter().any(|u| {
-            u.get("researchCause").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
+            self.current_generation_unit(u)
+                && u.get("researchCause").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
                 && matches!(
                     u.get("status").and_then(|v| v.as_str()),
                     Some("queued" | "assigned")
@@ -463,15 +575,18 @@ impl Inner {
             return Ok(());
         }
         let cause = self.research_cause.clone();
-        match client.lease(&cause, &self.bundle_sha256) {
+        match client.lease(&cause, &self.bundle_sha256, self.bundle_generation) {
             Ok(lease) => {
-                if !lease.bundle_sha256.is_empty()
+                if (!lease.bundle_sha256.is_empty()
                     && !self.bundle_sha256.is_empty()
-                    && lease.bundle_sha256 != self.bundle_sha256
+                    && lease.bundle_sha256 != self.bundle_sha256)
+                    || (lease.bundle_generation != 0
+                        && self.bundle_generation != 0
+                        && lease.bundle_generation != self.bundle_generation)
                 {
                     self.coordinator_status =
                         "The coordinator leased work for a different workload bundle. Reloading before computing.".into();
-                    self.push_log("Dropped lease whose bundle SHA-256 did not match the loaded bundle");
+                    self.push_log("Dropped lease whose bundle generation did not match the loaded bundle");
                     return Ok(());
                 }
                 let slice = lease.payload.get("slice").cloned().unwrap_or(Value::Null);
@@ -497,11 +612,21 @@ impl Inner {
                     "sha256": Value::Null,
                     "replicaSlot": lease.replica_slot,
                     "leaseTtlSec": lease.lease_ttl_sec,
-                    "bundleSha256": lease.bundle_sha256,
+                    "bundleSha256": if lease.bundle_sha256.is_empty() {
+                        self.bundle_sha256.clone()
+                    } else {
+                        lease.bundle_sha256.clone()
+                    },
+                    "bundleGeneration": if lease.bundle_generation == 0 {
+                        self.bundle_generation
+                    } else {
+                        lease.bundle_generation
+                    },
                     "remote": true,
                 });
                 if !self.units.iter().any(|u| {
                     u.get("unitId") == unit.get("unitId")
+                        && self.current_generation_unit(u)
                         && u.get("status").and_then(|v| v.as_str()) != Some("verified")
                 }) {
                     self.units.push(unit.clone());
@@ -648,6 +773,12 @@ impl Inner {
                 if let Some(cause) = state.get("researchCause").and_then(|v| v.as_str()) {
                     self.research_cause = cause.to_string();
                 }
+                if let Some(sha) = state.get("bundleSha256").and_then(|v| v.as_str()) {
+                    self.bundle_sha256 = sha.to_string();
+                }
+                if let Some(generation) = state.get("bundleGeneration").and_then(|v| v.as_u64()) {
+                    self.bundle_generation = generation;
+                }
                 if let Some(c) = state.get("continuous").and_then(|v| v.as_bool()) {
                     self.continuous = c;
                 }
@@ -688,6 +819,8 @@ impl Inner {
             "catalogComplete": self.catalog_complete,
             "causeTiers": self.cause_tiers,
             "expandedSlices": self.expanded_slices,
+            "bundleSha256": self.bundle_sha256,
+            "bundleGeneration": self.bundle_generation,
         });
         fs::write(&tmp, serde_json::to_string_pretty(&state)?)?;
         fs::rename(tmp, path)?;
@@ -1003,18 +1136,16 @@ impl Inner {
     }
 
     fn next_assignment(&self) -> Option<(usize, String)> {
-        if let Some(i) = self
-            .units
-            .iter()
-            .position(|u| u.get("status").and_then(|v| v.as_str()) == Some("unverified"))
-        {
+        if let Some(i) = self.units.iter().position(|u| {
+            self.current_generation_unit(u)
+                && u.get("status").and_then(|v| v.as_str()) == Some("unverified")
+        }) {
             return Some((i, "verify".into()));
         }
-        if let Some(i) = self
-            .units
-            .iter()
-            .position(|u| u.get("status").and_then(|v| v.as_str()) == Some("queued"))
-        {
+        if let Some(i) = self.units.iter().position(|u| {
+            self.current_generation_unit(u)
+                && u.get("status").and_then(|v| v.as_str()) == Some("queued")
+        }) {
             return Some((i, "compute".into()));
         }
         None
@@ -1033,6 +1164,9 @@ impl Inner {
             .unwrap_or("")
             .to_string();
         let started = now_ms();
+        if Self::is_remote(&unit) && !self.current_generation_unit(&unit) {
+            return Err(anyhow!("refusing to execute a remote unit from an older bundle generation"));
+        }
         self.units[index]["status"] = json!(if role == "verify" {
             "verifying"
         } else {
@@ -1076,9 +1210,10 @@ impl Inner {
             None
         };
         Ok(AssignedJob {
-            unit,
             cause,
             unit_id,
+            bundle_generation: Self::unit_generation(&unit).unwrap_or(self.bundle_generation),
+            unit,
             data_dir: self.data_dir.clone(),
             project_dir: self.project_dir.clone(),
             use_gpu,
@@ -1103,7 +1238,10 @@ impl Inner {
         let index = self
             .units
             .iter()
-            .position(|unit| unit.get("unitId").and_then(|v| v.as_str()) == Some(unit_id.as_str()))
+            .position(|unit| {
+                unit.get("unitId").and_then(|v| v.as_str()) == Some(unit_id.as_str())
+                    && Self::unit_generation(unit).unwrap_or(0) == job.bundle_generation
+            })
             .unwrap_or(index);
         let remote_lease = job._lease_guard;
         match result {
@@ -1130,7 +1268,15 @@ impl Inner {
                     if let Some(client) = self.remote.clone() {
                         drop(remote_lease);
                         let summary = output.get("summary").and_then(|v| v.as_str()).unwrap_or("");
-                        match client.submit(&unit_id, &digest, &lane, elapsed, summary, &self.bundle_sha256) {
+                        match client.submit(
+                            &unit_id,
+                            &digest,
+                            &lane,
+                            elapsed,
+                            summary,
+                            &self.bundle_sha256,
+                            job.bundle_generation,
+                        ) {
                             Ok(outcome) => {
                                 self.ledger.append(
                                     "unit_returned",
@@ -1438,6 +1584,7 @@ struct AssignedJob {
     unit: Value,
     cause: String,
     unit_id: String,
+    bundle_generation: u64,
     data_dir: PathBuf,
     project_dir: Option<PathBuf>,
     use_gpu: bool,

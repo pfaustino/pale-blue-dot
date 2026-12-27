@@ -220,7 +220,8 @@ class CatalogPlanner:
             self._thread.start()
 
     def _generation_active(self, generation: int, stop: threading.Event) -> bool:
-        return generation == self._generation and not stop.is_set()
+        with self._lock:
+            return generation == self._generation and not stop.is_set()
 
     def _count_remaining_tiers(self, generation: int, stop: threading.Event) -> None:
         errors: list[str] = []
@@ -238,17 +239,21 @@ class CatalogPlanner:
                         count = len(tier_slices(self.project, cause_id, tier, self.offline))
                     if not self._generation_active(generation, stop):
                         return
-                    self.tier_counts[cause_id][tier] = count
+                    with self._lock:
+                        if generation != self._generation or stop.is_set():
+                            return
+                        self.tier_counts[cause_id][tier] = count
                 except Exception as exc:  # noqa: BLE001 - keep serving materialized units
                     if not self._generation_active(generation, stop):
                         return
                     errors.append(f"{cause_id} tier {tier}: {exc}")
-        if not self._generation_active(generation, stop):
-            return
-        self.error = "; ".join(errors) if errors else None
-        self.expanding = bool(errors)
-        self.ready = not errors and self._counts_complete()
-        self._publish_flags()
+        with self._lock:
+            if generation != self._generation or stop.is_set():
+                return
+            self.error = "; ".join(errors) if errors else None
+            self.expanding = bool(errors)
+            self.ready = not errors and self._counts_complete()
+            self._publish_flags()
         if errors:
             stop.wait(15)
             if self._generation_active(generation, stop):
@@ -297,16 +302,17 @@ class CatalogPlanner:
         self._publish_flags()
 
     def stats_overlay(self, causes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        by_id = {row["cause_id"]: dict(row) for row in causes}
-        out = []
-        for cause_id in self._cause_ids():
-            row = by_id.get(cause_id) or {"cause_id": cause_id, "total": 0, "verified": 0}
-            catalog_total = self.catalog_total(cause_id)
-            row["materialized"] = row.get("total") or 0
-            row["total"] = catalog_total if catalog_total is not None else row["materialized"]
-            row["catalog_complete"] = catalog_total is not None
-            out.append(row)
-        return out
+        with self._lock:
+            by_id = {row["cause_id"]: dict(row) for row in causes}
+            out = []
+            for cause_id in self._cause_ids():
+                row = by_id.get(cause_id) or {"cause_id": cause_id, "total": 0, "verified": 0}
+                catalog_total = self.catalog_total(cause_id)
+                row["materialized"] = row.get("total") or 0
+                row["total"] = catalog_total if catalog_total is not None else row["materialized"]
+                row["catalog_complete"] = catalog_total is not None
+                out.append(row)
+            return out
 
     def _publish_flags(self) -> None:
         self.store.catalog_expanding = self.expanding or not self._counts_complete()
@@ -332,7 +338,7 @@ class CatalogPlanner:
         thread = self._thread
         self._thread = None
         if thread is not None and thread.is_alive():
-            thread.join(timeout=30)
+            thread.join(timeout=2)
 
     def reload_project(self, project: dict[str, Any], bundle_sha256: str) -> None:
         self._retire_counting_thread()

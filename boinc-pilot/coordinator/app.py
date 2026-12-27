@@ -156,25 +156,35 @@ class CoordinatorApp:
         previous_project = self.project
         previous_bytes = self.zip_bytes
         previous_path = self.zip_path
+        previous_manifest_path = self.data_dir / "boinc-manifest.json"
+        previous_manifest_bytes = (
+            previous_manifest_path.read_bytes() if previous_manifest_path.is_file() else b""
+        )
+        backup_db = self.data_dir / ".coordinator.sqlite.refresh-backup"
         adopted = False
         with self._bundle_lock:
             try:
+                self.store.backup_sqlite(backup_db)
                 installed = install_packed_bundle(packed, self.data_dir)
                 self.store.adopt_bundle(installed["sha256"])
                 adopted = True
-                self.planner.reload_project(installed["project"], installed["sha256"])
                 self.zip_path = installed["bundle_path"]
                 self.zip_sha256 = installed["sha256"]
                 self.packed_manifest = installed["manifest"]
                 self.project = installed["project"]
                 self.zip_bytes = self.zip_path.read_bytes()
-                self.bundle_refresh_error = None
             except Exception as exc:  # noqa: BLE001 - restore the working generation
                 self.bundle_refresh_error = str(exc)
-                if adopted:
+                self._restore_bundle_files(
+                    previous_path,
+                    previous_bytes,
+                    previous_manifest_path,
+                    previous_manifest_bytes,
+                    previous_sha,
+                )
+                if adopted or backup_db.is_file():
                     try:
-                        self.store.adopt_bundle(previous_sha)
-                        self.planner.reload_project(previous_project, previous_sha)
+                        self.store.restore_sqlite(backup_db)
                     except Exception as restore_exc:  # noqa: BLE001
                         self.bundle_refresh_error = f"{exc}; restore failed: {restore_exc}"
                 self.zip_path = previous_path
@@ -182,19 +192,56 @@ class CoordinatorApp:
                 self.packed_manifest = previous_manifest
                 self.project = previous_project
                 self.zip_bytes = previous_bytes
-                try:
-                    previous_path.write_bytes(previous_bytes)
-                    (self.data_dir / f"{BUNDLE_NAME}.sha256").write_text(
-                        previous_sha + "\n", encoding="utf-8"
-                    )
-                except OSError:
-                    pass
                 return {
                     "changed": False,
                     "sha256": self.zip_sha256,
                     "error": self.bundle_refresh_error,
                 }
+        try:
+            self.planner.reload_project(installed["project"], installed["sha256"])
+            self.bundle_refresh_error = None
+        except Exception as exc:  # noqa: BLE001 - restore the working generation
+            self.bundle_refresh_error = str(exc)
+            with self._bundle_lock:
+                self._restore_bundle_files(
+                    previous_path,
+                    previous_bytes,
+                    previous_manifest_path,
+                    previous_manifest_bytes,
+                    previous_sha,
+                )
+                try:
+                    self.store.restore_sqlite(backup_db)
+                    self.planner.reload_project(previous_project, previous_sha)
+                except Exception as restore_exc:  # noqa: BLE001
+                    self.bundle_refresh_error = f"{exc}; restore failed: {restore_exc}"
+                self.zip_path = previous_path
+                self.zip_sha256 = previous_sha
+                self.packed_manifest = previous_manifest
+                self.project = previous_project
+                self.zip_bytes = previous_bytes
+            return {
+                "changed": False,
+                "sha256": self.zip_sha256,
+                "error": self.bundle_refresh_error,
+            }
         return {"changed": True, "sha256": self.zip_sha256}
+
+    def _restore_bundle_files(
+        self,
+        zip_path: Path,
+        zip_bytes: bytes,
+        manifest_path: Path,
+        manifest_bytes: bytes,
+        sha256: str,
+    ) -> None:
+        try:
+            zip_path.write_bytes(zip_bytes)
+            if manifest_bytes:
+                manifest_path.write_bytes(manifest_bytes)
+            (self.data_dir / f"{BUNDLE_NAME}.sha256").write_text(sha256 + "\n", encoding="utf-8")
+        except OSError:
+            pass
 
     def bundle_snapshot(self) -> tuple[str, bytes, dict[str, Any]]:
         with self._bundle_lock:
@@ -329,11 +376,13 @@ def make_handler(app: CoordinatorApp):
                     )
                     return
                 if path == "/api/boinc/stats":
-                    stats = app.store.stats()
-                    stats["causes"] = app.planner.stats_overlay(stats.get("causes") or [])
-                    stats["bundle_refresh_error"] = app.bundle_refresh_error
-                    stats["total_work_units"] = sum(int(row.get("total") or 0) for row in stats["causes"])
-                    stats["materialized_work_units"] = sum(int(row.get("materialized") or 0) for row in stats["causes"])
+                    with app._bundle_lock:
+                        stats = app.store.stats()
+                        stats["causes"] = app.planner.stats_overlay(stats.get("causes") or [])
+                        stats["bundle_refresh_error"] = app.bundle_refresh_error
+                        stats["bundle_generation"] = app.store.generation
+                        stats["total_work_units"] = sum(int(row.get("total") or 0) for row in stats["causes"])
+                        stats["materialized_work_units"] = sum(int(row.get("materialized") or 0) for row in stats["causes"])
                     self._json(200, stats)
                     return
                 if path.startswith("/api/boinc/unit/"):

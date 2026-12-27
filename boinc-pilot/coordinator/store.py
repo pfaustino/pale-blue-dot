@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import threading
 import time
@@ -102,6 +103,34 @@ class Store:
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def backup_sqlite(self, dest: Path) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with self._lock:
+            self._conn.commit()
+            snapshot = sqlite3.connect(dest)
+            try:
+                self._conn.backup(snapshot)
+            finally:
+                snapshot.close()
+
+    def restore_sqlite(self, source: Path) -> None:
+        with self._lock:
+            self._conn.close()
+            shutil.copy2(source, self.db_path)
+            for suffix in ("-wal", "-shm"):
+                extra = Path(str(self.db_path) + suffix)
+                if extra.exists():
+                    extra.unlink()
+            self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA foreign_keys=ON")
+            self.bundle_sha256 = self._meta_get("bundle_sha256")
+            try:
+                self.generation = int(self._meta_get("generation") or "0")
+            except ValueError:
+                self.generation = 0
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -366,13 +395,14 @@ class Store:
                 archived += 1
             self.generation = next_generation
             self._set_generation_locked(new_sha256)
-            self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.commit()
         except Exception:
             self._conn.rollback()
-            self._conn.execute("PRAGMA foreign_keys=ON")
             self.bundle_sha256 = previous
+            self.generation = next_generation - 1
             raise
+        finally:
+            self._conn.execute("PRAGMA foreign_keys=ON")
         return {
             "changed": True,
             "archived": archived,
@@ -525,6 +555,21 @@ class Store:
                 409,
                 "bundle mismatch: runner loaded a different workload bundle",
             )
+        raw_generation = body.get("bundle_generation", body.get("bundleGeneration"))
+        if raw_generation is None or str(raw_generation).strip() == "":
+            raise CoordinatorError(
+                409,
+                "bundle_generation is required; update the runner to send the loaded workload generation",
+            )
+        try:
+            generation = int(raw_generation)
+        except (TypeError, ValueError) as exc:
+            raise CoordinatorError(400, "bundle_generation must be an integer") from exc
+        if generation != self.generation:
+            raise CoordinatorError(
+                409,
+                "bundle mismatch: runner loaded a different workload generation",
+            )
         return client
 
     def lease(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -622,6 +667,7 @@ class Store:
                 "lease_ttl_sec": self.lease_ttl_sec,
                 "payload": payload,
                 "bundle_sha256": self.bundle_sha256,
+                "bundle_generation": self.generation,
             }
 
     def renew(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -693,6 +739,7 @@ class Store:
             "status": unit["status"],
             "verified_sha256": unit["verified_sha256"],
             "bundle_sha256": unit["bundle_sha256"] or self.bundle_sha256,
+            "bundle_generation": self.generation,
             "submitted": len(submitted),
             "needed": 2 if unit["status"] != "tiebreak" else 3,
             "replicas": [
@@ -958,6 +1005,7 @@ class Store:
             "historical_verified_work_units": historical_verified,
             "total_work_units": total,
             "bundle_sha256": self.bundle_sha256,
+            "bundle_generation": self.generation,
             "quorum_pass_rate": (matches / decided) if decided else None,
             "quorum_matches": matches,
             "quorum_mismatches": mismatches,
