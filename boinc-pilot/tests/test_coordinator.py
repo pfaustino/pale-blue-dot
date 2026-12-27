@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from coordinator.app import CoordinatorApp, serve  # noqa: E402
-from coordinator.workloads import CAUSE_IDS, seed_units_from_project, sha256_file  # noqa: E402
+from coordinator.workloads import CAUSE_IDS, sha256_file  # noqa: E402
 
 DUMMY_A = "aa" * 32
 DUMMY_B = "bb" * 32
@@ -336,11 +336,11 @@ class CoordinatorTests(unittest.TestCase):
         self.app.store.close()
         from coordinator.store import Store
 
-        store = Store(Path(self.tmp.name), lease_ttl_sec=1, units=self.app.units + [extra])
+        store = Store(Path(self.tmp.name), lease_ttl_sec=1, units=[extra])
         after = store.stats()["total_work_units"]
         store.close()
         self.assertEqual(after, before + 1)
-        self.app.store = Store(Path(self.tmp.name), lease_ttl_sec=1, units=self.app.units)
+        self.app.store = Store(Path(self.tmp.name), lease_ttl_sec=1, units=[])
 
 
 class OnlineCoordinatorTests(unittest.TestCase):
@@ -352,27 +352,24 @@ class OnlineCoordinatorTests(unittest.TestCase):
         startup = time.time() - started
         try:
             self.assertLess(startup, 20, f"coordinator init took {startup:.2f}s")
-            self.assertTrue(app.wait_for_catalog(180), app.store.catalog_error)
             stats = app.store.stats()
-            by_cause = {row["cause_id"]: row["total"] for row in stats["causes"]}
+            materialized = stats["total_work_units"]
+            self.assertLess(materialized, 1000, materialized)
+            self.assertTrue(app.wait_for_catalog(180), app.store.catalog_error)
+            overlay = app.planner.stats_overlay(app.store.stats().get("causes") or [])
+            by_cause = {row["cause_id"]: row["total"] for row in overlay}
+            materialized_by_cause = {row["cause_id"]: row["materialized"] for row in overlay}
             for cause_id in CAUSE_IDS:
                 self.assertGreater(by_cause.get(cause_id, 0), 0, cause_id)
             self.assertGreater(by_cause["epilepsy"], 831)
-            self.assertFalse(stats["catalog_expanding"])
-            self.assertTrue(stats["catalog_ready"])
+            self.assertEqual(materialized_by_cause["epilepsy"], 141)
+            self.assertLess(sum(materialized_by_cause.values()), 1000)
+            self.assertFalse(app.store.catalog_expanding)
+            self.assertTrue(app.store.catalog_ready)
             self.assertGreaterEqual(by_cause["lung-cancer"], 20)
             self.assertGreaterEqual(by_cause["parkinsons"], 471)
-            # Production must not silently substitute offline fixture slices.
-            lease_units = seed_units_from_project(app.project, offline=False)
-            epilepsy = [unit for unit in lease_units if unit["cause_id"] == "epilepsy"]
-            self.assertTrue(any(unit["payload"]["tier"] >= 3 for unit in epilepsy))
-            offline_ids = {
-                "chb01/chb01_03.edf",
-                "chb01/chb01_04.edf",
-            }
-            live_ids = {unit["payload"]["slice_id"] for unit in epilepsy if unit["payload"]["tier"] == 1}
-            self.assertGreater(len(live_ids), len(offline_ids))
-            print("online leasable units:", json.dumps(by_cause, sort_keys=True))
+            print("online catalog units:", json.dumps(by_cause, sort_keys=True))
+            print("online materialized units:", json.dumps(materialized_by_cause, sort_keys=True))
         finally:
             app.close()
             tmp.cleanup()

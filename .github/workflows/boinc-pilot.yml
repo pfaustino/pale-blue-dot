@@ -63,6 +63,9 @@ jobs:
               end=$(date +%s%3N)
               echo "pilot-root startup_ms=$((end-start))"
               docker stats --no-stream --format "pilot-root memory={{.MemUsage}} cpu={{.CPUPerc}}" pbd-coord-pilot
+              mem=$(docker stats --no-stream --format "{{.MemUsage}}" pbd-coord-pilot | awk '{print $1}')
+              echo "pilot-root steady_memory=$mem"
+              curl -fsS http://127.0.0.1:18081/api/boinc/stats | head
               curl -fsS http://127.0.0.1:18081/boinc-manifest.json | head
               exit 0
             fi

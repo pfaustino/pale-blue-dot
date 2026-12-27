@@ -196,18 +196,64 @@ def _record_backed(spec: dict[str, Any]) -> bool:
     return bool(spec.get("records"))
 
 
+def cause_seed_offset(project: dict[str, Any], cause_id: str) -> int:
+    for cause in project.get("causes") or []:
+        if cause.get("id") == cause_id:
+            return int(cause.get("seedOffset") or 0)
+    return 0
+
+
+def tier_slices(project: dict[str, Any], cause_id: str, tier: int, offline: bool) -> list[dict[str, Any]]:
+    catalog = (project.get("catalogs") or {}).get(cause_id) or {}
+    spec = (catalog.get("tiers") or {}).get(str(tier)) or (catalog.get("tiers") or {}).get(tier) or {}
+    if not isinstance(spec, dict):
+        return []
+    return _tier_slices(spec, offline)
+
+
+def units_for_tier(
+    project: dict[str, Any],
+    cause_id: str,
+    tier: int,
+    slices: list[dict[str, Any]],
+    prior_count: int,
+) -> list[dict]:
+    seed_offset = cause_seed_offset(project, cause_id)
+    units = []
+    for slice_index, slice_obj in enumerate(slices):
+        unit_index = prior_count + slice_index + 1
+        slice_id = str(slice_obj.get("id") or f"slice-{slice_index}")
+        units.append(
+            {
+                "work_unit_id": f"{cause_id}-t{tier}-{slice_index:04d}",
+                "cause_id": cause_id,
+                "payload": {
+                    "cause_id": cause_id,
+                    "tier": tier,
+                    "slice_index": slice_index,
+                    "slice_id": slice_id,
+                    "seed": 1000 + unit_index * 17 + seed_offset,
+                    "slice": slice_obj,
+                },
+            }
+        )
+    return units
+
+
 def seed_units_from_project(
     project: dict[str, Any],
     offline: bool | None = None,
     expand_remote: bool = False,
+    max_tier: int | None = 1,
 ) -> list[dict]:
-    """Turn packed catalog slices into coordinator work units for all 7 causes."""
+    """Turn catalog slices into work units. By default only tier 1 is materialized."""
     if offline is None:
         offline = os.environ.get("PBD_OFFLINE") == "1"
     if expand_remote and not offline:
         from coordinator.catalog import expand_live_catalogs
 
         project = expand_live_catalogs(project)
+        max_tier = None
     catalogs = project.get("catalogs") or {}
     causes = project.get("causes") or []
     units: list[dict] = []
@@ -216,41 +262,14 @@ def seed_units_from_project(
         if not cause_id:
             continue
         catalog = catalogs.get(cause_id) or {}
-        max_tier = int(catalog.get("maxTier") or 1)
-        seed_offset = int(cause.get("seedOffset") or 0)
-        unit_index = 0
-        tiers = catalog.get("tiers") or {}
-        for tier in range(1, max_tier + 1):
-            spec = tiers.get(str(tier)) or tiers.get(tier) or {}
-            if not isinstance(spec, dict):
-                continue
-            # Record-backed live tiers are expanded in the background. Do not seed a
-            # packed stub that would later change work-unit identity.
-            if not offline and _record_backed(spec) and not spec.get("expanded"):
-                cached = [item for item in (spec.get("slices") or []) if isinstance(item, dict)]
-                if not spec.get("from_cache"):
-                    continue
-                slices = cached
-            else:
-                slices = _tier_slices(spec, offline)
-            for slice_index, slice_obj in enumerate(slices):
-                unit_index += 1
-                slice_id = str(slice_obj.get("id") or f"slice-{slice_index}")
-                payload = {
-                    "cause_id": cause_id,
-                    "tier": tier,
-                    "slice_index": slice_index,
-                    "slice_id": slice_id,
-                    "seed": 1000 + unit_index * 17 + seed_offset,
-                    "slice": slice_obj,
-                }
-                units.append(
-                    {
-                        "work_unit_id": f"{cause_id}-t{tier}-{slice_index:04d}",
-                        "cause_id": cause_id,
-                        "payload": payload,
-                    }
-                )
+        last_tier = int(catalog.get("maxTier") or 1)
+        if max_tier is not None:
+            last_tier = min(last_tier, max_tier)
+        prior = 0
+        for tier in range(1, last_tier + 1):
+            slices = tier_slices(project, cause_id, tier, offline)
+            units.extend(units_for_tier(project, cause_id, tier, slices, prior))
+            prior += len(slices)
     if not units:
         raise RuntimeError("packed catalogs produced no work units")
     missing = [cause_id for cause_id in CAUSE_IDS if not any(u["cause_id"] == cause_id for u in units)]

@@ -39,13 +39,37 @@ class Store:
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._init_schema()
         if units is None:
-            if project is None:
-                raise CoordinatorError(500, "coordinator store requires packed catalog work units")
-            units = seed_units_from_project(project)
+            units = seed_units_from_project(project) if project is not None else []
         self.catalog_expanding = False
         self.catalog_ready = True
         self.catalog_error = None
-        self._seed_if_empty(units)
+        if units:
+            self._seed_if_empty(units)
+
+    def device_has_leasable_unit(self, cause_id: str, device_id: str) -> bool:
+        now = time.time()
+        with self._lock:
+            self._expire_leases(now)
+            self._conn.commit()
+            row = self._conn.execute(
+                """
+                SELECT 1
+                FROM replicas r
+                JOIN work_units u ON u.work_unit_id = r.work_unit_id
+                WHERE u.cause_id = ?
+                  AND u.status IN ('open', 'leased', 'tiebreak')
+                  AND r.status = 'available'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM replicas other
+                    WHERE other.work_unit_id = r.work_unit_id
+                      AND other.device_id = ?
+                      AND other.status IN ('leased', 'submitted')
+                  )
+                LIMIT 1
+                """,
+                (cause_id, device_id),
+            ).fetchone()
+        return row is not None
 
     def add_units(self, units: list[dict[str, Any]]) -> int:
         with self._lock:

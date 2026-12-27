@@ -170,6 +170,20 @@ def _build_sweep(base_slices: list[dict[str, Any]], spec: dict[str, Any]) -> lis
     return slices
 
 
+def count_remote_catalog(records: Any, tier: int) -> int:
+    total = 0
+    for spec in _list_records(records):
+        kind = spec.get("kind")
+        if kind == "parameter-sweep":
+            base = 0
+            for source in spec.get("sources") or []:
+                base += count_remote_catalog(source, tier)
+            total += base * len(_sweep_configs(spec))
+        else:
+            total += len(load_remote_catalog(spec, tier))
+    return total
+
+
 def load_remote_catalog(records: Any, tier: int) -> list[dict[str, Any]]:
     slices: list[dict[str, Any]] = []
     for spec in _list_records(records):

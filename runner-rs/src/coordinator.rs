@@ -1012,6 +1012,17 @@ impl Inner {
             }),
         )?;
         self.save()?;
+        let lease_ttl = self.units[index]
+            .get("leaseTtlSec")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(120);
+        let lease_guard = if role == "compute" {
+            self.remote
+                .clone()
+                .map(|client| LeaseGuard::start(client, unit_id.clone(), lease_ttl))
+        } else {
+            None
+        };
         Ok(AssignedJob {
             unit,
             cause,
@@ -1022,11 +1033,7 @@ impl Inner {
             lane,
             gpu_name: if use_gpu { gpu_name } else { None },
             started,
-            remote: self.remote.clone(),
-            lease_ttl: self.units[index]
-                .get("leaseTtlSec")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(120),
+            _lease_guard: lease_guard,
         })
     }
 
@@ -1041,11 +1048,12 @@ impl Inner {
         let cause = job.cause.clone();
         let lane = job.lane.clone();
         let elapsed = now_ms().saturating_sub(job.started);
-        let remote_lease = if role == "compute" {
-            job.remote.clone().map(|client| LeaseGuard::start(client, unit_id.clone(), job.lease_ttl))
-        } else {
-            None
-        };
+        let index = self
+            .units
+            .iter()
+            .position(|unit| unit.get("unitId").and_then(|v| v.as_str()) == Some(unit_id.as_str()))
+            .unwrap_or(index);
+        let remote_lease = job._lease_guard;
         match result {
             Ok(output) => {
                 let digest = hash_result(&output);
@@ -1369,8 +1377,7 @@ struct AssignedJob {
     lane: String,
     gpu_name: Option<String>,
     started: u64,
-    remote: Option<RemoteClient>,
-    lease_ttl: u64,
+    _lease_guard: Option<LeaseGuard>,
 }
 
 fn params_bytes(params: &[u32; 8]) -> Vec<u8> {

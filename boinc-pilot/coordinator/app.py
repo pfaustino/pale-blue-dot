@@ -13,18 +13,12 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from coordinator.catalog import (
-    apply_cached_catalogs,
-    expand_live_catalogs,
-    load_cached_catalogs,
-    save_cached_catalogs,
-)
+from coordinator.planner import CatalogPlanner
 from coordinator.store import CoordinatorError, Store
 from coordinator.workloads import (
     BUNDLE_NAME,
     manifest_dict,
     pack_universal_loader,
-    seed_units_from_project,
 )
 
 
@@ -44,79 +38,22 @@ class CoordinatorApp:
         self.zip_sha256 = packed["sha256"]
         self.packed_manifest = packed["manifest"]
         self.project = packed["project"]
-        cached = load_cached_catalogs(data_dir)
-        if cached:
-            apply_cached_catalogs(self.project, cached)
-            self._mark_cached_tiers(self.project)
-        self.units = seed_units_from_project(self.project)
         self.store = Store(
             data_dir,
             lease_ttl_sec=lease_ttl_sec,
-            units=self.units,
+            units=[],
         )
+        self.planner = CatalogPlanner(data_dir, self.project, self.store)
+        self.planner.seed_startup()
         (data_dir / f"{BUNDLE_NAME}.sha256").write_text(
             self.zip_sha256 + "\n", encoding="utf-8"
         )
-        self._expand_stop = threading.Event()
-        self._expand_thread: threading.Thread | None = None
-        if os.environ.get("PBD_OFFLINE") != "1":
-            self.store.catalog_expanding = True
-            self.store.catalog_ready = bool(cached)
-            self._expand_thread = threading.Thread(
-                target=self._expand_catalogs_forever,
-                name="catalog-expand",
-                daemon=True,
-            )
-            self._expand_thread.start()
-
-    def _mark_cached_tiers(self, project: dict[str, Any]) -> None:
-        for catalog in (project.get("catalogs") or {}).values():
-            if not isinstance(catalog, dict):
-                continue
-            for spec in (catalog.get("tiers") or {}).values():
-                if isinstance(spec, dict) and spec.get("records") and spec.get("slices"):
-                    spec["from_cache"] = True
-
-    def _expand_catalogs_forever(self) -> None:
-        while not self._expand_stop.is_set():
-            try:
-                expanded = expand_live_catalogs(json.loads(json.dumps(self.project)))
-                errors = expanded.get("catalog_expand_errors") or []
-                self._mark_cached_tiers(expanded)
-                for catalog in (expanded.get("catalogs") or {}).values():
-                    if not isinstance(catalog, dict):
-                        continue
-                    for spec in (catalog.get("tiers") or {}).values():
-                        if isinstance(spec, dict) and spec.get("records") and spec.get("slices"):
-                            spec["from_cache"] = True
-                units = seed_units_from_project(expanded)
-                self.store.add_units(units)
-                save_cached_catalogs(self.data_dir, expanded.get("catalogs") or {})
-                self.project = expanded
-                self.units = units
-                self.store.catalog_error = "; ".join(errors) if errors else None
-                self.store.catalog_ready = not errors
-                self.store.catalog_expanding = bool(errors)
-                if not errors:
-                    return
-            except Exception as exc:  # noqa: BLE001 - keep serving existing units
-                self.store.catalog_error = str(exc)
-                self.store.catalog_expanding = True
-                self.store.catalog_ready = False
-            self._expand_stop.wait(15)
 
     def wait_for_catalog(self, timeout: float = 180) -> bool:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if self.store.catalog_ready and not self.store.catalog_expanding:
-                return True
-            time.sleep(0.2)
-        return self.store.catalog_ready
+        return self.planner.wait_ready(timeout)
 
     def close(self) -> None:
-        self._expand_stop.set()
-        if self._expand_thread is not None:
-            self._expand_thread.join(timeout=2)
+        self.planner.close()
         self.store.close()
 
     def base_url(self, handler: BaseHTTPRequestHandler) -> str:
@@ -238,7 +175,11 @@ def make_handler(app: CoordinatorApp):
                     )
                     return
                 if path == "/api/boinc/stats":
-                    self._json(200, app.store.stats())
+                    stats = app.store.stats()
+                    stats["causes"] = app.planner.stats_overlay(stats.get("causes") or [])
+                    stats["total_work_units"] = sum(int(row.get("total") or 0) for row in stats["causes"])
+                    stats["materialized_work_units"] = sum(int(row.get("materialized") or 0) for row in stats["causes"])
+                    self._json(200, stats)
                     return
                 if path.startswith("/api/boinc/unit/"):
                     work_unit_id = path[len("/api/boinc/unit/") :]
@@ -256,6 +197,10 @@ def make_handler(app: CoordinatorApp):
                     self._json(200, app.store.register(body))
                     return
                 if path == "/api/boinc/lease":
+                    cause_id = body.get("causeId") or body.get("cause_id")
+                    device_id = body.get("device_id")
+                    if cause_id and device_id:
+                        app.planner.ensure_cause_work(str(cause_id), str(device_id))
                     self._json(200, app.store.lease(body))
                     return
                 if path == "/api/boinc/renew":
