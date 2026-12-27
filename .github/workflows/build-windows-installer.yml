@@ -1,0 +1,75 @@
+name: Build Windows installer
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "runner/**"
+      - "runner-rs/**"
+      - "boinc-server/**"
+      - ".github/workflows/build-windows-installer.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Pack BOINC workload bundle
+        run: node boinc-server/pack.js dist/boinc
+      - name: Build PaleBlueDot-Setup.exe
+        shell: powershell
+        run: .\runner\installer\windows\build-windows-installer.ps1
+      - name: Verify installer payload has no research workloads
+        shell: powershell
+        run: |
+          $stage = "runner/installer/windows/stage"
+          if (Test-Path "$stage/workload") { throw "PaleBlueDot-Setup.exe stage contains workload/" }
+          if (Test-Path "$stage/src") { throw "PaleBlueDot-Setup.exe stage contains Node runner src/" }
+          if (Test-Path "$stage/runtime") { throw "PaleBlueDot-Setup.exe stage contains Node runtime/" }
+          if (Test-Path "$stage/fixtures") { throw "PaleBlueDot-Setup.exe stage contains fixtures/" }
+          if (-not (Test-Path "$stage/pale-blue-dot-rs.exe")) { throw "PaleBlueDot-Setup.exe stage is missing pale-blue-dot-rs.exe" }
+          $hits = Get-ChildItem -Path $stage -Recurse -File | Where-Object { $_.FullName -match '[\\/](workload|src[\\/]workloads|fixtures)[\\/]' -or $_.Extension -eq ".wgsl" }
+          if ($hits) { throw "PaleBlueDot-Setup.exe stage contains research workload, dataset, or shader files." }
+          if (-not (Test-Path "dist/PaleBlueDot-Setup.exe")) { throw "PaleBlueDot-Setup.exe was not built." }
+          if (-not (Test-Path "dist/boinc/boinc-manifest.json")) { throw "boinc-manifest.json was not packed." }
+          if (-not (Test-Path "dist/boinc/pale-blue-dot-workloads.zip")) { throw "workload bundle was not packed." }
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: PaleBlueDot-Setup
+          path: dist/PaleBlueDot-Setup.exe
+          if-no-files-found: error
+      - name: Publish pilot-latest release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          EXE="dist/PaleBlueDot-Setup.exe"
+          BUNDLE="dist/boinc/pale-blue-dot-workloads.zip"
+          MANIFEST="dist/boinc/boinc-manifest.json"
+          NOTES="Standalone single-window Windows installer powered by the native pale-blue-dot-rs runner and WebView2 desktop host. Workloads and WGSL shaders download separately from the BOINC bundle."
+          if gh release view pilot-latest >/dev/null 2>&1; then
+            gh release upload pilot-latest "$EXE" "$BUNDLE" "$MANIFEST" --clobber
+            gh release edit pilot-latest \
+              --title "Pale Blue Dot Windows Pilot (Latest)" \
+              --notes "$NOTES"
+          else
+            gh release create pilot-latest "$EXE" "$BUNDLE" "$MANIFEST" \
+              --prerelease \
+              --title "Pale Blue Dot Windows Pilot (Latest)" \
+              --notes "$NOTES" \
+              --target "${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          fi

@@ -1,0 +1,90 @@
+name: Rust runner
+
+on:
+  pull_request:
+    paths:
+      - "runner-rs/**"
+      - "runner/installer/**"
+      - "boinc-server/**"
+      - "runner/fixtures/**"
+      - ".github/workflows/runner-rs.yml"
+      - ".github/workflows/build-windows-installer.yml"
+  push:
+    branches:
+      - "cursor/rust-runner-port-fb7c"
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: cargo test
+        working-directory: runner-rs
+        env:
+          PBD_OFFLINE: "1"
+        run: cargo test --locked
+      - name: Confirm the binary does not embed shaders or datasets
+        working-directory: runner-rs
+        run: |
+          cargo build --release --locked
+          if grep -a -E "@compute @workgroup_size" target/release/pale-blue-dot-rs; then
+            echo "pale-blue-dot-rs must not embed WGSL shaders"
+            exit 1
+          fi
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: cargo test
+        working-directory: runner-rs
+        env:
+          PBD_OFFLINE: "1"
+        run: cargo test --locked
+      - name: Build Windows x86_64 release binary
+        working-directory: runner-rs
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Upload pale-blue-dot-rs.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: pale-blue-dot-rs-windows-x86_64
+          path: runner-rs/target/x86_64-pc-windows-msvc/release/pale-blue-dot-rs.exe
+          if-no-files-found: error
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Install Inno Setup
+        shell: powershell
+        run: choco install innosetup -y --no-progress
+      - name: Build PaleBlueDot-Setup.exe
+        shell: powershell
+        run: .\runner\installer\windows\build-windows-installer.ps1
+      - name: Verify installer payload has no research workloads
+        shell: powershell
+        run: |
+          $stage = "runner/installer/windows/stage"
+          if (Test-Path "$stage/workload") { throw "stage contains workload/" }
+          if (Test-Path "$stage/src") { throw "stage contains Node runner src/" }
+          if (Test-Path "$stage/runtime") { throw "stage contains Node runtime/" }
+          if (Test-Path "$stage/fixtures") { throw "stage contains fixtures/" }
+          if (-not (Test-Path "$stage/pale-blue-dot-rs.exe")) { throw "stage is missing pale-blue-dot-rs.exe" }
+          $hits = Get-ChildItem -Path $stage -Recurse -File | Where-Object { $_.FullName -match '[\\/](workload|src[\\/]workloads|fixtures)[\\/]' -or $_.Extension -eq ".wgsl" }
+          if ($hits) { throw "stage contains research workload, dataset, or shader files." }
+          if (-not (Test-Path "dist/PaleBlueDot-Setup.exe")) { throw "PaleBlueDot-Setup.exe was not built." }
+      - name: Upload PaleBlueDot-Setup.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: PaleBlueDot-Setup
+          path: dist/PaleBlueDot-Setup.exe
+          if-no-files-found: error

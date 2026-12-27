@@ -1,0 +1,44 @@
+"use strict";
+
+const { describe, it } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("fs");
+const path = require("path");
+const { resolveDataDir } = require("../src/paths");
+
+describe("installed runner paths and process launch", () => {
+  it("defaults installed builds to a per-user data directory", () => {
+    const localAppData = path.join("Users", "Pat", "AppData", "Local");
+    const dir = resolveDataDir({ PBD_INSTALLED: "1", LOCALAPPDATA: localAppData }, "/checkout/runner");
+    assert.equal(dir, path.join(localAppData, "PaleBlueDot", "data"));
+  });
+
+  it("keeps source checkouts on ./data and honors PBD_DATA_DIR", () => {
+    assert.equal(resolveDataDir({}, "/checkout/runner"), path.join("/checkout/runner", "data"));
+    assert.equal(resolveDataDir({ PBD_DATA_DIR: "/tmp/custom-data", PBD_INSTALLED: "1" }, "/checkout/runner"), "/tmp/custom-data");
+  });
+
+  it("spawns host science workers with process.execPath", () => {
+    const sandbox = fs.readFileSync(path.join(__dirname, "..", "src", "sandbox.js"), "utf8");
+    assert.match(sandbox, /spawn\(process\.execPath, \[workloadRunner, "input\.json", "output\.json"\]/);
+    assert.doesNotMatch(sandbox, /spawn\(\s*["']node["']/);
+  });
+
+  it("excludes research workloads from the Windows installer", () => {
+    const build = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "build-windows-installer.ps1"), "utf8");
+    const iss = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "pale-blue-dot.iss"), "utf8");
+    assert.match(build, /pale-blue-dot-rs\.exe/);
+    assert.match(build, /Installer stage contains research workload, dataset, or shader files/);
+    assert.match(build, /Join-Path \$Stage "runtime"/);
+    assert.match(build, /Join-Path \$Stage "fixtures"/);
+    assert.doesNotMatch(build, /Copy-Item \(Join-Path \$Runner "workload"\)/);
+    assert.doesNotMatch(build, /node\.exe|nodejs|Node\.js/);
+    assert.match(iss, /Excludes: "workload\\\*,src\\\*,runtime\\\*,fixtures\\\*,\*\.wgsl"/);
+    const sandbox = fs.readFileSync(path.join(__dirname, "..", "src", "sandbox.js"), "utf8");
+    assert.doesNotMatch(sandbox, /copyFileSync\(WORKLOAD_SRC/);
+    assert.equal(fs.existsSync(path.join(__dirname, "..", "src", "workloads")), false);
+    assert.equal(fs.existsSync(path.join(__dirname, "..", "src", "catalog.js")) && fs.readFileSync(path.join(__dirname, "..", "src", "catalog.js"), "utf8").includes("chb01_03.edf"), false);
+    assert.equal(fs.existsSync(path.join(__dirname, "..", "src", "public", "heat-diffusion.wgsl")), false);
+    assert.match(build, /\.wgsl/);
+  });
+});

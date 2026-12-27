@@ -1,0 +1,70 @@
+use clap::{Parser, Subcommand};
+use pale_blue_dot_rs::bench::run_bench;
+use pale_blue_dot_rs::coordinator::Coordinator;
+use pale_blue_dot_rs::gpu::gpu_summary_line;
+use pale_blue_dot_rs::http;
+use pale_blue_dot_rs::lock::{LockError, RunnerLock};
+use pale_blue_dot_rs::paths::resolve_data_dir;
+use std::time::Duration;
+
+#[derive(Parser)]
+#[command(name = "pale-blue-dot-rs", about = "Pale Blue Dot native runner")]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Continuous runner with stay-on-cause scheduling and the local dashboard API.
+    Run {
+        #[arg(long, default_value_t = 4180)]
+        port: u16,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+    },
+    /// Head-to-head multi-threaded CPU vs persistent wgpu GPU benchmark.
+    Bench,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Bench => {
+            let data_dir = resolve_data_dir();
+            std::fs::create_dir_all(&data_dir)?;
+            run_bench(&data_dir)?;
+        }
+        Commands::Run { port, host } => {
+            let data_dir = resolve_data_dir();
+            std::fs::create_dir_all(&data_dir)?;
+            let lock = match RunnerLock::acquire(&data_dir, port) {
+                Ok(lock) => lock,
+                Err(LockError::Locked { pid, port }) => {
+                    println!("Pale Blue Dot Runner is already running (PID {pid}). Opening http://localhost:{port}.");
+                    return Ok(());
+                }
+                Err(err) => return Err(err.into()),
+            };
+            let coordinator = Coordinator::new(data_dir.clone())?;
+            let tick = coordinator.clone();
+            tokio::spawn(async move {
+                loop {
+                    if let Err(err) = tick.tick() {
+                        eprintln!("tick error: {err}");
+                    }
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            });
+            println!("Pale Blue Dot Runner (Rust)");
+            println!("{}", gpu_summary_line());
+            println!("Dashboard: http://localhost:{port}");
+            println!("Data:      {}", data_dir.display());
+            let result = http::serve(coordinator, &host, port).await;
+            drop(lock);
+            result?;
+        }
+    }
+    Ok(())
+}
