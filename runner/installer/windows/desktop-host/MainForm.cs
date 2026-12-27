@@ -90,11 +90,10 @@ internal sealed class MainForm : Form
     private void StartRunner()
     {
         var root = AppContext.BaseDirectory;
-        var node = Path.Combine(root, "runtime", "node.exe");
-        var script = Path.Combine(root, "src", "index.js");
-        if (!File.Exists(node) || !File.Exists(script))
+        var runnerExe = Path.Combine(root, "pale-blue-dot-rs.exe");
+        if (!File.Exists(runnerExe))
         {
-            throw new FileNotFoundException("Bundled Node.js runtime or runner source is missing.");
+            throw new FileNotFoundException("Bundled pale-blue-dot-rs.exe is missing.");
         }
 
         var dataDir = Path.Combine(
@@ -105,8 +104,8 @@ internal sealed class MainForm : Form
 
         var start = new ProcessStartInfo
         {
-            FileName = node,
-            Arguments = "\"" + script + "\"",
+            FileName = runnerExe,
+            Arguments = "run --port 4180 --host 127.0.0.1",
             WorkingDirectory = root,
             UseShellExecute = false,
             CreateNoWindow = true,
@@ -114,6 +113,7 @@ internal sealed class MainForm : Form
         start.Environment["PBD_INSTALLED"] = "1";
         start.Environment["PBD_NO_OPEN"] = "1";
         start.Environment["PBD_DATA_DIR"] = dataDir;
+        start.Environment["PBD_DASHBOARD_DIR"] = Path.Combine(root, "public");
         runner = Process.Start(start);
     }
 

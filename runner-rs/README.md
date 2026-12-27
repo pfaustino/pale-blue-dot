@@ -40,7 +40,7 @@ and 121 ligands. Live mode fetches ChEMBL pages and PubChem 3D SDFs; set
 
 `run` starts continuous mode, honors the stay-on-cause rule, takes a
 single-instance lockfile, appends the JSONL ledger, refreshes the BOINC
-manifest/bundle, and serves the existing dashboard API on port 4180:
+manifest/bundle, and serves the Pale Blue Dot dashboard UI plus API on port 4180:
 
 - `GET /api/status`
 - `POST /api/research-cause`

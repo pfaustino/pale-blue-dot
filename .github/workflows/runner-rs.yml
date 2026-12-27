@@ -4,9 +4,11 @@ on:
   pull_request:
     paths:
       - "runner-rs/**"
+      - "runner/installer/**"
       - "boinc-server/**"
       - "runner/fixtures/**"
       - ".github/workflows/runner-rs.yml"
+      - ".github/workflows/build-windows-installer.yml"
   push:
     branches:
       - "cursor/rust-runner-port-fb7c"
@@ -58,4 +60,31 @@ jobs:
         with:
           name: pale-blue-dot-rs-windows-x86_64
           path: runner-rs/target/x86_64-pc-windows-msvc/release/pale-blue-dot-rs.exe
+          if-no-files-found: error
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+      - name: Install Inno Setup
+        shell: powershell
+        run: choco install innosetup -y --no-progress
+      - name: Build PaleBlueDot-Setup.exe
+        shell: powershell
+        run: .\runner\installer\windows\build-windows-installer.ps1
+      - name: Verify installer payload has no research workloads
+        shell: powershell
+        run: |
+          $stage = "runner/installer/windows/stage"
+          if (Test-Path "$stage/workload") { throw "stage contains workload/" }
+          if (Test-Path "$stage/src") { throw "stage contains Node runner src/" }
+          if (Test-Path "$stage/runtime") { throw "stage contains Node runtime/" }
+          if (Test-Path "$stage/fixtures") { throw "stage contains fixtures/" }
+          if (-not (Test-Path "$stage/pale-blue-dot-rs.exe")) { throw "stage is missing pale-blue-dot-rs.exe" }
+          $hits = Get-ChildItem -Path $stage -Recurse -File | Where-Object { $_.FullName -match '[\\/](workload|src[\\/]workloads|fixtures)[\\/]' -or $_.Extension -eq ".wgsl" }
+          if ($hits) { throw "stage contains research workload, dataset, or shader files." }
+          if (-not (Test-Path "dist/PaleBlueDot-Setup.exe")) { throw "PaleBlueDot-Setup.exe was not built." }
+      - name: Upload PaleBlueDot-Setup.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: PaleBlueDot-Setup
+          path: dist/PaleBlueDot-Setup.exe
           if-no-files-found: error

@@ -701,7 +701,33 @@ impl Inner {
                 "dockerGpu": false,
             },
             "balances": self.balances(),
-            "active": self.active,
+            "active": self.active.as_ref().map(|active| {
+                let unit = self.units.iter().find(|u| u.get("unitId") == active.get("unitId"));
+                let started = active.get("startedAt").and_then(|v| v.as_u64()).unwrap_or(0);
+                json!({
+                    "unitId": active.get("unitId"),
+                    "experimentName": unit.and_then(|u| u.get("experimentName")).cloned().unwrap_or(Value::Null),
+                    "researchCause": unit.and_then(|u| u.get("researchCause")).cloned().unwrap_or(json!(self.research_cause)),
+                    "researchLabel": unit.and_then(|u| u.get("researchLabel")).cloned().unwrap_or(Value::Null),
+                    "studyTitle": unit.and_then(|u| u.get("studyTitle")).cloned().unwrap_or(Value::Null),
+                    "workload": unit.and_then(|u| u.get("workload")).cloned().unwrap_or(Value::Null),
+                    "dataset": unit.and_then(|u| u.get("dataset")).cloned().unwrap_or(Value::Null),
+                    "license": unit.and_then(|u| u.get("license")).cloned().unwrap_or(Value::Null),
+                    "inputLabel": unit.and_then(|u| u.get("inputLabel")).cloned().unwrap_or(Value::Null),
+                    "sliceProgress": unit.and_then(|u| u.get("slice")).and_then(|s| s.get("progress")).cloned().unwrap_or(Value::Null),
+                    "resultSummary": unit.and_then(|u| u.get("resultSummary")).cloned().unwrap_or(Value::Null),
+                    "role": active.get("role"),
+                    "clientId": if active.get("role").and_then(|v| v.as_str()) == Some("verify") { "local-verifier" } else { "local-runner" },
+                    "computeLane": active.get("computeLane"),
+                    "gpuName": active.get("gpuName"),
+                    "pid": std::process::id(),
+                    "containerName": Value::Null,
+                    "elapsedMs": now_ms().saturating_sub(started),
+                    "paused": self.paused,
+                    "progress": {"percent": 0, "completedSteps": 0, "totalSteps": 0, "paused": self.paused},
+                    "logs": self.logs.iter().rev().take(80).cloned().collect::<Vec<_>>(),
+                })
+            }),
             "researchCause": self.research_cause,
             "researchCauses": project::causes(),
             "boincWaiting": self.boinc_waiting,
@@ -729,7 +755,13 @@ impl Inner {
                     "slices": slices.iter().map(|s| json!({"index": s.get("index"), "id": s.get("id"), "label": s.get("label"), "progress": s.get("progress")})).collect::<Vec<_>>(),
                 })
             }).collect::<Vec<_>>(),
-            "units": self.units,
+            "units": self.units.iter().map(|unit| {
+                let mut decorated = unit.clone();
+                if let Some(progress) = unit.get("slice").and_then(|s| s.get("progress")).cloned() {
+                    decorated["sliceProgress"] = progress;
+                }
+                decorated
+            }).collect::<Vec<_>>(),
             "ledger": self.ledger.entries.iter().rev().take(100).cloned().collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>(),
             "ledgerLength": self.ledger.entries.len(),
             "ledgerTip": self.ledger.last_hash(),

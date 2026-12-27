@@ -18,11 +18,34 @@ pub fn fetch_buffer(url: &str) -> Result<Vec<u8>> {
         .timeout(std::time::Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::limited(8))
         .build()?;
-    let response = client.get(url).send()?;
-    if !response.status().is_success() {
-        return Err(anyhow!("HTTP {} for {url}", response.status()));
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match client.get(url).send() {
+            Ok(response) => {
+                let status = response.status();
+                if status.is_success() {
+                    return Ok(response.bytes()?.to_vec());
+                }
+                let retryable = status.is_server_error() || status.as_u16() == 429;
+                last_err = Some(anyhow!("HTTP {} for {url}", status));
+                if !retryable || attempt == 4 {
+                    break;
+                }
+            }
+            Err(err) => {
+                last_err = Some(anyhow!(err));
+                if attempt == 4 {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400 * 2u64.pow(attempt)));
     }
-    Ok(response.bytes()?.to_vec())
+    Err(last_err.unwrap_or_else(|| anyhow!("failed to fetch {url}")))
+}
+
+pub fn is_retryable_http_status(status: u16) -> bool {
+    status == 429 || (500..600).contains(&status)
 }
 
 pub fn get_dataset(

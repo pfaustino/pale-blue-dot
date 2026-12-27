@@ -1,5 +1,6 @@
 $ErrorActionPreference = "SilentlyContinue"
 Get-Process PaleBlueDot -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process pale-blue-dot-rs -ErrorAction SilentlyContinue | Stop-Process -Force
 $dataDir = Join-Path $env:LOCALAPPDATA "PaleBlueDot\data"
 $lockPath = Join-Path $dataDir "runner.lock"
 if (Test-Path $lockPath) {
@@ -9,6 +10,3 @@ if (Test-Path $lockPath) {
   }
   Remove-Item $lockPath -Force
 }
-Get-Process node -ErrorAction SilentlyContinue | Where-Object {
-  $_.Path -like "*\PaleBlueDot\runtime\node.exe"
-} | Stop-Process -Force

@@ -195,12 +195,27 @@ async fn static_file(method: Method, uri: axum::http::Uri) -> Response {
             } else {
                 "application/octet-stream"
             };
+            let body = if rel.ends_with(".html") {
+                Body::from(inject_pilot_disclaimer(String::from_utf8_lossy(&bytes).into_owned()))
+            } else {
+                Body::from(bytes)
+            };
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, ctype)
-                .body(Body::from(bytes))
+                .body(body)
                 .unwrap()
         }
         Err(_) => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response(),
     }
+}
+
+fn inject_pilot_disclaimer(html: String) -> String {
+    if html.contains("Volunteer Open-Science Pilot — No Real Payouts Yet") {
+        return html;
+    }
+    html.replace(
+        "<body>",
+        "<body>\n    <div class=\"pilot-disclaimer\" role=\"status\"><strong>Volunteer Open-Science Pilot — No Real Payouts Yet</strong> <span>Phase 1 Simulated Credits are estimates only. Real payouts are $0.00 in this pilot. Real payouts are planned for Phase 2.</span></div>",
+    )
 }

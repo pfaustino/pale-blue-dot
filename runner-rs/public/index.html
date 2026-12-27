@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pale Blue Dot Runner</title>
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div class="pilot-disclaimer" role="status">
+      <strong>Volunteer Open-Science Pilot — No Real Payouts Yet</strong>
+      <span>Phase 1 Simulated Credits are estimates only. Real payouts are $0.00 in this pilot. Real payouts are planned for Phase 2.</span>
+    </div>
+    <header class="top">
+      <div>
+        <p class="eyebrow">Local pilot coordinator</p>
+        <h1>Pale Blue Dot Runner</h1>
+        <p class="sub">
+          Real work units, host-enforced sandbox, duplicate SHA-256 verification, append-only ledger.
+        </p>
+      </div>
+      <div class="top-actions">
+        <button id="pauseBtn" class="btn pause" type="button">Pause</button>
+        <button id="queueBtn" class="btn" type="button">Queue +3 Units</button>
+        <button id="continuousBtn" class="btn ghost" type="button">Continuous Mode: On</button>
+        <label class="cause-picker">Research Cause
+          <select id="causeSelect"></select>
+        </label>
+        <a class="btn ghost" href="/api/export.csv">Export CSV</a>
+        <a class="btn ghost" href="/api/export.json">Export JSON</a>
+      </div>
+    </header>
+
+    <div id="banner" class="banner hidden"></div>
+
+    <div class="mission-row">
+      <section id="researchBanner" class="research-banner">
+        <div>
+          <p class="eyebrow" id="researchKicker">Active Mission</p>
+          <h2 id="researchHeadline"><span id="researchLead">Active Mission</span> <span id="researchCauseName" class="mission-cause">Research</span></h2>
+          <p id="researchContext" class="mission-context"></p>
+          <p id="researchStudy" class="sub"></p>
+          <p id="researchDataset" class="hint"></p>
+          <span id="researchLicense" class="pill"></span>
+          <p id="researchSlice" class="hint"></p>
+        </div>
+        <div class="research-change">
+          <label class="cause-picker">Switch Research
+            <select id="causeSelectBanner"></select>
+          </label>
+          <button id="changeResearchBtn" class="btn" type="button">Change</button>
+        </div>
+      </section>
+      <aside id="gpuReadout" class="gpu-readout unavailable" aria-live="polite">
+        <svg class="gpu-ring" viewBox="0 0 72 72" aria-hidden="true">
+          <circle class="gpu-ring-track" cx="36" cy="36" r="28"></circle>
+          <circle id="gpuRingValue" class="gpu-ring-value" cx="36" cy="36" r="28"></circle>
+          <text id="gpuRingLabel" x="36" y="40" text-anchor="middle">—</text>
+        </svg>
+        <div class="gpu-readout-copy">
+          <p class="eyebrow">GPU</p>
+          <p id="gpuReadoutName" class="gpu-readout-name">GPU unavailable</p>
+          <p id="gpuReadoutMeta" class="gpu-readout-meta"></p>
+          <span id="gpuLaneBadge" class="pill hidden"></span>
+        </div>
+      </aside>
+    </div>
+
+    <section class="card progress-dash" id="progressDash">
+      <div class="progress-hero">
+        <svg id="progressRing" class="progress-ring" viewBox="0 0 120 120" aria-hidden="true">
+          <circle class="ring-track" cx="60" cy="60" r="46"></circle>
+          <circle id="ringValue" class="ring-value" cx="60" cy="60" r="46"></circle>
+          <text id="ringLabel" x="60" y="64" text-anchor="middle">0%</text>
+        </svg>
+        <div class="hero-copy">
+          <p class="eyebrow">Catalog progress</p>
+          <h2 id="heroTitle">Research progress</h2>
+          <p id="heroMeta" class="hero-meta">0 of 0 slices</p>
+          <div class="hero-bar"><div id="heroBar"></div></div>
+        </div>
+      </div>
+      <div id="causeBars" class="cause-bars"></div>
+      <div class="tile-head">
+        <h2>Slice map</h2>
+        <div class="legend">
+          <span><i class="swatch verified"></i>Verified</span>
+          <span><i class="swatch running"></i>Running</span>
+          <span><i class="swatch queued"></i>Queued</span>
+          <span><i class="swatch idle"></i>Not started</span>
+          <span><i class="swatch failed"></i>Quarantined</span>
+        </div>
+      </div>
+      <div id="sliceMap" class="slice-map"></div>
+      <div id="sliceTip" class="slice-tip hidden"></div>
+      <h2 class="spark-title">Recent throughput</h2>
+      <svg id="sparkline" class="sparkline" viewBox="0 0 640 120" role="img" aria-label="Recent unit durations"></svg>
+      <div id="recentCards" class="recent-cards"></div>
+      <details id="historyDrawer" class="history-drawer">
+        <summary>Detailed Unit History</summary>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Unit</th>
+                <th>Research</th>
+                <th>Workload / Input</th>
+                <th>Result</th>
+                <th>Status</th>
+                <th>Duration</th>
+                <th>SHA-256</th>
+                <th>Compute</th>
+                <th>Verify</th>
+              </tr>
+            </thead>
+            <tbody id="unitsBody"></tbody>
+          </table>
+        </div>
+      </details>
+    </section>
+
+    <section class="grid">
+      <article class="card">
+        <h2>This machine</h2>
+        <dl id="hardware" class="kv"></dl>
+      </article>
+      <article class="card">
+        <h2>GPU compute lane</h2>
+        <dl id="gpu" class="kv"></dl>
+        <form id="laneForm" class="limits">
+          <label>Compute Lane
+            <select id="laneSelect">
+              <option value="auto">Auto (GPU preferred)</option>
+              <option value="gpu">GPU Only</option>
+              <option value="cpu">CPU Only</option>
+            </select>
+          </label>
+          <button class="btn" type="submit">Apply lane</button>
+        </form>
+        <p class="hint">Auto uses Docker GPU when NVIDIA passthrough works, otherwise the dashboard WebGPU shader. CPU Only keeps the existing CPU runner.</p>
+      </article>
+      <article class="card">
+        <h2>Sandbox and limits</h2>
+        <dl id="sandbox" class="kv"></dl>
+        <form id="limitsForm" class="limits">
+          <label>CPU cores <input id="cpus" name="cpus" type="number" min="0.1" max="32" step="0.1" value="1" /></label>
+          <label>Memory MB <input id="memoryMb" name="memoryMb" type="number" min="64" max="65536" step="64" value="512" /></label>
+          <button class="btn" type="submit">Apply limits</button>
+        </form>
+        <p class="hint">Docker enforces CPU and RAM on the host. Local Process Mode applies a wall-clock timeout and a best-effort memory watch.</p>
+      </article>
+      <article class="card">
+        <h2>Volunteer Open-Science Pilot</h2>
+        <p class="pilot-disclaimer-inline"><strong>Phase 1 Simulated Credits</strong> — Volunteer Open-Science Pilot — No Real Payouts Yet. Real payout is $0.00. Real payouts coming in Phase 2.</p>
+        <dl id="credits" class="kv"></dl>
+        <p class="hint">Phase 1 Pilot Credits — Simulated. Open-science volunteer datasets (no paid researcher escrow attached yet). Estimated paid-tier value uses verified unique compute time at $0.17/hr. These figures are not cash.</p>
+      </article>
+    </section>
+
+    <section class="card live">
+      <div class="live-head">
+        <h2>Active work unit</h2>
+        <span id="liveState" class="pill">idle</span>
+      </div>
+      <div id="activeEmpty" class="empty">Waiting for the coordinator to assign a unit.</div>
+      <p id="laneReason" class="hint"></p>
+      <div id="activeBody" class="hidden">
+        <dl id="activeMeta" class="kv wide"></dl>
+        <div class="bar"><div id="progressBar"></div></div>
+        <p id="progressLabel" class="hint"></p>
+        <pre id="liveLog" class="log"></pre>
+      </div>
+    </section>
+
+    <section class="card">
+      <details class="history-drawer">
+        <summary>Append-only ledger</summary>
+      <h2 class="hidden">Append-only ledger</h2>
+      <p class="hint">Each row is hash-chained to the previous entry. Balances are derived from credit_granted events.</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Seq</th>
+              <th>Time</th>
+              <th>Event</th>
+              <th>Unit</th>
+              <th>Detail</th>
+              <th>Entry hash</th>
+            </tr>
+          </thead>
+          <tbody id="ledgerBody"></tbody>
+        </table>
+      </div>
+      </details>
+    </section>
+
+    <script src="/gpu-readout.js"></script>
+    <script src="/webgpu-resident.js"></script>
+    <script src="/webgpu-runner.js"></script>
+    <script src="/app.js"></script>
+  </body>
+</html>

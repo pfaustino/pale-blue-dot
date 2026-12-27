@@ -76,9 +76,26 @@ pub fn dashboard_dir() -> Option<PathBuf> {
             return Some(path);
         }
     }
+    if let Ok(exe) = env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let installed = dir.join("public");
+            if installed.join("index.html").is_file() {
+                return Some(installed);
+            }
+        }
+    }
+    let crate_public = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("public");
+    if crate_public.join("index.html").is_file() {
+        return Some(crate_public);
+    }
     repo_root()
-        .map(|root| root.join("runner").join("src").join("public"))
+        .map(|root| root.join("runner-rs").join("public"))
         .filter(|p| p.join("index.html").is_file())
+        .or_else(|| {
+            repo_root()
+                .map(|root| root.join("runner").join("src").join("public"))
+                .filter(|p| p.join("index.html").is_file())
+        })
 }
 
 pub fn offline() -> bool {
