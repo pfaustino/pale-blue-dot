@@ -1,4 +1,4 @@
-use crate::canonical::{canonical_stringify, sha256_text};
+use crate::canonical::{canonical_stringify, canonical_stringify_js, sha256_text};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -71,7 +71,7 @@ impl Ledger {
             "payload": entry.payload,
             "prevHash": entry.prev_hash,
         });
-        entry.hash = sha256_text(&canonical_stringify(&unsigned));
+        entry.hash = sha256_text(&canonical_stringify_js(&unsigned));
         let line = serde_json::to_string(&entry)? + "\n";
         atomic_append(&self.file_path, line.as_bytes())?;
         self.entries.push(entry.clone());
@@ -94,8 +94,7 @@ impl Ledger {
                 "payload": entry.payload,
                 "prevHash": entry.prev_hash,
             });
-            let expected = sha256_text(&canonical_stringify(&unsigned));
-            if entry.hash != expected {
+            if !entry_hash_matches(&unsigned, &entry.hash) {
                 return Err(anyhow!("ledger entry hash mismatch at seq {}", entry.seq));
             }
             prev = entry.hash.clone();
@@ -154,6 +153,16 @@ impl Ledger {
         }
         rows.join("\n") + "\n"
     }
+}
+
+fn entry_hash_matches(unsigned: &Value, stored: &str) -> bool {
+    let js_hash = sha256_text(&canonical_stringify_js(unsigned));
+    if stored == js_hash {
+        return true;
+    }
+    // Ledgers already written by this Rust runner hashed serde_json's number
+    // Display (`9e-6`). Keep those histories valid after switching to Node's form.
+    stored == sha256_text(&canonical_stringify(unsigned))
 }
 
 fn csv_escape(value: String) -> String {
