@@ -53,6 +53,7 @@ struct Inner {
     allow_cause_switch: bool,
     bundle_sha256: String,
     bundle_generation: u64,
+    coordinator_stats: Option<Value>,
 }
 
 impl Coordinator {
@@ -88,8 +89,10 @@ impl Coordinator {
             allow_cause_switch: false,
             bundle_sha256: String::new(),
             bundle_generation: 0,
+            coordinator_stats: None,
         };
         inner.load_state();
+        inner.remember_configured_coordinator();
         if inner.ledger.entries.is_empty() {
             inner.ledger.append(
                 "ledger_opened",
@@ -362,7 +365,27 @@ impl Inner {
     }
 
     fn coordinator_configured(&self) -> bool {
-        self.remote.is_some() || coordinator_base().is_some()
+        self.remote.is_some()
+            || self.coordinator_url.is_some()
+            || coordinator_base().is_some()
+            || crate::remote::env_coordinator_url().is_some()
+    }
+
+    fn remember_configured_coordinator(&mut self) {
+        if let Some(url) = crate::remote::env_coordinator_url().or_else(|| {
+            fs::read_to_string(self.data_dir.join("coordinator-url.txt"))
+                .ok()
+                .and_then(|text| {
+                    let trimmed = text.trim().trim_end_matches('/').to_string();
+                    if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed)
+                    }
+                })
+        }) {
+            self.coordinator_url = Some(url);
+        }
     }
 
     fn coordinator_schedules(&self, unit: &Value) -> bool {
@@ -373,6 +396,27 @@ impl Inner {
         }
     }
 
+    fn dashboard_unit(&self, unit: &Value) -> bool {
+        if self.coordinator_configured() {
+            if !Self::is_remote(unit) {
+                return false;
+            }
+            if self.bundle_sha256.is_empty() {
+                return true;
+            }
+            self.current_generation_unit(unit)
+        } else {
+            !Self::is_remote(unit)
+        }
+    }
+
+    fn dashboard_units(&self) -> Vec<&Value> {
+        self.units
+            .iter()
+            .filter(|unit| self.dashboard_unit(unit))
+            .collect()
+    }
+
     fn sync_generation_from_coordinator(&mut self) {
         let Some(client) = self.remote.clone() else {
             return;
@@ -380,6 +424,7 @@ impl Inner {
         let Ok(stats) = client.stats() else {
             return;
         };
+        self.coordinator_stats = Some(stats.clone());
         let stats_sha = stats
             .get("bundle_sha256")
             .and_then(|v| v.as_str())
@@ -619,7 +664,22 @@ impl Inner {
                     self.push_log("Dropped lease whose bundle generation did not match the loaded bundle");
                     return Ok(());
                 }
-                let slice = lease.payload.get("slice").cloned().unwrap_or(Value::Null);
+                let mut slice = lease.payload.get("slice").cloned().unwrap_or(Value::Null);
+                if slice.get("index").is_none() {
+                    if let Some(index) = lease.payload.get("slice_index").cloned() {
+                        slice["index"] = index;
+                    }
+                }
+                if slice.get("id").is_none() {
+                    if let Some(id) = lease.payload.get("slice_id").cloned() {
+                        slice["id"] = id;
+                    }
+                }
+                if slice.get("tier").is_none() {
+                    if let Some(tier) = lease.payload.get("tier").cloned() {
+                        slice["tier"] = tier;
+                    }
+                }
                 let cause_meta = cause_by_id(&lease.cause_id);
                 let unit = json!({
                     "unitId": lease.work_unit_id,
@@ -872,6 +932,9 @@ impl Inner {
     }
 
     fn active_slices(&self, cause: &str) -> Vec<Value> {
+        if self.coordinator_configured() {
+            return self.coordinator_catalog_slices(cause);
+        }
         if let Some(slices) = self.expanded_slices.get(cause) {
             if !slices.is_empty() {
                 return slices.clone();
@@ -880,11 +943,83 @@ impl Inner {
         slices_for(cause)
     }
 
+    fn coordinator_cause_stats(&self, cause: &str) -> Option<&Value> {
+        self.coordinator_stats
+            .as_ref()
+            .and_then(|stats| stats.get("causes"))
+            .and_then(|v| v.as_array())
+            .into_iter()
+            .flatten()
+            .find(|row| row.get("cause_id").and_then(|v| v.as_str()) == Some(cause))
+    }
+
+    fn coordinator_catalog_slices(&self, cause: &str) -> Vec<Value> {
+        let mut slices = Vec::new();
+        let mut seen = HashSet::new();
+        let push_slice = |slices: &mut Vec<Value>, seen: &mut HashSet<String>, slice: Value| {
+            let id = slice
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !id.is_empty() && !seen.insert(id) {
+                return;
+            }
+            slices.push(slice);
+        };
+        for tier in 1..=max_tier(cause) {
+            let tier_slices = if tier <= 1 {
+                slices_for(cause)
+            } else {
+                expansion_slices(cause, tier, "")
+            };
+            for slice in tier_slices {
+                push_slice(&mut slices, &mut seen, slice);
+            }
+        }
+        for unit in self.dashboard_units() {
+            if unit.get("researchCause").and_then(|v| v.as_str()) != Some(cause) {
+                continue;
+            }
+            if let Some(slice) = unit.get("slice").cloned() {
+                push_slice(&mut slices, &mut seen, slice);
+            }
+        }
+        slices
+    }
+
+    fn dashboard_verified_count(&self, cause: &str) -> usize {
+        if let Some(verified) = self
+            .coordinator_cause_stats(cause)
+            .and_then(|row| row.get("verified").and_then(|v| v.as_u64()))
+        {
+            return verified as usize;
+        }
+        self.dashboard_units()
+            .iter()
+            .filter(|unit| {
+                unit.get("researchCause").and_then(|v| v.as_str()) == Some(cause)
+                    && unit.get("status").and_then(|v| v.as_str()) == Some("verified")
+            })
+            .count()
+    }
+
+    fn dashboard_pending_count(&self, cause: &str) -> usize {
+        self.dashboard_units()
+            .iter()
+            .filter(|unit| {
+                unit.get("researchCause").and_then(|v| v.as_str()) == Some(cause)
+                    && unit.get("status").and_then(|v| v.as_str()) == Some("awaiting_quorum")
+            })
+            .count()
+    }
+
     fn verified_slice_ids(&self, cause: &str) -> HashSet<String> {
         self.units
             .iter()
             .filter(|u| {
-                u.get("researchCause").and_then(|v| v.as_str()) == Some(cause)
+                self.dashboard_unit(u)
+                    && u.get("researchCause").and_then(|v| v.as_str()) == Some(cause)
                     && u.get("status").and_then(|v| v.as_str()) == Some("verified")
             })
             .filter_map(|u| {
@@ -932,17 +1067,19 @@ impl Inner {
 
     fn has_open_work(&self, cause: &str) -> bool {
         self.units.iter().any(|u| {
-            u.get("researchCause").and_then(|v| v.as_str()) == Some(cause)
+            self.dashboard_unit(u)
+                && u.get("researchCause").and_then(|v| v.as_str()) == Some(cause)
                 && matches!(
                     u.get("status").and_then(|v| v.as_str()),
-                    Some("queued" | "assigned" | "unverified" | "verifying")
+                    Some("queued" | "assigned" | "unverified" | "verifying" | "awaiting_quorum")
                 )
         })
     }
 
     fn has_retryable_quarantine(&self, cause: &str) -> bool {
         self.units.iter().any(|u| {
-            u.get("researchCause").and_then(|v| v.as_str()) == Some(cause)
+            self.dashboard_unit(u)
+                && u.get("researchCause").and_then(|v| v.as_str()) == Some(cause)
                 && u.get("status").and_then(|v| v.as_str()) == Some("quarantined")
                 && u.get("retryCount").and_then(|v| v.as_u64()).unwrap_or(0) < 2
         })
@@ -1463,6 +1600,38 @@ impl Inner {
         drop(gpu_guard);
         let (gpu, gpus) = detect_gpus(adapter.as_deref());
         let cause = cause_by_id(&self.research_cause);
+        let catalogs: Vec<Value> = project::causes()
+            .iter()
+            .map(|c| self.dashboard_catalog(&c.id, &c.cause, c.id == self.research_cause))
+            .collect();
+        let units: Vec<Value> = self
+            .dashboard_units()
+            .into_iter()
+            .map(slim_dashboard_unit)
+            .collect();
+        let catalog_complete = catalogs
+            .iter()
+            .map(|catalog| {
+                let size = catalog.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+                let verified = catalog.get("verified").and_then(|v| v.as_u64()).unwrap_or(0);
+                (
+                    catalog
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    json!(size > 0 && verified >= size),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        let active_catalog = catalogs
+            .iter()
+            .find(|catalog| catalog.get("id").and_then(|v| v.as_str()) == Some(self.research_cause.as_str()));
+        let catalog_tier = active_catalog
+            .and_then(|catalog| catalog.get("tierLabel").and_then(|v| v.as_str()))
+            .unwrap_or("Tier 1")
+            .to_string();
+        let catalog_progress = catalog_progress_text(active_catalog, self.coordinator_configured());
         json!({
             "experiment": {
                 "id": "heat-diffusion-sweep",
@@ -1528,37 +1697,91 @@ impl Inner {
             "shaders": project::shaders(),
             "webgpuLoader": project::current_project().map(|p| p.loader).unwrap_or(json!({"id":"universal-loader","name":"Universal Loader"})),
             "causeCursors": self.cause_cursors,
-            "catalogComplete": project::causes().iter().map(|c| (c.id.clone(), json!(self.catalog_finished(&c.id)))).collect::<serde_json::Map<_,_>>(),
-            "catalogTier": tier_label(&self.research_cause, self.cause_tiers.get(&self.research_cause).copied().unwrap_or(1)),
-            "catalogProgress": if self.catalog_finished(&self.research_cause) {
-                format!("Catalog complete: {}/{} slices processed", self.verified_count(&self.research_cause), self.active_slices(&self.research_cause).len())
+            "catalogComplete": catalog_complete,
+            "catalogTier": catalog_tier,
+            "catalogProgress": catalog_progress,
+            "coordinatorCatalog": self.coordinator_configured(),
+            "catalogs": catalogs,
+            "units": units,
+            "legacyLocalUnits": if self.coordinator_configured() {
+                json!(self.units.iter().filter(|unit| !Self::is_remote(unit)).count())
             } else {
-                format!("{} · {} of {} verified", tier_label(&self.research_cause, self.cause_tiers.get(&self.research_cause).copied().unwrap_or(1)), self.verified_count(&self.research_cause), self.active_slices(&self.research_cause).len())
+                json!(0)
             },
-            "catalogs": project::causes().iter().map(|c| {
-                let slices = self.active_slices(&c.id);
-                json!({
-                    "id": c.id,
-                    "cause": c.cause,
-                    "tier": self.cause_tiers.get(&c.id).copied().unwrap_or(1),
-                    "tierLabel": tier_label(&c.id, self.cause_tiers.get(&c.id).copied().unwrap_or(1)),
-                    "size": slices.len(),
-                    "slices": slices.iter().map(|s| json!({"index": s.get("index"), "id": s.get("id"), "label": s.get("label"), "progress": s.get("progress")})).collect::<Vec<_>>(),
-                })
-            }).collect::<Vec<_>>(),
-            "units": self.units.iter().map(|unit| {
-                let mut decorated = unit.clone();
-                if let Some(progress) = unit.get("slice").and_then(|s| s.get("progress")).cloned() {
-                    decorated["sliceProgress"] = progress;
-                }
-                decorated
-            }).collect::<Vec<_>>(),
             "ledger": self.ledger.entries.iter().rev().take(100).cloned().collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>(),
             "ledgerLength": self.ledger.entries.len(),
             "ledgerTip": self.ledger.last_hash(),
             "coordinatorLogs": self.logs.iter().rev().take(40).cloned().collect::<Vec<_>>(),
             "researchLabel": cause.as_ref().map(|c| c.cause.clone()),
         })
+    }
+
+    fn dashboard_catalog(&self, cause_id: &str, cause_name: &str, include_slices: bool) -> Value {
+        let slices = if include_slices || !self.coordinator_configured() {
+            self.active_slices(cause_id)
+        } else {
+            Vec::new()
+        };
+        let size = if self.coordinator_configured() {
+            self.coordinator_cause_stats(cause_id)
+                .and_then(|row| row.get("total").and_then(|v| v.as_u64()))
+                .filter(|total| *total > 0)
+                .map(|total| total as usize)
+                .unwrap_or_else(|| {
+                    if slices.is_empty() {
+                        self.active_slices(cause_id).len()
+                    } else {
+                        slices.len()
+                    }
+                })
+        } else {
+            slices.len()
+        };
+        let verified = if self.coordinator_configured() {
+            self.dashboard_verified_count(cause_id)
+        } else if include_slices {
+            verified_slice_count(&slices, &self.dashboard_units(), cause_id)
+        } else {
+            verified_slice_count(&self.active_slices(cause_id), &self.dashboard_units(), cause_id)
+        };
+        json!({
+            "id": cause_id,
+            "cause": cause_name,
+            "tier": self.cause_tiers.get(cause_id).copied().unwrap_or(1),
+            "tierLabel": if self.coordinator_configured() {
+                self.dashboard_catalog_tier_for(cause_id)
+            } else {
+                tier_label(cause_id, self.cause_tiers.get(cause_id).copied().unwrap_or(1))
+            },
+            "size": size,
+            "verified": verified,
+            "pending": self.dashboard_pending_count(cause_id),
+            "slices": if include_slices {
+                slices.iter().enumerate().map(|(index, s)| json!({
+                    "index": s.get("index").cloned().unwrap_or(json!(index)),
+                    "id": s.get("id"),
+                    "label": s.get("label"),
+                    "progress": s.get("progress"),
+                })).collect::<Vec<_>>()
+            } else {
+                Vec::<Value>::new()
+            },
+        })
+    }
+
+    fn dashboard_catalog_tier_for(&self, cause_id: &str) -> String {
+        if let Some(tier) = self
+            .dashboard_units()
+            .iter()
+            .rev()
+            .find(|unit| unit.get("researchCause").and_then(|v| v.as_str()) == Some(cause_id))
+            .and_then(|unit| unit.get("slice"))
+            .and_then(|slice| slice.get("tier"))
+            .and_then(|v| v.as_u64())
+        {
+            return tier_label(cause_id, tier as u32);
+        }
+        "Coordinator catalog".into()
     }
 
     fn balances(&self) -> Value {
@@ -1592,6 +1815,102 @@ impl Inner {
             "simulated": true,
         })
     }
+}
+
+fn catalog_progress_text(catalog: Option<&Value>, coordinator: bool) -> String {
+    let Some(catalog) = catalog else {
+        return "0 of 0 verified".into();
+    };
+    let verified = catalog.get("verified").and_then(|v| v.as_u64()).unwrap_or(0);
+    let total = catalog.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+    let pending = catalog.get("pending").and_then(|v| v.as_u64()).unwrap_or(0);
+    let tier = catalog
+        .get("tierLabel")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Tier 1");
+    if total > 0 && verified >= total {
+        format!("Catalog complete: {verified}/{total} slices processed")
+    } else if coordinator {
+        let mut text = format!("{tier} · {verified} of {total} verified");
+        if pending > 0 {
+            text.push_str(&format!(" · {pending} waiting for confirmation"));
+        }
+        text
+    } else {
+        format!("{tier} · {verified} of {total} verified")
+    }
+}
+
+fn verified_slice_count(slices: &[Value], units: &[&Value], cause: &str) -> usize {
+    let verified: HashSet<String> = units
+        .iter()
+        .filter(|unit| {
+            unit.get("researchCause").and_then(|v| v.as_str()) == Some(cause)
+                && unit.get("status").and_then(|v| v.as_str()) == Some("verified")
+        })
+        .filter_map(|unit| {
+            unit.get("slice")
+                .and_then(|slice| slice.get("id"))
+                .and_then(|v| v.as_str())
+                .map(|id| id.to_string())
+        })
+        .collect();
+    slices
+        .iter()
+        .filter(|slice| {
+            slice
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(|id| verified.contains(id))
+                .unwrap_or(false)
+        })
+        .count()
+}
+
+fn display_status(status: &str) -> &'static str {
+    match status {
+        "assigned" | "verifying" | "unverified" => "running",
+        "awaiting_quorum" => "waiting for confirmation",
+        "verified" => "verified",
+        "quarantined" => "quarantined",
+        "queued" => "queued",
+        _ => "unknown",
+    }
+}
+
+fn slim_dashboard_unit(unit: &Value) -> Value {
+    let status = unit.get("status").and_then(|v| v.as_str()).unwrap_or("");
+    let mut slice = unit.get("slice").cloned().unwrap_or(Value::Null);
+    if slice.get("index").is_none() {
+        if let Some(index) = unit.get("unitIndex").and_then(|v| v.as_u64()) {
+            slice["index"] = json!(index.saturating_sub(1));
+        }
+    }
+    json!({
+        "unitId": unit.get("unitId"),
+        "experimentName": unit.get("experimentName"),
+        "researchCause": unit.get("researchCause"),
+        "researchLabel": unit.get("researchLabel"),
+        "studyTitle": unit.get("studyTitle"),
+        "dataset": unit.get("dataset"),
+        "license": unit.get("license"),
+        "inputLabel": unit.get("inputLabel"),
+        "slice": slice,
+        "sliceProgress": unit.get("slice").and_then(|s| s.get("progress")).cloned()
+            .or_else(|| unit.get("inputLabel").cloned())
+            .unwrap_or(Value::Null),
+        "sliceIndex": slice.get("index").cloned().unwrap_or(Value::Null),
+        "resultSummary": unit.get("resultSummary"),
+        "status": status,
+        "displayStatus": display_status(status),
+        "sha256": unit.get("sha256"),
+        "compute": unit.get("compute"),
+        "verify": unit.get("verify"),
+        "remote": unit.get("remote").cloned().unwrap_or(json!(false)),
+        "unitIndex": unit.get("unitIndex"),
+        "bundleSha256": unit.get("bundleSha256").cloned().or_else(|| unit.get("bundle_sha256").cloned()).unwrap_or(Value::Null),
+        "bundleGeneration": unit.get("bundleGeneration").cloned().or_else(|| unit.get("bundle_generation").cloned()).unwrap_or(Value::Null),
+    })
 }
 
 fn next_unit_index(units: &[Value]) -> usize {
