@@ -217,10 +217,12 @@ def units_for_tier(
     tier: int,
     slices: list[dict[str, Any]],
     prior_count: int,
+    start_index: int = 0,
 ) -> list[dict]:
     seed_offset = cause_seed_offset(project, cause_id)
     units = []
-    for slice_index, slice_obj in enumerate(slices):
+    for offset, slice_obj in enumerate(slices):
+        slice_index = start_index + offset
         unit_index = prior_count + slice_index + 1
         slice_id = str(slice_obj.get("id") or f"slice-{slice_index}")
         units.append(

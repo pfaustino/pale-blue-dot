@@ -19,6 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from coordinator.app import CoordinatorApp, serve  # noqa: E402
+from coordinator.catalog import sweep_chunk  # noqa: E402
+from coordinator.planner import CatalogPlanner  # noqa: E402
+from coordinator.store import Store  # noqa: E402
 from coordinator.workloads import CAUSE_IDS, sha256_file  # noqa: E402
 
 DUMMY_A = "aa" * 32
@@ -341,6 +344,137 @@ class CoordinatorTests(unittest.TestCase):
         store.close()
         self.assertEqual(after, before + 1)
         self.app.store = Store(Path(self.tmp.name), lease_ttl_sec=1, units=[])
+
+
+def _planner_project() -> dict:
+    return {
+        "causes": [{"id": "lung-cancer", "seedOffset": 0}],
+        "catalogs": {
+            "lung-cancer": {
+                "maxTier": 2,
+                "tiers": {
+                    "1": {"slices": [{"id": f"t1-{i}", "label": f"t1-{i}"} for i in range(3)]},
+                    "2": {"slices": [{"id": f"t2-{i}", "label": f"t2-{i}"} for i in range(10)]},
+                },
+            }
+        },
+    }
+
+
+class PlannerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        os.environ.pop("PBD_OFFLINE", None)
+        os.environ["PBD_MATERIALIZE_CHUNK"] = "3"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name), lease_ttl_sec=30, units=[])
+        self.planner = CatalogPlanner(Path(self.tmp.name), _planner_project(), self.store)
+        self.planner.seed_startup()
+
+    def tearDown(self) -> None:
+        self.planner.close()
+        self.store.close()
+        self.tmp.cleanup()
+        os.environ["PBD_OFFLINE"] = "1"
+        os.environ.pop("PBD_MATERIALIZE_CHUNK", None)
+
+    def _lease_all_available(self, device_id: str) -> int:
+        leased = 0
+        while self.store.device_has_leasable_unit("lung-cancer", device_id):
+            self.store.lease({"device_id": device_id, "causeId": "lung-cancer"})
+            leased += 1
+        return leased
+
+    def test_chunked_materialization_adds_a_bounded_batch(self) -> None:
+        self.assertEqual(self.store.stats()["total_work_units"], 3)
+        self.store.register(
+            {
+                "device_id": "dev-a",
+                "contributor_id": "contrib-a",
+                "cause_id": "lung-cancer",
+                "capabilities": {"cpu": True},
+            }
+        )
+        self.assertEqual(self._lease_all_available("dev-a"), 3)
+        self.planner.ensure_cause_work("lung-cancer", "dev-a")
+        self.assertEqual(self.store.stats()["total_work_units"], 6)
+        self.assertEqual(self.planner.materialized_count["lung-cancer"][2], 3)
+        self.assertEqual(self._lease_all_available("dev-a"), 3)
+        self.planner.ensure_cause_work("lung-cancer", "dev-a")
+        self.assertEqual(self.planner.materialized_count["lung-cancer"][2], 6)
+
+    def test_restart_recovers_materialized_progress(self) -> None:
+        self.store.register(
+            {
+                "device_id": "dev-a",
+                "contributor_id": "contrib-a",
+                "cause_id": "lung-cancer",
+                "capabilities": {"cpu": True},
+            }
+        )
+        self._lease_all_available("dev-a")
+        self.planner.ensure_cause_work("lung-cancer", "dev-a")
+        self.assertEqual(self.planner.materialized_count["lung-cancer"][2], 3)
+        self.planner.close()
+        self.store.close()
+
+        store = Store(Path(self.tmp.name), lease_ttl_sec=30, units=[])
+        planner = CatalogPlanner(Path(self.tmp.name), _planner_project(), store)
+        planner.seed_startup()
+        try:
+            self.assertEqual(planner.materialized_count["lung-cancer"][1], 3)
+            self.assertEqual(planner.materialized_count["lung-cancer"][2], 3)
+            self.assertEqual(store.stats()["total_work_units"], 6)
+            while store.device_has_leasable_unit("lung-cancer", "dev-a"):
+                store.lease({"device_id": "dev-a", "causeId": "lung-cancer"})
+            planner.ensure_cause_work("lung-cancer", "dev-a")
+            self.assertEqual(planner.materialized_count["lung-cancer"][2], 6)
+            self.assertEqual(store.stats()["total_work_units"], 9)
+        finally:
+            planner.close()
+            store.close()
+            self.store = Store(Path(self.tmp.name), lease_ttl_sec=30, units=[])
+            self.planner = CatalogPlanner(Path(self.tmp.name), _planner_project(), self.store)
+
+    def test_materialize_failure_recovers_ready(self) -> None:
+        self.assertTrue(self.planner.wait_ready(2))
+        self.store.register(
+            {
+                "device_id": "dev-a",
+                "contributor_id": "contrib-a",
+                "cause_id": "lung-cancer",
+                "capabilities": {"cpu": True},
+            }
+        )
+        self._lease_all_available("dev-a")
+
+        def boom(cause_id: str, tier: int) -> int:
+            raise RuntimeError("catalog fetch failed")
+
+        self.planner.materialize_chunk = boom  # type: ignore[method-assign]
+        self.planner.ensure_cause_work("lung-cancer", "dev-a")
+        self.assertFalse(self.store.catalog_ready)
+        self.assertTrue(self.store.catalog_expanding)
+        self.planner.materialize_chunk = CatalogPlanner.materialize_chunk.__get__(self.planner, CatalogPlanner)
+        self.planner.ensure_cause_work("lung-cancer", "dev-a")
+        self.assertTrue(self.store.catalog_ready)
+        self.assertFalse(self.store.catalog_expanding)
+        self.assertIsNone(self.store.catalog_error)
+
+    def test_sweep_chunk_matches_full_expansion_without_building_it(self) -> None:
+        spec = {
+            "kind": "parameter-sweep",
+            "tier": 8,
+            "windows": [2],
+            "stepRatios": [1.0],
+            "thresholds": [2.0, 2.5],
+        }
+        base = [{"id": "rec-a", "label": "rec-a"}, {"id": "rec-b", "label": "rec-b"}]
+        chunk = sweep_chunk(base, spec, 1, 2)
+        self.assertEqual(len(chunk), 2)
+        self.assertEqual(chunk[0]["index"], 1)
+        self.assertEqual(chunk[0]["id"], "sweep:rec-a:w2:s2.0:t2.5")
+        self.assertEqual(chunk[1]["id"], "sweep:rec-b:w2:s2.0:t2.0")
+        self.assertEqual(chunk[0]["total"], 4)
 
 
 class OnlineCoordinatorTests(unittest.TestCase):

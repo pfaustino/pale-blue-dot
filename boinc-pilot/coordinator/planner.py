@@ -8,8 +8,17 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from coordinator.catalog import count_remote_catalog, load_remote_catalog
+from coordinator.catalog import (
+    _sweep_configs,
+    count_remote_catalog,
+    load_remote_catalog,
+    load_sweep_base,
+    records_are_sweep,
+    sweep_chunk,
+)
 from coordinator.workloads import tier_slices, units_for_tier
+
+DEFAULT_CHUNK_SIZE = 256
 
 
 class CatalogPlanner:
@@ -18,15 +27,17 @@ class CatalogPlanner:
         self.project = project
         self.store = store
         self.offline = os.environ.get("PBD_OFFLINE") == "1"
+        self.chunk_size = max(1, int(os.environ.get("PBD_MATERIALIZE_CHUNK") or DEFAULT_CHUNK_SIZE))
         self._lock = threading.Lock()
         self.tier_counts: dict[str, dict[int, int | None]] = {}
-        self.materialized_tier: dict[str, int] = {}
+        self.materialized_count: dict[str, dict[int, int]] = {}
         self.expanding = False
         self.ready = self.offline
         self.error: str | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._init_counts()
+        self._recover_progress()
 
     def _cause_ids(self) -> list[str]:
         return [cause["id"] for cause in self.project.get("causes") or [] if cause.get("id")]
@@ -43,22 +54,40 @@ class CatalogPlanner:
     def _tier_cache(self, cause_id: str, tier: int) -> Path:
         return self.data_dir / "catalog-tiers" / f"{cause_id}-t{tier}.json"
 
+    def _base_cache(self, cause_id: str, tier: int) -> Path:
+        return self.data_dir / "catalog-tiers" / f"{cause_id}-t{tier}-base.json"
+
     def _init_counts(self) -> None:
         for cause_id in self._cause_ids():
             self.tier_counts[cause_id] = {}
             for tier in range(1, self._max_tier(cause_id) + 1):
-                cached = self._read_cached_slices(cause_id, tier)
+                spec = self._tier_spec(cause_id, tier)
+                if not self.offline and records_are_sweep(spec.get("records")):
+                    cached_base = self._read_json_list(self._base_cache(cause_id, tier))
+                    if cached_base is not None:
+                        self.tier_counts[cause_id][tier] = len(cached_base) * len(
+                            _sweep_configs(spec.get("records") or {})
+                        )
+                        continue
+                    self.tier_counts[cause_id][tier] = None
+                    continue
+                cached = self._read_json_list(self._tier_cache(cause_id, tier))
                 if cached is not None:
                     self.tier_counts[cause_id][tier] = len(cached)
                     continue
-                spec = self._tier_spec(cause_id, tier)
                 if self.offline or not spec.get("records"):
                     self.tier_counts[cause_id][tier] = len(tier_slices(self.project, cause_id, tier, self.offline))
                 else:
                     self.tier_counts[cause_id][tier] = None
 
-    def _read_cached_slices(self, cause_id: str, tier: int) -> list[dict[str, Any]] | None:
-        path = self._tier_cache(cause_id, tier)
+    def _recover_progress(self) -> None:
+        stored = self.store.materialized_counts()
+        for cause_id in self._cause_ids():
+            self.materialized_count[cause_id] = {}
+            for tier, count in (stored.get(cause_id) or {}).items():
+                self.materialized_count[cause_id][int(tier)] = int(count)
+
+    def _read_json_list(self, path: Path) -> list[dict[str, Any]] | None:
         if not path.is_file():
             return None
         try:
@@ -69,13 +98,12 @@ class CatalogPlanner:
             return [item for item in payload if isinstance(item, dict)]
         return None
 
-    def _write_cached_slices(self, cause_id: str, tier: int, slices: list[dict[str, Any]]) -> None:
-        path = self._tier_cache(cause_id, tier)
+    def _write_json_list(self, path: Path, rows: list[dict[str, Any]]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(slices) + "\n", encoding="utf-8")
+        path.write_text(json.dumps(rows) + "\n", encoding="utf-8")
 
-    def _load_tier_slices(self, cause_id: str, tier: int) -> list[dict[str, Any]]:
-        cached = self._read_cached_slices(cause_id, tier)
+    def _load_plain_slices(self, cause_id: str, tier: int) -> list[dict[str, Any]]:
+        cached = self._read_json_list(self._tier_cache(cause_id, tier))
         if cached is not None:
             return cached
         spec = self._tier_spec(cause_id, tier)
@@ -83,33 +111,87 @@ class CatalogPlanner:
             slices = tier_slices(self.project, cause_id, tier, self.offline)
         else:
             slices = load_remote_catalog(spec.get("records"), tier)
-            self._write_cached_slices(cause_id, tier, slices)
+            self._write_json_list(self._tier_cache(cause_id, tier), slices)
         self.tier_counts.setdefault(cause_id, {})[tier] = len(slices)
         return slices
+
+    def _load_sweep_base(self, cause_id: str, tier: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        spec = self._tier_spec(cause_id, tier)
+        cached = self._read_json_list(self._base_cache(cause_id, tier))
+        if cached is not None:
+            sweep_spec = dict(spec.get("records") or {})
+            sweep_spec["tier"] = tier
+            return sweep_spec, cached
+        sweep_spec, base = load_sweep_base(spec.get("records"), tier)
+        self._write_json_list(self._base_cache(cause_id, tier), base)
+        self.tier_counts.setdefault(cause_id, {})[tier] = len(base) * len(_sweep_configs(sweep_spec))
+        return sweep_spec, base
+
+    def _tier_size(self, cause_id: str, tier: int) -> int:
+        count = self.tier_counts.get(cause_id, {}).get(tier)
+        if count is not None:
+            return int(count)
+        spec = self._tier_spec(cause_id, tier)
+        if not self.offline and records_are_sweep(spec.get("records")):
+            sweep_spec, base = self._load_sweep_base(cause_id, tier)
+            size = len(base) * len(_sweep_configs(sweep_spec))
+        else:
+            size = len(self._load_plain_slices(cause_id, tier))
+        self.tier_counts.setdefault(cause_id, {})[tier] = size
+        return size
 
     def _prior_count(self, cause_id: str, tier: int) -> int:
         total = 0
         for earlier in range(1, tier):
-            count = self.tier_counts.get(cause_id, {}).get(earlier)
-            if count is None:
-                raise RuntimeError(f"catalog count missing for {cause_id} tier {earlier}")
-            total += count
+            total += self._tier_size(cause_id, earlier)
         return total
 
-    def materialize_tier(self, cause_id: str, tier: int) -> int:
-        slices = self._load_tier_slices(cause_id, tier)
-        units = units_for_tier(self.project, cause_id, tier, slices, self._prior_count(cause_id, tier))
+    def _materialized(self, cause_id: str, tier: int) -> int:
+        return int(self.materialized_count.get(cause_id, {}).get(tier, 0))
+
+    def _tier_complete(self, cause_id: str, tier: int) -> bool:
+        size = self.tier_counts.get(cause_id, {}).get(tier)
+        if size is None:
+            return False
+        return self._materialized(cause_id, tier) >= int(size)
+
+    def materialize_chunk(self, cause_id: str, tier: int) -> int:
+        start = self._materialized(cause_id, tier)
+        size = self._tier_size(cause_id, tier)
+        if start >= size:
+            return 0
+        spec = self._tier_spec(cause_id, tier)
+        if not self.offline and records_are_sweep(spec.get("records")):
+            sweep_spec, base = self._load_sweep_base(cause_id, tier)
+            slices = sweep_chunk(base, sweep_spec, start, self.chunk_size)
+        else:
+            slices = self._load_plain_slices(cause_id, tier)[start : start + self.chunk_size]
+        units = units_for_tier(
+            self.project,
+            cause_id,
+            tier,
+            slices,
+            self._prior_count(cause_id, tier),
+            start_index=start,
+        )
         added = self.store.add_units(units)
-        self.materialized_tier[cause_id] = max(self.materialized_tier.get(cause_id, 0), tier)
+        self.materialized_count.setdefault(cause_id, {})[tier] = start + len(slices)
+        return added
+
+    def materialize_tier(self, cause_id: str, tier: int) -> int:
+        added = 0
+        while not self._tier_complete(cause_id, tier):
+            added += self.materialize_chunk(cause_id, tier)
         return added
 
     def seed_startup(self) -> None:
-        last = None if self.offline else 1
-        for cause_id in self._cause_ids():
-            end = self._max_tier(cause_id) if last is None else last
-            for tier in range(1, end + 1):
-                self.materialize_tier(cause_id, tier)
-        self._publish_flags()
+        with self._lock:
+            last = None if self.offline else 1
+            for cause_id in self._cause_ids():
+                end = self._max_tier(cause_id) if last is None else last
+                for tier in range(1, end + 1):
+                    self.materialize_tier(cause_id, tier)
+            self._publish_flags()
         if not self.offline:
             self.expanding = True
             self.ready = False
@@ -157,21 +239,34 @@ class CatalogPlanner:
             return None
         return sum(int(counts[tier] or 0) for tier in range(1, self._max_tier(cause_id) + 1))
 
+    def _next_incomplete_tier(self, cause_id: str) -> int | None:
+        for tier in range(1, self._max_tier(cause_id) + 1):
+            if not self._tier_complete(cause_id, tier):
+                return tier
+        return None
+
     def ensure_cause_work(self, cause_id: str, device_id: str) -> None:
-        if self.store.device_has_leasable_unit(cause_id, device_id):
-            return
-        current = self.materialized_tier.get(cause_id, 1)
-        if current >= self._max_tier(cause_id):
-            return
-        next_tier = current + 1
-        try:
-            self.materialize_tier(cause_id, next_tier)
+        with self._lock:
+            if self.store.device_has_leasable_unit(cause_id, device_id):
+                return
+            tier = self._next_incomplete_tier(cause_id)
+            if tier is None:
+                return
+            try:
+                self.materialize_chunk(cause_id, tier)
+                self._mark_recovered()
+            except Exception as exc:  # noqa: BLE001 - leave cause unexhausted
+                self.error = str(exc)
+                self.expanding = True
+                self.ready = False
+                self._publish_flags()
+
+    def _mark_recovered(self) -> None:
+        if self._counts_complete():
             self.error = None
-        except Exception as exc:  # noqa: BLE001 - leave cause unexhausted
-            self.error = str(exc)
-            self.expanding = True
-            self.ready = False
-            self._publish_flags()
+            self.expanding = False
+            self.ready = True
+        self._publish_flags()
 
     def stats_overlay(self, causes: list[dict[str, Any]]) -> list[dict[str, Any]]:
         by_id = {row["cause_id"]: dict(row) for row in causes}

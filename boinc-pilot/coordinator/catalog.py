@@ -170,6 +170,63 @@ def _build_sweep(base_slices: list[dict[str, Any]], spec: dict[str, Any]) -> lis
     return slices
 
 
+def records_are_sweep(records: Any) -> bool:
+    specs = _list_records(records)
+    return len(specs) == 1 and specs[0].get("kind") == "parameter-sweep"
+
+
+def load_sweep_base(records: Any, tier: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    specs = _list_records(records)
+    if len(specs) != 1 or specs[0].get("kind") != "parameter-sweep":
+        raise RuntimeError("catalog records are not a parameter sweep")
+    spec = dict(specs[0])
+    spec["tier"] = tier
+    base: list[dict[str, Any]] = []
+    for source in spec.get("sources") or []:
+        base.extend(load_remote_catalog(source, tier))
+    return spec, base
+
+
+def sweep_slice_at(
+    base_slices: list[dict[str, Any]],
+    spec: dict[str, Any],
+    index: int,
+    total: int,
+) -> dict[str, Any]:
+    configs = _sweep_configs(spec)
+    if not configs or not base_slices:
+        raise RuntimeError("parameter sweep has no base slices or configs")
+    base = base_slices[index // len(configs)]
+    sweep = configs[index % len(configs)]
+    ident = (
+        f"sweep:{base.get('id')}:w{sweep['windowSec']}:s{sweep['stepSec']}:t{sweep['thresholdMultiplier']}"
+    )
+    item = dict(base)
+    item.update(
+        {
+            "index": index,
+            "id": ident,
+            "label": f"{base.get('label')} · {sweep['windowSec']}s/{sweep['stepSec']}s/×{sweep['thresholdMultiplier']}",
+            "sweepConfig": sweep,
+            "tier": spec.get("tier") or 8,
+        }
+    )
+    item["total"] = total
+    item["progress"] = f"Slice {index + 1} of {total} · {item.get('label')}"
+    return item
+
+
+def sweep_chunk(
+    base_slices: list[dict[str, Any]],
+    spec: dict[str, Any],
+    start: int,
+    count: int,
+) -> list[dict[str, Any]]:
+    total = len(base_slices) * len(_sweep_configs(spec))
+    end = min(total, start + count)
+    return [sweep_slice_at(base_slices, spec, index, total) for index in range(start, end)]
+
+
 def count_remote_catalog(records: Any, tier: int) -> int:
     total = 0
     for spec in _list_records(records):

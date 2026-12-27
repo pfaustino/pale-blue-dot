@@ -71,6 +71,24 @@ class Store:
             ).fetchone()
         return row is not None
 
+    def materialized_counts(self) -> dict[str, dict[int, int]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT cause_id, payload_json FROM work_units").fetchall()
+        counts: dict[str, dict[int, int]] = {}
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"])
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            tier = int(payload.get("tier") or 0)
+            if tier <= 0:
+                continue
+            cause_counts = counts.setdefault(row["cause_id"], {})
+            cause_counts[tier] = cause_counts.get(tier, 0) + 1
+        return counts
+
     def add_units(self, units: list[dict[str, Any]]) -> int:
         with self._lock:
             before = self._conn.execute("SELECT COUNT(*) FROM work_units").fetchone()[0]
