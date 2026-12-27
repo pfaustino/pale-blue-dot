@@ -1,0 +1,214 @@
+"""Expand live catalog tiers the same way the runner does at runtime."""
+
+from __future__ import annotations
+
+import json
+import re
+import urllib.request
+from typing import Any
+from urllib.parse import quote
+
+SWEEP_WINDOWS = (2, 4, 8, 16)
+SWEEP_STEP_RATIOS = (0.5, 1.0)
+SWEEP_THRESHOLDS = (2.0, 2.5, 3.0, 3.5)
+
+
+def fetch_text(url: str, timeout: int = 60) -> str:
+    req = urllib.request.Request(url, headers={"User-Agent": "PaleBlueDotCoordinator/1"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def _excluded(path: str) -> bool:
+    return bool(re.search(r"(^|/)derivatives/", path, re.I) or re.search(r"(^|/)sourcedata/", path, re.I))
+
+
+def _matches(path: str, spec: dict[str, Any]) -> bool:
+    if _excluded(path):
+        return False
+    suffix = spec.get("filterSuffix")
+    if suffix and not path.lower().endswith(str(suffix).lower()):
+        return False
+    pattern = spec.get("filterRegex")
+    if pattern and not re.search(str(pattern), path, re.I):
+        return False
+    return True
+
+
+def _slice_record(index: int, spec: dict[str, Any], file: str, url: str) -> dict[str, Any]:
+    label = str(file).split("/")[-1]
+    dataset_id = spec.get("datasetId") or "dataset"
+    prefix = dataset_id + "/"
+    ident = file if spec.get("idPrefix") is False else dataset_id + "/" + re.sub("^" + re.escape(prefix), "", file)
+    return {
+        "index": index,
+        "id": ident,
+        "label": label,
+        "file": file,
+        "caseId": str(file).split("/")[0],
+        "tier": spec.get("tier"),
+        "url": url,
+        "datasetId": dataset_id,
+        "license": spec.get("license"),
+        "source": spec.get("source"),
+    }
+
+
+def _list_records(records: Any) -> list[dict[str, Any]]:
+    if not records:
+        return []
+    if isinstance(records, list):
+        return [item for item in records if isinstance(item, dict)]
+    if isinstance(records, dict):
+        return [records]
+    return []
+
+
+def _parse_physionet(text: str, spec: dict[str, Any]) -> list[dict[str, Any]]:
+    files = [
+        line.strip()
+        for line in str(text or "").splitlines()
+        if line.strip() and _matches(line.strip(), {"filterSuffix": spec.get("filterSuffix") or ".edf"})
+    ]
+    base = str(spec.get("baseUrl") or "").rstrip("/")
+    return [
+        _slice_record(index, spec, file, f"{base}/{file.lstrip('/')}" if base else file)
+        for index, file in enumerate(files)
+    ]
+
+
+def _openneuro_keys(spec: dict[str, Any]) -> list[str]:
+    keys: list[str] = []
+    token = None
+    pages = 0
+    max_pages = int(spec.get("maxPages") or 10000)
+    while pages < max_pages:
+        url = str(
+            spec.get("url")
+            or "https://s3.amazonaws.com/openneuro.org/?list-type=2&prefix="
+            + quote(str(spec.get("prefix") or (spec.get("datasetId") or "") + "/"))
+        )
+        if token:
+            url += ("&" if "?" in url else "?") + "continuation-token=" + quote(token)
+        xml = fetch_text(url)
+        keys.extend(re.findall(r"<Key>([^<]+)</Key>", xml))
+        truncated = bool(re.search(r"<IsTruncated>true</IsTruncated>", xml))
+        token_match = re.search(r"<NextContinuationToken>([^<]+)</NextContinuationToken>", xml)
+        token = token_match.group(1) if truncated and token_match else None
+        pages += 1
+        if not token:
+            break
+    return keys
+
+
+def _parse_openneuro(keys: list[str], spec: dict[str, Any]) -> list[dict[str, Any]]:
+    prefix = spec.get("prefix") or ((spec.get("datasetId") or "") + "/")
+    files = [key for key in keys if key.startswith(prefix) and _matches(key, spec)]
+    base = str(spec.get("baseUrl") or "https://s3.amazonaws.com/openneuro.org").rstrip("/")
+    return [_slice_record(index, spec, file, f"{base}/{file}") for index, file in enumerate(files)]
+
+
+def _parse_nemar(payload: Any, spec: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = payload if isinstance(payload, list) else []
+    files = [row for row in rows if isinstance(row, dict) and _matches(str(row.get("path") or ""), spec)]
+    out = []
+    for index, row in enumerate(files):
+        path = str(row.get("path") or "")
+        url = str(row.get("url") or row.get("bytes_url") or "")
+        out.append(_slice_record(index, spec, path, url))
+    return out
+
+
+def _sweep_configs(spec: dict[str, Any]) -> list[dict[str, Any]]:
+    windows = spec.get("windows") or SWEEP_WINDOWS
+    ratios = spec.get("stepRatios") or SWEEP_STEP_RATIOS
+    thresholds = spec.get("thresholds") or SWEEP_THRESHOLDS
+    configs = []
+    for window in windows:
+        for ratio in ratios:
+            for threshold in thresholds:
+                configs.append(
+                    {
+                        "windowSec": window,
+                        "stepRatio": ratio,
+                        "stepSec": window * ratio,
+                        "thresholdMultiplier": threshold,
+                    }
+                )
+    return configs
+
+
+def _build_sweep(base_slices: list[dict[str, Any]], spec: dict[str, Any]) -> list[dict[str, Any]]:
+    slices = []
+    for base in base_slices:
+        for sweep in _sweep_configs(spec):
+            ident = (
+                f"sweep:{base.get('id')}:w{sweep['windowSec']}:s{sweep['stepSec']}:t{sweep['thresholdMultiplier']}"
+            )
+            item = dict(base)
+            item.update(
+                {
+                    "index": len(slices),
+                    "id": ident,
+                    "label": f"{base.get('label')} · {sweep['windowSec']}s/{sweep['stepSec']}s/×{sweep['thresholdMultiplier']}",
+                    "sweepConfig": sweep,
+                    "tier": spec.get("tier") or 8,
+                }
+            )
+            slices.append(item)
+    return slices
+
+
+def load_remote_catalog(records: Any, tier: int) -> list[dict[str, Any]]:
+    slices: list[dict[str, Any]] = []
+    for spec in _list_records(records):
+        tier_spec = dict(spec)
+        tier_spec["tier"] = tier
+        kind = spec.get("kind")
+        if kind == "physionet-records":
+            slices.extend(_parse_physionet(fetch_text(str(spec.get("url"))), tier_spec))
+        elif kind == "openneuro-s3":
+            slices.extend(_parse_openneuro(_openneuro_keys(spec), tier_spec))
+        elif kind == "nemar-manifest":
+            slices.extend(_parse_nemar(json.loads(fetch_text(str(spec.get("url")))), tier_spec))
+        elif kind == "parameter-sweep":
+            base: list[dict[str, Any]] = []
+            for source in spec.get("sources") or []:
+                base.extend(load_remote_catalog(source, tier))
+            slices.extend(_build_sweep(base, tier_spec))
+        else:
+            raise RuntimeError(f"unknown catalog kind {kind}")
+    total = len(slices)
+    out = []
+    for index, slice_obj in enumerate(slices):
+        item = dict(slice_obj)
+        item["index"] = index
+        item["total"] = total
+        item["progress"] = f"Slice {index + 1} of {total} · {item.get('label')}"
+        out.append(item)
+    return out
+
+
+def expand_live_catalogs(project: dict[str, Any]) -> dict[str, Any]:
+    """Fill empty or record-backed live tiers with the same remote catalogs the runner uses."""
+    catalogs = project.get("catalogs") or {}
+    for cause_id, catalog in catalogs.items():
+        if not isinstance(catalog, dict):
+            continue
+        max_tier = int(catalog.get("maxTier") or 1)
+        tiers = catalog.get("tiers") or {}
+        for tier in range(1, max_tier + 1):
+            spec = tiers.get(str(tier)) or tiers.get(tier)
+            if not isinstance(spec, dict):
+                continue
+            records = spec.get("records")
+            live = [item for item in (spec.get("slices") or []) if isinstance(item, dict)]
+            if records:
+                spec["slices"] = load_remote_catalog(records, tier)
+            elif not live:
+                spec["slices"] = []
+            tiers[str(tier)] = spec
+        catalog["tiers"] = tiers
+        catalogs[cause_id] = catalog
+    project["catalogs"] = catalogs
+    return project

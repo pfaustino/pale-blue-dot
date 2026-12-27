@@ -24,6 +24,7 @@ const CREDIT_USD: f64 = 0.001;
 #[derive(Clone)]
 pub struct Coordinator {
     inner: Arc<Mutex<Inner>>,
+    last_status: Arc<Mutex<Option<Value>>>,
 }
 
 struct Inner {
@@ -94,6 +95,7 @@ impl Coordinator {
         }
         Ok(Self {
             inner: Arc::new(Mutex::new(inner)),
+            last_status: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -102,7 +104,19 @@ impl Coordinator {
     }
 
     pub fn status(&self) -> Value {
-        self.inner.lock().unwrap().status()
+        match self.inner.try_lock() {
+            Ok(inner) => {
+                let value = inner.status();
+                *self.last_status.lock().unwrap() = Some(value.clone());
+                value
+            }
+            Err(_) => self
+                .last_status
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| json!({"paused": false, "coordinatorStatus": "The runner is computing a work unit."})),
+        }
     }
 
     pub fn set_research_cause(&self, cause_id: &str) -> Result<Value> {
@@ -286,7 +300,8 @@ impl Inner {
         let cause = self.research_cause.clone();
         let needs_register = self.registered_cause.as_deref() != Some(cause.as_str());
         if needs_register {
-            match client.register(&cause, self.allow_cause_switch) {
+            let allow_switch = self.allow_cause_switch || self.registered_cause.is_none();
+            match client.register(&cause, allow_switch) {
                 Ok(_) => {
                     self.registered_cause = Some(cause.clone());
                     self.allow_cause_switch = false;
@@ -377,7 +392,13 @@ impl Inner {
         if !self.coordinator_connected {
             return Ok(());
         }
-        if self.has_open_work(&self.research_cause.clone()) {
+        if self.units.iter().any(|u| {
+            u.get("researchCause").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
+                && matches!(
+                    u.get("status").and_then(|v| v.as_str()),
+                    Some("queued" | "assigned")
+                )
+        }) {
             return Ok(());
         }
         let cause = self.research_cause.clone();
@@ -668,7 +689,7 @@ impl Inner {
             u.get("researchCause").and_then(|v| v.as_str()) == Some(cause)
                 && matches!(
                     u.get("status").and_then(|v| v.as_str()),
-                    Some("queued" | "assigned" | "unverified" | "verifying" | "awaiting_quorum")
+                    Some("queued" | "assigned" | "unverified" | "verifying")
                 )
         })
     }

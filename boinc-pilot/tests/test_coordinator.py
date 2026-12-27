@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from coordinator.app import CoordinatorApp, serve  # noqa: E402
-from coordinator.workloads import CAUSE_IDS, sha256_file  # noqa: E402
+from coordinator.workloads import CAUSE_IDS, seed_units_from_project, sha256_file  # noqa: E402
 
 DUMMY_A = "aa" * 32
 DUMMY_B = "bb" * 32
@@ -290,6 +290,87 @@ class CoordinatorTests(unittest.TestCase):
             leased.append(payload["work_unit_id"])
             self.assertLess(len(leased), 50)
         self.assertGreaterEqual(len(leased), 1)
+
+    def test_forwarded_proto_builds_https_manifest_urls(self) -> None:
+        req = urllib.request.Request(
+            self.client.base + "/boinc-manifest.json",
+            headers={"X-Forwarded-Proto": "https", "Host": "coordinator.example"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            manifest = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(manifest["url"].startswith("https://coordinator.example/"))
+        self.assertTrue(manifest["coordinatorUrl"].startswith("https://coordinator.example"))
+
+    def test_reregister_after_restart_accepts_saved_cause(self) -> None:
+        self.register("dev-a", "contrib-a", "lung-cancer")
+        status, payload = self.client.request(
+            "POST",
+            "/api/boinc/register",
+            {
+                "device_id": "dev-a",
+                "contributor_id": "contrib-a",
+                "cause_id": "epilepsy",
+                "capabilities": {"cpu": True},
+            },
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["cause_id"], "epilepsy")
+        status, lease = self.lease("dev-a", "epilepsy")
+        self.assertEqual(status, 200, lease)
+        self.assertEqual(lease["cause_id"], "epilepsy")
+
+    def test_restart_adds_new_catalog_units(self) -> None:
+        before = self.app.store.stats()["total_work_units"]
+        extra = {
+            "work_unit_id": "lung-cancer-t9-0000",
+            "cause_id": "lung-cancer",
+            "payload": {
+                "cause_id": "lung-cancer",
+                "tier": 9,
+                "slice_index": 0,
+                "slice_id": "restart-slice",
+                "seed": 1,
+                "slice": {"id": "restart-slice"},
+            },
+        }
+        self.app.store.close()
+        from coordinator.store import Store
+
+        store = Store(Path(self.tmp.name), lease_ttl_sec=1, units=self.app.units + [extra])
+        after = store.stats()["total_work_units"]
+        store.close()
+        self.assertEqual(after, before + 1)
+        self.app.store = Store(Path(self.tmp.name), lease_ttl_sec=1, units=self.app.units)
+
+
+class OnlineCoordinatorTests(unittest.TestCase):
+    def test_live_catalog_seeds_online_slices_for_all_causes(self) -> None:
+        os.environ.pop("PBD_OFFLINE", None)
+        tmp = tempfile.TemporaryDirectory()
+        app = CoordinatorApp(Path(tmp.name), lease_ttl_sec=120)
+        try:
+            stats = app.store.stats()
+            by_cause = {row["cause_id"]: row["total"] for row in stats["causes"]}
+            for cause_id in CAUSE_IDS:
+                self.assertGreater(by_cause.get(cause_id, 0), 0, cause_id)
+            self.assertGreater(by_cause["epilepsy"], 831)
+            self.assertGreaterEqual(by_cause["lung-cancer"], 20)
+            self.assertGreaterEqual(by_cause["parkinsons"], 471)
+            # Production must not silently substitute offline fixture slices.
+            lease_units = seed_units_from_project(app.project, offline=False)
+            epilepsy = [unit for unit in lease_units if unit["cause_id"] == "epilepsy"]
+            self.assertTrue(any(unit["payload"]["tier"] >= 3 for unit in epilepsy))
+            offline_ids = {
+                "chb01/chb01_03.edf",
+                "chb01/chb01_04.edf",
+            }
+            live_ids = {unit["payload"]["slice_id"] for unit in epilepsy if unit["payload"]["tier"] == 1}
+            self.assertGreater(len(live_ids), len(offline_ids))
+            print("online leasable units:", json.dumps(by_cause, sort_keys=True))
+        finally:
+            app.store.close()
+            tmp.cleanup()
+            os.environ["PBD_OFFLINE"] = "1"
 
 
 if __name__ == "__main__":

@@ -176,10 +176,13 @@ async function loadRemoteCatalog(records, fetchText, options) {
     } else if (spec.kind === "parameter-sweep") {
       const base = [];
       for (const source of spec.sources || []) {
-        base.push(...(await loadRemoteCatalog(source, fetchText, opts)));
+        const loaded = await loadRemoteCatalog(source, fetchText, opts);
+        for (const slice of loaded) base.push(slice);
       }
-      if (opts.baseSlices) base.push(...opts.baseSlices);
-      slices.push(...buildSweepSlices(base, tierSpec));
+      if (opts.baseSlices) {
+        for (const slice of opts.baseSlices) base.push(slice);
+      }
+      for (const slice of buildSweepSlices(base, tierSpec)) slices.push(slice);
     } else {
       throw new Error("unknown catalog kind " + spec.kind);
     }

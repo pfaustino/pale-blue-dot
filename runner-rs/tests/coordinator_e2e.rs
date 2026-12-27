@@ -8,8 +8,15 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
+
+static E2E_LOCK: Mutex<()> = Mutex::new(());
+
+fn e2e_guard() -> MutexGuard<'static, ()> {
+    E2E_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
 
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -98,6 +105,7 @@ fn two_runners_compute_identical_leased_inputs() {
 
 #[test]
 fn two_rust_runners_reach_coordinator_quorum() {
+    let _guard = e2e_guard();
     let repo = common::repo_root();
     let boinc_pilot = repo.join("boinc-pilot");
     let coord_dir = common::temp_data();
@@ -231,6 +239,188 @@ fn two_rust_runners_reach_coordinator_quorum() {
         .as_str()
         .unwrap()
         .contains("Connected"));
+}
+
+#[test]
+fn two_rust_runners_reach_epilepsy_quorum_on_live_catalog() {
+    let _guard = e2e_guard();
+    let repo = common::repo_root();
+    let boinc_pilot = repo.join("boinc-pilot");
+    let coord_dir = common::temp_data();
+    let runner_a = common::temp_data();
+    let runner_b = common::temp_data();
+    let coord_port = free_port();
+    let port_a = free_port();
+    let port_b = free_port();
+    let coord_url = format!("http://127.0.0.1:{coord_port}");
+
+    let mut coord_cmd = Command::new(python_bin());
+    coord_cmd
+        .current_dir(&boinc_pilot)
+        .env("PYTHONPATH", &boinc_pilot)
+        .env("PBD_DATA_DIR", coord_dir.path())
+        .env("PORT", coord_port.to_string())
+        .env("PBD_BIND", "127.0.0.1")
+        .env_remove("PBD_OFFLINE")
+        .env("PBD_LEASE_TTL_SEC", "120")
+        .args(["-m", "coordinator"]);
+    let _coord = spawn_logged(coord_cmd, &coord_dir.path().join("coordinator.log"));
+    assert!(
+        wait_http(&format!("{coord_url}/health"), Duration::from_secs(180)),
+        "live coordinator did not start: {}",
+        fs::read_to_string(coord_dir.path().join("coordinator.log")).unwrap_or_default()
+    );
+
+    let client = reqwest::blocking::Client::new();
+    let stats: Value = client
+        .get(format!("{coord_url}/api/boinc/stats"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let epilepsy_total = stats["causes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["cause_id"] == "epilepsy")
+        .and_then(|row| row["total"].as_u64())
+        .unwrap_or(0);
+    assert!(
+        epilepsy_total > 831,
+        "live epilepsy catalog was not expanded: {stats}"
+    );
+
+    let bin = env!("CARGO_BIN_EXE_pale-blue-dot-rs");
+    let spawn_runner = |data: &Path, port: u16, device: &str| {
+        let mut cmd = Command::new(bin);
+        cmd.args(["run", "--port", &port.to_string(), "--host", "127.0.0.1"])
+            .env("PBD_DATA_DIR", data)
+            .env("PBD_BOINC_SERVER_URL", &coord_url)
+            .env("PBD_DEVICE_ID", device)
+            .env("PBD_CONTRIBUTOR_ID", format!("contrib-{device}"))
+            .env("PBD_OFFLINE", "1")
+            .env("PBD_FIXTURE_DIR", repo.join("runner").join("fixtures"))
+            .env("PBD_RESEARCH_CAUSE", "epilepsy")
+            .env("PBD_COMPUTE_LANE", "cpu")
+            .env("PBD_CONTINUOUS", "1")
+            .env("PBD_DASHBOARD_DIR", repo.join("runner-rs").join("public"));
+        spawn_logged(cmd, &data.join("runner.log"))
+    };
+    let _runner_a = spawn_runner(runner_a.path(), port_a, "epi-a");
+    let _runner_b = spawn_runner(runner_b.path(), port_b, "epi-b");
+    assert!(
+        wait_http(
+            &format!("http://127.0.0.1:{port_a}/api/status"),
+            Duration::from_secs(90)
+        ),
+        "epilepsy runner a did not start: {}",
+        fs::read_to_string(runner_a.path().join("runner.log")).unwrap_or_default()
+    );
+    assert!(
+        wait_http(
+            &format!("http://127.0.0.1:{port_b}/api/status"),
+            Duration::from_secs(90)
+        ),
+        "epilepsy runner b did not start: {}",
+        fs::read_to_string(runner_b.path().join("runner.log")).unwrap_or_default()
+    );
+
+    let start = Instant::now();
+    let mut verified = None;
+    while start.elapsed() < Duration::from_secs(90) {
+        if let Ok(resp) = client.get(format!("{coord_url}/api/boinc/stats")).send() {
+            if let Ok(stats) = resp.json::<Value>() {
+                if stats["verified_work_units"].as_u64().unwrap_or(0) >= 1 {
+                    verified = Some(stats);
+                    break;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    let stats = verified.expect("epilepsy quorum");
+    assert_eq!(stats["recent_verified"][0]["cause_id"], "epilepsy");
+}
+
+#[test]
+fn single_volunteer_keeps_computing_while_waiting_for_quorum() {
+    let _guard = e2e_guard();
+    let repo = common::repo_root();
+    let boinc_pilot = repo.join("boinc-pilot");
+    let coord_dir = common::temp_data();
+    let runner = common::temp_data();
+    let coord_port = free_port();
+    let port = free_port();
+    let coord_url = format!("http://127.0.0.1:{coord_port}");
+
+    let mut coord_cmd = Command::new(python_bin());
+    coord_cmd
+        .current_dir(&boinc_pilot)
+        .env("PYTHONPATH", &boinc_pilot)
+        .env("PBD_DATA_DIR", coord_dir.path())
+        .env("PORT", coord_port.to_string())
+        .env("PBD_BIND", "127.0.0.1")
+        .env("PBD_OFFLINE", "1")
+        .args(["-m", "coordinator"]);
+    let _coord = spawn_logged(coord_cmd, &coord_dir.path().join("coordinator.log"));
+    assert!(wait_http(
+        &format!("{coord_url}/health"),
+        Duration::from_secs(20)
+    ));
+
+    let bin = env!("CARGO_BIN_EXE_pale-blue-dot-rs");
+    let mut cmd = Command::new(bin);
+    cmd.args(["run", "--port", &port.to_string(), "--host", "127.0.0.1"])
+        .env("PBD_DATA_DIR", runner.path())
+        .env("PBD_BOINC_SERVER_URL", &coord_url)
+        .env("PBD_DEVICE_ID", "solo-device")
+        .env("PBD_OFFLINE", "1")
+        .env("PBD_FIXTURE_DIR", repo.join("runner").join("fixtures"))
+        .env("PBD_RESEARCH_CAUSE", "lung-cancer")
+        .env("PBD_COMPUTE_LANE", "cpu")
+        .env("PBD_CONTINUOUS", "1")
+        .env("PBD_DASHBOARD_DIR", repo.join("runner-rs").join("public"));
+    let _runner = spawn_logged(cmd, &runner.path().join("runner.log"));
+    assert!(wait_http(
+        &format!("http://127.0.0.1:{port}/api/status"),
+        Duration::from_secs(20)
+    ));
+
+    let client = reqwest::blocking::Client::new();
+    let start = Instant::now();
+    let mut saw_waiting = false;
+    let mut submitted = 0u64;
+    while start.elapsed() < Duration::from_secs(60) {
+        if let Ok(status) = client
+            .get(format!("http://127.0.0.1:{port}/api/status"))
+            .send()
+            .and_then(|r| r.json::<Value>())
+        {
+            let waiting = status["units"]
+                .as_array()
+                .unwrap_or(&vec![])
+                .iter()
+                .filter(|unit| unit["status"] == "awaiting_quorum")
+                .count();
+            submitted = waiting as u64;
+            let text = status["verificationStatus"].as_str().unwrap_or("");
+            if waiting >= 2 && text.contains("waiting for a second") {
+                saw_waiting = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(250));
+    }
+    assert!(
+        saw_waiting,
+        "single volunteer did not keep computing while waiting: submitted={submitted} status={}",
+        client
+            .get(format!("http://127.0.0.1:{port}/api/status"))
+            .send()
+            .ok()
+            .and_then(|r| r.text().ok())
+            .unwrap_or_default()
+    );
 }
 
 #[allow(dead_code)]

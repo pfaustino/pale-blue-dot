@@ -383,6 +383,8 @@ function render(status) {
       activeEmpty.textContent = status.boincStatus || "Waiting for BOINC scheduling server";
     } else if (lane.selected && lane.selected.waiting) {
       activeEmpty.textContent = lane.selected.reason;
+    } else if (status.verificationStatus && String(status.verificationStatus).includes("waiting for a second")) {
+      activeEmpty.textContent = status.verificationStatus;
     } else if (status.coordinatorUrl && status.coordinatorStatus) {
       activeEmpty.textContent = status.coordinatorStatus;
     } else if (status.catalogComplete && status.catalogComplete[status.researchCause]) {

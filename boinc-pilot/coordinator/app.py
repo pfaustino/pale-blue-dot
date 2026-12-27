@@ -36,10 +36,11 @@ class CoordinatorApp:
         self.zip_sha256 = packed["sha256"]
         self.packed_manifest = packed["manifest"]
         self.project = packed["project"]
+        self.units = seed_units_from_project(self.project)
         self.store = Store(
             data_dir,
             lease_ttl_sec=lease_ttl_sec,
-            units=seed_units_from_project(self.project),
+            units=self.units,
         )
         (data_dir / f"{BUNDLE_NAME}.sha256").write_text(
             self.zip_sha256 + "\n", encoding="utf-8"
@@ -48,8 +49,15 @@ class CoordinatorApp:
     def base_url(self, handler: BaseHTTPRequestHandler) -> str:
         if self.public_base_url:
             return self.public_base_url
-        host = handler.headers.get("Host") or "127.0.0.1"
-        return f"http://{host}"
+        host = (
+            handler.headers.get("X-Forwarded-Host")
+            or handler.headers.get("Host")
+            or "127.0.0.1"
+        )
+        proto = (handler.headers.get("X-Forwarded-Proto") or "http").split(",")[0].strip() or "http"
+        if proto not in ("http", "https"):
+            proto = "http"
+        return f"{proto}://{host}"
 
     def _upstream_points_at_self(self, handler: BaseHTTPRequestHandler) -> bool:
         raw = (self.upstream_manifest_url or "").strip()

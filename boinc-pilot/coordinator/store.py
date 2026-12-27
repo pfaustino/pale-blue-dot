@@ -107,31 +107,43 @@ class Store:
         self._conn.execute("DELETE FROM quorum_events")
         self._conn.commit()
 
+    def _insert_unit(self, unit: dict[str, Any], now: float) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO work_units (work_unit_id, cause_id, payload_json, status, created_at)
+            VALUES (?, ?, ?, 'open', ?)
+            """,
+            (unit["work_unit_id"], unit["cause_id"], json.dumps(unit["payload"]), now),
+        )
+        for slot in (1, 2):
+            self._conn.execute(
+                """
+                INSERT INTO replicas (work_unit_id, slot, status)
+                VALUES (?, ?, 'available')
+                """,
+                (unit["work_unit_id"], slot),
+            )
+
     def _seed_if_empty(self, units: list[dict[str, Any]]) -> None:
         count = self._conn.execute("SELECT COUNT(*) FROM work_units").fetchone()[0]
         if count:
             sample = self._conn.execute("SELECT payload_json FROM work_units LIMIT 1").fetchone()
-            if sample and self._payload_is_catalog_unit(sample["payload_json"]):
-                return
-            self._reseed()
+            if not (sample and self._payload_is_catalog_unit(sample["payload_json"])):
+                self._reseed()
+                count = 0
         now = time.time()
+        existing = {
+            row["work_unit_id"]
+            for row in self._conn.execute("SELECT work_unit_id FROM work_units").fetchall()
+        }
+        added = 0
         for unit in units:
-            self._conn.execute(
-                """
-                INSERT INTO work_units (work_unit_id, cause_id, payload_json, status, created_at)
-                VALUES (?, ?, ?, 'open', ?)
-                """,
-                (unit["work_unit_id"], unit["cause_id"], json.dumps(unit["payload"]), now),
-            )
-            for slot in (1, 2):
-                self._conn.execute(
-                    """
-                    INSERT INTO replicas (work_unit_id, slot, status)
-                    VALUES (?, ?, 'available')
-                    """,
-                    (unit["work_unit_id"], slot),
-                )
-        self._conn.commit()
+            if unit["work_unit_id"] in existing:
+                continue
+            self._insert_unit(unit, now)
+            added += 1
+        if added or count == 0:
+            self._conn.commit()
 
     def _expire_leases(self, now: float) -> None:
         expired = self._conn.execute(
@@ -180,18 +192,6 @@ class Store:
                 "SELECT cause_id FROM volunteers WHERE device_id = ?", (device_id,)
             ).fetchone()
             stay_cause = cause_id or (existing["cause_id"] if existing else None)
-            allow_switch = bool(body.get("allow_cause_switch") or body.get("allowCauseSwitch"))
-            if (
-                existing
-                and existing["cause_id"]
-                and cause_id
-                and existing["cause_id"] != cause_id
-                and not allow_switch
-            ):
-                raise CoordinatorError(
-                    409,
-                    f"stay-on-cause: device is bound to {existing['cause_id']}, not {cause_id}",
-                )
             self._conn.execute(
                 """
                 INSERT INTO volunteers (

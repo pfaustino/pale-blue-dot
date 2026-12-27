@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import time
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -70,10 +71,21 @@ def _node_bin() -> str | None:
     return shutil.which("node") or shutil.which("nodejs")
 
 
-def _download(url: str, dest: Path) -> None:
+def _download(url: str, dest: Path, attempts: int = 5) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    with urllib.request.urlopen(url, timeout=60) as resp:
-        dest.write_bytes(resp.read())
+    last_error: Exception | None = None
+    for attempt in range(attempts):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "PaleBlueDotCoordinator/1"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                dest.write_bytes(resp.read())
+            return
+        except Exception as exc:  # noqa: BLE001 - retry transient GitHub/CDN failures
+            last_error = exc
+            if attempt == attempts - 1:
+                break
+            time.sleep(1.5 * (2 ** attempt))
+    raise RuntimeError(f"failed to download {url}: {last_error}")
 
 
 def _download_release_bundle(out_dir: Path) -> dict[str, Any]:
@@ -89,12 +101,35 @@ def _download_release_bundle(out_dir: Path) -> dict[str, Any]:
     if expected and expected != digest:
         raise RuntimeError("downloaded Universal Loader bundle SHA-256 mismatch")
     manifest["sha256"] = digest
+    project = read_project_from_zip(bundle_path)
     return {
         "bundle_path": bundle_path,
         "manifest": manifest,
         "sha256": digest,
-        "project": read_project_from_zip(bundle_path),
+        "project": project,
     }
+
+
+def _cached_bundle(out_dir: Path) -> dict[str, Any] | None:
+    manifest_path = out_dir / "boinc-manifest.json"
+    bundle_path = out_dir / BUNDLE_NAME
+    if not manifest_path.is_file() or not bundle_path.is_file():
+        return None
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        digest = sha256_file(bundle_path)
+        expected = manifest.get("sha256") or manifest.get("workload_sha256")
+        if expected and expected != digest:
+            return None
+        manifest["sha256"] = digest
+        return {
+            "bundle_path": bundle_path,
+            "manifest": manifest,
+            "sha256": digest,
+            "project": read_project_from_zip(bundle_path),
+        }
+    except (OSError, json.JSONDecodeError, RuntimeError, zipfile.BadZipFile):
+        return None
 
 
 def pack_universal_loader(out_dir: Path) -> dict[str, Any]:
@@ -103,7 +138,20 @@ def pack_universal_loader(out_dir: Path) -> dict[str, Any]:
     pack_js = find_pack_js()
     node = _node_bin()
     if pack_js is None or node is None:
-        return _download_release_bundle(out_dir)
+        last_error: Exception | None = None
+        for attempt in range(4):
+            try:
+                return _download_release_bundle(out_dir)
+            except Exception as exc:  # noqa: BLE001 - mid-republish SHA mismatch or transient CDN error
+                last_error = exc
+                cached = _cached_bundle(out_dir)
+                if cached is not None and attempt == 3:
+                    return cached
+                time.sleep(1.5 * (2 ** attempt))
+        cached = _cached_bundle(out_dir)
+        if cached is not None:
+            return cached
+        raise RuntimeError(f"unable to download the published workload bundle: {last_error}")
     env = os.environ.copy()
     subprocess.run(
         [node, str(pack_js), str(out_dir)],
@@ -138,9 +186,9 @@ def read_project_from_zip(bundle_path: Path) -> dict[str, Any]:
 
 def _tier_slices(spec: dict[str, Any], offline: bool) -> list[dict[str, Any]]:
     if offline:
-        slices = spec.get("offlineSlices") or spec.get("slices") or []
+        slices = spec.get("offlineSlices") or []
     else:
-        slices = spec.get("slices") or spec.get("offlineSlices") or []
+        slices = spec.get("slices") or []
     return [item for item in slices if isinstance(item, dict)]
 
 
@@ -148,6 +196,10 @@ def seed_units_from_project(project: dict[str, Any], offline: bool | None = None
     """Turn packed catalog slices into coordinator work units for all 7 causes."""
     if offline is None:
         offline = os.environ.get("PBD_OFFLINE") == "1"
+    if not offline:
+        from coordinator.catalog import expand_live_catalogs
+
+        project = expand_live_catalogs(project)
     catalogs = project.get("catalogs") or {}
     causes = project.get("causes") or []
     units: list[dict] = []

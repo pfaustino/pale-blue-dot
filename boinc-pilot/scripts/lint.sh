@@ -18,6 +18,7 @@ python3 -m py_compile \
   "${ROOT}/coordinator/app.py" \
   "${ROOT}/coordinator/store.py" \
   "${ROOT}/coordinator/workloads.py" \
+  "${ROOT}/coordinator/catalog.py" \
   "${ROOT}/healthcheck.py" \
   "${ROOT}/tests/test_hash_job.py" \
   "${ROOT}/tests/test_gateway_rpc.py" \

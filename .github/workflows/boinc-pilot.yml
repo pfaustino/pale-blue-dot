@@ -24,6 +24,9 @@ jobs:
         env:
           PBD_OFFLINE: "1"
         run: ./boinc-pilot/scripts/test.sh
+      - name: Online catalog coordinator tests
+        run: python3 -m unittest tests.test_coordinator.OnlineCoordinatorTests -v
+        working-directory: boinc-pilot
 
   coordinator-image:
     runs-on: ubuntu-latest
@@ -39,15 +42,27 @@ jobs:
         run: docker build -t pbd-coordinator:ci -f boinc-pilot/Dockerfile .
       - name: Build Railway coordinator image from boinc-pilot root
         run: docker build -t pbd-coordinator:pilot-root ./boinc-pilot
-      - name: Health check
+      - name: Health check repo-root image
         run: |
           docker run -d --name pbd-coord -p 18080:8080 -e PORT=8080 -e PBD_DATA_DIR=/data pbd-coordinator:ci
-          for i in $(seq 1 30); do
+          for i in $(seq 1 60); do
             if curl -fsS http://127.0.0.1:18080/health; then
-              curl -fsS http://127.0.0.1:18080/boinc-manifest.json | head
+              curl -fsS -H "X-Forwarded-Proto: https" -H "Host: coordinator.example" http://127.0.0.1:18080/boinc-manifest.json | head
               exit 0
             fi
             sleep 1
           done
           docker logs pbd-coord
+          exit 1
+      - name: Health check boinc-pilot-root image
+        run: |
+          docker run -d --name pbd-coord-pilot -p 18081:8080 -e PORT=8080 -e PBD_DATA_DIR=/data pbd-coordinator:pilot-root
+          for i in $(seq 1 90); do
+            if curl -fsS http://127.0.0.1:18081/health; then
+              curl -fsS http://127.0.0.1:18081/boinc-manifest.json | head
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs pbd-coord-pilot
           exit 1
