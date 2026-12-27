@@ -22,13 +22,20 @@ DEFAULT_CHUNK_SIZE = 256
 
 
 class CatalogPlanner:
-    def __init__(self, data_dir: Path, project: dict[str, Any], store: Any):
+    def __init__(
+        self,
+        data_dir: Path,
+        project: dict[str, Any],
+        store: Any,
+        bundle_sha256: str = "",
+    ):
         self.data_dir = data_dir
         self.project = project
         self.store = store
+        self.bundle_sha256 = bundle_sha256
         self.offline = os.environ.get("PBD_OFFLINE") == "1"
         self.chunk_size = max(1, int(os.environ.get("PBD_MATERIALIZE_CHUNK") or DEFAULT_CHUNK_SIZE))
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.tier_counts: dict[str, dict[int, int | None]] = {}
         self.materialized_count: dict[str, dict[int, int]] = {}
         self.expanding = False
@@ -36,6 +43,7 @@ class CatalogPlanner:
         self.error: str | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._generation = 0
         self._init_counts()
         self._recover_progress()
 
@@ -51,11 +59,16 @@ class CatalogPlanner:
         spec = (catalog.get("tiers") or {}).get(str(tier)) or {}
         return spec if isinstance(spec, dict) else {}
 
+    def _cache_root(self) -> Path:
+        if self.bundle_sha256:
+            return self.data_dir / "catalog-tiers" / self.bundle_sha256
+        return self.data_dir / "catalog-tiers"
+
     def _tier_cache(self, cause_id: str, tier: int) -> Path:
-        return self.data_dir / "catalog-tiers" / f"{cause_id}-t{tier}.json"
+        return self._cache_root() / f"{cause_id}-t{tier}.json"
 
     def _base_cache(self, cause_id: str, tier: int) -> Path:
-        return self.data_dir / "catalog-tiers" / f"{cause_id}-t{tier}-base.json"
+        return self._cache_root() / f"{cause_id}-t{tier}-base.json"
 
     def _init_counts(self) -> None:
         for cause_id in self._cause_ids():
@@ -155,7 +168,15 @@ class CatalogPlanner:
             return False
         return self._materialized(cause_id, tier) >= int(size)
 
+    def _assert_store_bundle(self) -> None:
+        store_sha = getattr(self.store, "bundle_sha256", "") or ""
+        if self.bundle_sha256 and store_sha and store_sha != self.bundle_sha256:
+            raise RuntimeError(
+                f"planner bundle {self.bundle_sha256} does not match store bundle {store_sha}"
+            )
+
     def materialize_chunk(self, cause_id: str, tier: int) -> int:
+        self._assert_store_bundle()
         start = self._materialized(cause_id, tier)
         size = self._tier_size(cause_id, tier)
         if start >= size:
@@ -196,35 +217,55 @@ class CatalogPlanner:
             self.expanding = True
             self.ready = False
             self._publish_flags()
-            self._thread = threading.Thread(target=self._count_remaining_tiers, name="catalog-count", daemon=True)
+            generation = self._generation
+            stop = self._stop
+            self._thread = threading.Thread(
+                target=self._count_remaining_tiers,
+                args=(generation, stop),
+                name="catalog-count",
+                daemon=True,
+            )
             self._thread.start()
 
-    def _count_remaining_tiers(self) -> None:
+    def _generation_active(self, generation: int, stop: threading.Event) -> bool:
+        with self._lock:
+            return generation == self._generation and not stop.is_set()
+
+    def _count_remaining_tiers(self, generation: int, stop: threading.Event) -> None:
         errors: list[str] = []
         for cause_id in self._cause_ids():
             for tier in range(2, self._max_tier(cause_id) + 1):
-                if self._stop.is_set():
+                if not self._generation_active(generation, stop):
                     return
                 if self.tier_counts.get(cause_id, {}).get(tier) is not None:
                     continue
                 try:
                     spec = self._tier_spec(cause_id, tier)
                     if spec.get("records"):
-                        self.tier_counts[cause_id][tier] = count_remote_catalog(spec.get("records"), tier)
+                        count = count_remote_catalog(spec.get("records"), tier)
                     else:
-                        self.tier_counts[cause_id][tier] = len(
-                            tier_slices(self.project, cause_id, tier, self.offline)
-                        )
+                        count = len(tier_slices(self.project, cause_id, tier, self.offline))
+                    if not self._generation_active(generation, stop):
+                        return
+                    with self._lock:
+                        if generation != self._generation or stop.is_set():
+                            return
+                        self.tier_counts[cause_id][tier] = count
                 except Exception as exc:  # noqa: BLE001 - keep serving materialized units
+                    if not self._generation_active(generation, stop):
+                        return
                     errors.append(f"{cause_id} tier {tier}: {exc}")
-        self.error = "; ".join(errors) if errors else None
-        self.expanding = bool(errors)
-        self.ready = not errors and self._counts_complete()
-        self._publish_flags()
+        with self._lock:
+            if generation != self._generation or stop.is_set():
+                return
+            self.error = "; ".join(errors) if errors else None
+            self.expanding = bool(errors)
+            self.ready = not errors and self._counts_complete()
+            self._publish_flags()
         if errors:
-            self._stop.wait(15)
-            if not self._stop.is_set():
-                self._count_remaining_tiers()
+            stop.wait(15)
+            if self._generation_active(generation, stop):
+                self._count_remaining_tiers(generation, stop)
 
     def _counts_complete(self) -> bool:
         for cause_id in self._cause_ids():
@@ -269,16 +310,17 @@ class CatalogPlanner:
         self._publish_flags()
 
     def stats_overlay(self, causes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        by_id = {row["cause_id"]: dict(row) for row in causes}
-        out = []
-        for cause_id in self._cause_ids():
-            row = by_id.get(cause_id) or {"cause_id": cause_id, "total": 0, "verified": 0}
-            catalog_total = self.catalog_total(cause_id)
-            row["materialized"] = row.get("total") or 0
-            row["total"] = catalog_total if catalog_total is not None else row["materialized"]
-            row["catalog_complete"] = catalog_total is not None
-            out.append(row)
-        return out
+        with self._lock:
+            by_id = {row["cause_id"]: dict(row) for row in causes}
+            out = []
+            for cause_id in self._cause_ids():
+                row = by_id.get(cause_id) or {"cause_id": cause_id, "total": 0, "verified": 0}
+                catalog_total = self.catalog_total(cause_id)
+                row["materialized"] = row.get("total") or 0
+                row["total"] = catalog_total if catalog_total is not None else row["materialized"]
+                row["catalog_complete"] = catalog_total is not None
+                out.append(row)
+            return out
 
     def _publish_flags(self) -> None:
         self.store.catalog_expanding = self.expanding or not self._counts_complete()
@@ -296,6 +338,27 @@ class CatalogPlanner:
         return self.ready and self._counts_complete()
 
     def close(self) -> None:
+        self._retire_counting_thread()
+
+    def _retire_counting_thread(self) -> None:
+        self._generation += 1
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2)
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2)
+
+    def reload_project(self, project: dict[str, Any], bundle_sha256: str) -> None:
+        self._retire_counting_thread()
+        with self._lock:
+            self.project = project
+            self.bundle_sha256 = bundle_sha256
+            self.tier_counts = {}
+            self.materialized_count = {}
+            self.expanding = False
+            self.ready = self.offline
+            self.error = None
+            self._stop = threading.Event()
+            self._init_counts()
+            self._recover_progress()
+            self.seed_startup()

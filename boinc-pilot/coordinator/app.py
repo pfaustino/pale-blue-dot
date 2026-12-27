@@ -17,8 +17,16 @@ from coordinator.planner import CatalogPlanner
 from coordinator.store import CoordinatorError, Store
 from coordinator.workloads import (
     BUNDLE_NAME,
+    STAGING_DIRNAME,
+    fetch_release_bundle,
+    fetch_release_manifest,
+    install_packed_bundle,
     manifest_dict,
     pack_universal_loader,
+    refresh_from_release_enabled,
+    release_bundle_url,
+    release_manifest_url,
+    sha256_file,
 )
 
 
@@ -29,30 +37,206 @@ class CoordinatorApp:
         lease_ttl_sec: int = 120,
         public_base_url: str = "",
         upstream_manifest_url: str = "",
+        refresh_interval_sec: float = 0,
+        release_manifest_url_override: str = "",
+        release_bundle_url_override: str = "",
+        force_release_bundle: bool = False,
     ):
         self.data_dir = data_dir
         self.public_base_url = public_base_url.rstrip("/")
         self.upstream_manifest_url = upstream_manifest_url
-        packed = pack_universal_loader(data_dir)
+        self.release_manifest_url = release_manifest_url_override or release_manifest_url()
+        self.release_bundle_url = release_bundle_url_override or release_bundle_url()
+        self.refresh_interval_sec = refresh_interval_sec
+        self.force_release_bundle = force_release_bundle
+        self.bundle_refresh_error: str | None = None
+        self._bundle_lock = threading.RLock()
+        self._refresh_stop = threading.Event()
+        self._refresh_thread: threading.Thread | None = None
+        previous_disk_sha = self._previous_disk_sha(data_dir)
+        packed = pack_universal_loader(
+            data_dir,
+            force_release=force_release_bundle,
+            manifest_url=self.release_manifest_url,
+            bundle_url=self.release_bundle_url,
+        )
         self.zip_path = packed["bundle_path"]
         self.zip_sha256 = packed["sha256"]
         self.packed_manifest = packed["manifest"]
         self.project = packed["project"]
+        self.zip_bytes = self.zip_path.read_bytes()
         self.store = Store(
             data_dir,
             lease_ttl_sec=lease_ttl_sec,
             units=[],
         )
-        self.planner = CatalogPlanner(data_dir, self.project, self.store)
+        self.store.reconcile_bundle(self.zip_sha256, previous_disk_sha)
+        self.planner = CatalogPlanner(
+            data_dir, self.project, self.store, bundle_sha256=self.zip_sha256
+        )
         self.planner.seed_startup()
         (data_dir / f"{BUNDLE_NAME}.sha256").write_text(
             self.zip_sha256 + "\n", encoding="utf-8"
         )
+        if self.refresh_interval_sec > 0:
+            self.start_bundle_refresh()
+
+    def _previous_disk_sha(self, data_dir: Path) -> str:
+        sha_path = data_dir / f"{BUNDLE_NAME}.sha256"
+        zip_path = data_dir / BUNDLE_NAME
+        if sha_path.is_file():
+            text = sha_path.read_text(encoding="utf-8").strip().lower()
+            if text:
+                return text
+        if zip_path.is_file():
+            try:
+                return sha256_file(zip_path)
+            except OSError:
+                return ""
+        return ""
 
     def wait_for_catalog(self, timeout: float = 180) -> bool:
         return self.planner.wait_ready(timeout)
 
+    def start_bundle_refresh(self) -> None:
+        if self._refresh_thread is not None:
+            return
+        self._refresh_stop.clear()
+        self._refresh_thread = threading.Thread(
+            target=self._refresh_loop, name="bundle-refresh", daemon=True
+        )
+        self._refresh_thread.start()
+
+    def _refresh_loop(self) -> None:
+        while not self._refresh_stop.wait(self.refresh_interval_sec):
+            try:
+                self.refresh_bundle()
+            except Exception as exc:  # noqa: BLE001 - keep serving the current bundle
+                self.bundle_refresh_error = str(exc)
+
+    def refresh_bundle(self) -> dict[str, Any]:
+        """Fetch the published release and adopt it only when the pair is consistent."""
+        try:
+            remote_manifest = fetch_release_manifest(self.release_manifest_url)
+        except Exception as exc:  # noqa: BLE001 - failed refresh keeps the working bundle
+            self.bundle_refresh_error = str(exc)
+            return {
+                "changed": False,
+                "sha256": self.zip_sha256,
+                "error": self.bundle_refresh_error,
+            }
+        if remote_manifest["sha256"] == self.zip_sha256:
+            with self._bundle_lock:
+                self.packed_manifest = dict(remote_manifest)
+                self.bundle_refresh_error = None
+            return {
+                "changed": False,
+                "sha256": self.zip_sha256,
+                "metadata_updated": True,
+            }
+        staging = self.data_dir / STAGING_DIRNAME
+        try:
+            packed = fetch_release_bundle(
+                staging,
+                manifest_url=self.release_manifest_url,
+                bundle_url=self.release_bundle_url,
+            )
+        except Exception as exc:  # noqa: BLE001 - failed refresh keeps the working bundle
+            self.bundle_refresh_error = str(exc)
+            return {
+                "changed": False,
+                "sha256": self.zip_sha256,
+                "error": self.bundle_refresh_error,
+            }
+        if packed["sha256"] == self.zip_sha256:
+            self.bundle_refresh_error = None
+            return {"changed": False, "sha256": self.zip_sha256}
+        backup_db = self.data_dir / ".coordinator.sqlite.refresh-backup"
+        with self._bundle_lock:
+            previous_sha = self.zip_sha256
+            previous_manifest = dict(self.packed_manifest)
+            previous_project = self.project
+            previous_bytes = self.zip_bytes
+            previous_path = self.zip_path
+            previous_manifest_path = self.data_dir / "boinc-manifest.json"
+            previous_manifest_bytes = (
+                previous_manifest_path.read_bytes() if previous_manifest_path.is_file() else b""
+            )
+            backup_ok = False
+            try:
+                if backup_db.exists():
+                    backup_db.unlink()
+                self.store.backup_sqlite(backup_db)
+                backup_ok = True
+                installed = install_packed_bundle(packed, self.data_dir)
+                self.store.adopt_bundle(installed["sha256"])
+                self.planner.reload_project(installed["project"], installed["sha256"])
+                self.zip_path = installed["bundle_path"]
+                self.zip_sha256 = installed["sha256"]
+                self.packed_manifest = installed["manifest"]
+                self.project = installed["project"]
+                self.zip_bytes = self.zip_path.read_bytes()
+                self.bundle_refresh_error = None
+            except Exception as exc:  # noqa: BLE001 - restore the working generation
+                self.bundle_refresh_error = str(exc)
+                self._restore_bundle_files(
+                    previous_path,
+                    previous_bytes,
+                    previous_manifest_path,
+                    previous_manifest_bytes,
+                    previous_sha,
+                )
+                if backup_ok:
+                    try:
+                        self.store.restore_sqlite(backup_db)
+                        self.planner.reload_project(previous_project, previous_sha)
+                    except Exception as restore_exc:  # noqa: BLE001
+                        self.bundle_refresh_error = f"{exc}; restore failed: {restore_exc}"
+                self.zip_path = previous_path
+                self.zip_sha256 = previous_sha
+                self.packed_manifest = previous_manifest
+                self.project = previous_project
+                self.zip_bytes = previous_bytes
+                return {
+                    "changed": False,
+                    "sha256": self.zip_sha256,
+                    "error": self.bundle_refresh_error,
+                }
+            finally:
+                if backup_db.exists():
+                    try:
+                        backup_db.unlink()
+                    except OSError:
+                        pass
+        return {"changed": True, "sha256": self.zip_sha256}
+
+    def _restore_bundle_files(
+        self,
+        zip_path: Path,
+        zip_bytes: bytes,
+        manifest_path: Path,
+        manifest_bytes: bytes,
+        sha256: str,
+    ) -> None:
+        try:
+            zip_path.write_bytes(zip_bytes)
+            if manifest_bytes:
+                manifest_path.write_bytes(manifest_bytes)
+            (self.data_dir / f"{BUNDLE_NAME}.sha256").write_text(sha256 + "\n", encoding="utf-8")
+        except OSError:
+            pass
+
+    def bundle_snapshot(self) -> tuple[str, bytes, dict[str, Any]]:
+        with self._bundle_lock:
+            manifest = dict(self.packed_manifest)
+            manifest["bundle_generation"] = self.store.generation
+            return self.zip_sha256, self.zip_bytes, manifest
+
     def close(self) -> None:
+        self._refresh_stop.set()
+        if self._refresh_thread is not None:
+            self._refresh_thread.join(timeout=2)
+            self._refresh_thread = None
         self.planner.close()
         self.store.close()
 
@@ -88,7 +272,9 @@ class CoordinatorApp:
         return host in self_hosts and path in self_paths
 
     def manifest(self, handler: BaseHTTPRequestHandler) -> dict[str, Any]:
-        local = manifest_dict(self.base_url(handler), self.zip_sha256, self.packed_manifest)
+        zip_sha256, _zip_bytes, packed_manifest = self.bundle_snapshot()
+        local = manifest_dict(self.base_url(handler), zip_sha256, packed_manifest)
+        local["bundle_generation"] = packed_manifest["bundle_generation"]
         if not self.upstream_manifest_url or self._upstream_points_at_self(handler):
             if self.upstream_manifest_url and self._upstream_points_at_self(handler):
                 local["upstream_manifest_error"] = "skipped upstream manifest that points at this coordinator"
@@ -147,15 +333,14 @@ def make_handler(app: CoordinatorApp):
             path = urlparse(self.path).path
             try:
                 if path == "/health":
-                    self._json(
-                        200,
-                        {
+                    with app._bundle_lock:
+                        health = {
                             "ok": True,
                             "service": "pbd-boinc-coordinator",
                             "catalog_expanding": app.store.catalog_expanding,
                             "catalog_ready": app.store.catalog_ready,
-                        },
-                    )
+                        }
+                    self._json(200, health)
                     return
                 if path in ("/boinc-manifest.json", "/api/boinc/manifest"):
                     self._json(200, app.manifest(self))
@@ -164,26 +349,32 @@ def make_handler(app: CoordinatorApp):
                     "/workloads/pale-blue-dot-workloads.zip",
                     "/api/boinc/download/pale-blue-dot-workloads.zip",
                 ):
-                    data = app.zip_path.read_bytes()
+                    _sha, data, _manifest = app.bundle_snapshot()
                     self._send(200, data, "application/zip")
                     return
                 if path == "/workloads/pale-blue-dot-workloads.zip.sha256":
+                    sha, _data, _manifest = app.bundle_snapshot()
                     self._send(
                         200,
-                        (app.zip_sha256 + "\n").encode("utf-8"),
+                        (sha + "\n").encode("utf-8"),
                         "text/plain; charset=utf-8",
                     )
                     return
                 if path == "/api/boinc/stats":
-                    stats = app.store.stats()
-                    stats["causes"] = app.planner.stats_overlay(stats.get("causes") or [])
-                    stats["total_work_units"] = sum(int(row.get("total") or 0) for row in stats["causes"])
-                    stats["materialized_work_units"] = sum(int(row.get("materialized") or 0) for row in stats["causes"])
+                    with app._bundle_lock:
+                        stats = app.store.stats()
+                        stats["causes"] = app.planner.stats_overlay(stats.get("causes") or [])
+                        stats["bundle_refresh_error"] = app.bundle_refresh_error
+                        stats["bundle_generation"] = app.store.generation
+                        stats["total_work_units"] = sum(int(row.get("total") or 0) for row in stats["causes"])
+                        stats["materialized_work_units"] = sum(int(row.get("materialized") or 0) for row in stats["causes"])
                     self._json(200, stats)
                     return
                 if path.startswith("/api/boinc/unit/"):
                     work_unit_id = path[len("/api/boinc/unit/") :]
-                    self._json(200, app.store.unit_status(work_unit_id))
+                    with app._bundle_lock:
+                        status = app.store.unit_status(work_unit_id)
+                    self._json(200, status)
                     return
                 self._json(404, {"error": "not found"})
             except CoordinatorError as exc:
@@ -194,20 +385,28 @@ def make_handler(app: CoordinatorApp):
             try:
                 body = self._read_json()
                 if path == "/api/boinc/register":
-                    self._json(200, app.store.register(body))
+                    with app._bundle_lock:
+                        registered = app.store.register(body)
+                    self._json(200, registered)
                     return
                 if path == "/api/boinc/lease":
                     cause_id = body.get("causeId") or body.get("cause_id")
                     device_id = body.get("device_id")
-                    if cause_id and device_id:
-                        app.planner.ensure_cause_work(str(cause_id), str(device_id))
-                    self._json(200, app.store.lease(body))
+                    with app._bundle_lock:
+                        if cause_id and device_id:
+                            app.planner.ensure_cause_work(str(cause_id), str(device_id))
+                        leased = app.store.lease(body)
+                    self._json(200, leased)
                     return
                 if path == "/api/boinc/renew":
-                    self._json(200, app.store.renew(body))
+                    with app._bundle_lock:
+                        renewed = app.store.renew(body)
+                    self._json(200, renewed)
                     return
                 if path == "/api/boinc/submit":
-                    self._json(200, app.store.submit(body))
+                    with app._bundle_lock:
+                        submitted = app.store.submit(body)
+                    self._json(200, submitted)
                     return
                 self._json(404, {"error": "not found"})
             except CoordinatorError as exc:
@@ -231,9 +430,13 @@ def app_from_env() -> CoordinatorApp:
     except OSError:
         data_dir = Path(os.environ.get("PBD_DATA_DIR_FALLBACK") or "./data")
         data_dir.mkdir(parents=True, exist_ok=True)
+    refresh_interval = 0.0
+    if refresh_from_release_enabled():
+        refresh_interval = float(os.environ.get("PBD_BUNDLE_REFRESH_SEC") or "60")
     return CoordinatorApp(
         data_dir=data_dir,
         lease_ttl_sec=int(os.environ.get("PBD_LEASE_TTL_SEC") or "120"),
         public_base_url=os.environ.get("PBD_PUBLIC_BASE_URL") or "",
         upstream_manifest_url=os.environ.get("PBD_UPSTREAM_MANIFEST_URL") or "",
+        refresh_interval_sec=refresh_interval,
     )

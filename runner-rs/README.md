@@ -40,7 +40,12 @@ and 121 ligands. Live mode fetches ChEMBL pages and PubChem 3D SDFs; set
 
 `run` starts continuous mode, honors the stay-on-cause rule, takes a
 single-instance lockfile, appends the JSONL ledger, refreshes the BOINC
-manifest/bundle, and serves the Pale Blue Dot dashboard UI plus API on port 4180:
+manifest/bundle, and serves the Pale Blue Dot dashboard UI plus API on port 4180.
+Each tick re-reads the coordinator manifest and reloads the workload bundle when
+its SHA-256 changes, so a newly published release is not computed with stale
+shaders or catalog slices. Lease and submit send that loaded bundle SHA-256.
+If the coordinator is configured but briefly unreachable, the runner keeps the
+cached coordinator bundle instead of switching to the GitHub release:
 
 - `GET /api/status`
 - `POST /api/research-cause`

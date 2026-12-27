@@ -112,6 +112,8 @@ pub fn ensure_workload_bundle(data_dir: &Path) -> Result<BundleReady> {
         Ok(ready) => Ok(ready),
         Err(err) => {
             if server_base().is_some() {
+                // Keep the coordinator bundle. Falling back to the GitHub release
+                // can install a different SHA than the coordinator is leasing.
                 if marker.is_file() && project_json.is_file() {
                     let cached: Value = serde_json::from_str(&fs::read_to_string(&marker)?)?;
                     project::load_project_file(&project_json)?;
@@ -120,22 +122,6 @@ pub fn ensure_workload_bundle(data_dir: &Path) -> Result<BundleReady> {
                         manifest: cached,
                         source: "cache-coordinator-unavailable".into(),
                     });
-                }
-                let release_url = std::env::var("PBD_BOINC_MANIFEST_URL")
-                    .unwrap_or_else(|_| DEFAULT_MANIFEST_URL.to_string());
-                if release_url != manifest_url() {
-                    if let Ok(ready) = fetch_and_install_bundle(
-                        data_dir,
-                        &project_dir,
-                        &marker,
-                        &project_json,
-                        &release_url,
-                    ) {
-                        return Ok(BundleReady {
-                            source: "release-coordinator-unavailable".into(),
-                            ..ready
-                        });
-                    }
                 }
             }
             Err(err)
@@ -192,6 +178,10 @@ fn fetch_and_install_bundle(
     let digest = sha256_hex(&zip);
     if digest != expected {
         return Err(anyhow!("BOINC workload bundle SHA-256 mismatch"));
+    }
+    let confirm: Value = serde_json::from_slice(&fetch_buffer(manifest_url)?)?;
+    if manifest_sha256(&confirm) != Some(digest.as_str()) {
+        return Err(anyhow!("BOINC manifest changed during bundle download"));
     }
     fs::create_dir_all(data_dir.join("boinc-cache"))?;
     fs::write(data_dir.join("boinc-cache").join(bundle_name), &zip)?;
