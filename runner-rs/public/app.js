@@ -183,13 +183,26 @@ function renderProgress(status) {
   const pct = total ? Math.round((verified / total) * 1000) / 10 : 0;
   const noun = (activeCause && activeCause.noun) || "slices";
   document.getElementById("heroTitle").textContent = (activeCatalog.cause || "Research") + " progress";
-  document.getElementById("heroMeta").textContent =
-    (status.catalogTier || activeCatalog.tierLabel || "Tier 1") + " · " +
-    verified + " of " + total + " " + noun + " · " + pct.toFixed(1) + "%" +
-    (pending ? " · " + pending + " waiting for confirmation" : "") +
-    ((activeCatalog.slices || []).length && (activeCatalog.slices || []).length !== total
-      ? " · map shows " + activeCatalog.slices.length + " catalog slices"
-      : "");
+  if (status.coordinatorCatalog) {
+    const tierSize = activeCatalog.tierSize != null ? Number(activeCatalog.tierSize) : (activeCatalog.slices || []).length;
+    document.getElementById("heroMeta").textContent =
+      "All tiers · " + verified + " of " + total + " " + noun + " verified by the coordinator · " +
+      pct.toFixed(1) + "% · current tier: " + (activeCatalog.tierLabel || status.catalogTier || "Tier 1") +
+      (tierSize && String(activeCatalog.tierLabel || "").indexOf(String(tierSize)) === -1
+        ? " (" + tierSize + " " + noun + ")"
+        : "") +
+      (pending ? " · this device: " + pending + " waiting for confirmation" : "");
+  } else {
+    document.getElementById("heroMeta").textContent =
+      (status.catalogTier || activeCatalog.tierLabel || "Tier 1") + " · " +
+      verified + " of " + total + " " + noun + " · " + pct.toFixed(1) + "%";
+  }
+  const sliceMapTitle = document.getElementById("sliceMapTitle");
+  if (sliceMapTitle) {
+    sliceMapTitle.textContent = activeCatalog.mapLabel || (status.coordinatorCatalog
+      ? "Current tier slice map"
+      : "Slice map");
+  }
   document.getElementById("sliceMap").classList.toggle("dense", (activeCatalog.slices || []).length > 300);
   document.getElementById("heroBar").style.width = pct + "%";
   const ring = document.getElementById("ringValue");
@@ -214,7 +227,7 @@ function renderProgress(status) {
       return (
         "<div class='cause-bar'><span>" + catalog.cause + "</span>" +
         "<div class='track'><div class='fill' style='width:" + share + "%;background:" + color + "'></div></div>" +
-        "<span>" + done + "/" + catalog.size + (pending ? " · " + pending + " pending" : "") + "</span></div>"
+        "<span>" + done + "/" + catalog.size + " verified" + (pending ? " · " + pending + " waiting on this device" : "") + "</span></div>"
       );
     })
     .join("");

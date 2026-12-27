@@ -152,14 +152,24 @@ fn coordinator_dashboard_ignores_legacy_local_history() {
     assert_ne!(epilepsy["size"], 2850);
     assert_eq!(epilepsy["verified"], 0);
     assert_eq!(epilepsy["pending"], 1);
-    assert!(status["catalogProgress"]
+    let progress = status["catalogProgress"].as_str().unwrap();
+    assert!(progress.contains("All tiers"));
+    assert!(progress.contains("verified by the coordinator"));
+    assert!(progress.contains("current tier:"));
+    assert!(progress.contains("this device: 1 waiting for confirmation"));
+    assert!(!progress.contains("2048"));
+    assert!(!progress.contains("map shows"));
+    assert_eq!(units[0]["slice"]["tier"], 1);
+    assert!(epilepsy["mapLabel"]
         .as_str()
         .unwrap()
-        .contains("waiting for confirmation"));
-    assert!(!status["catalogProgress"]
-        .as_str()
-        .unwrap()
-        .contains("2048"));
+        .contains("Current tier slice map"));
+    let map_slices = epilepsy["slices"].as_array().unwrap();
+    assert!(!map_slices.is_empty());
+    assert!(map_slices.iter().all(|slice| slice["id"] != "legacy-epi-0"));
+    assert!(map_slices
+        .iter()
+        .all(|slice| slice.get("tier").and_then(|v| v.as_u64()).unwrap_or(1) == 1));
     assert_eq!(status["balances"]["verifiedUniqueSlices"], 0);
     assert_eq!(status["balances"]["simulated"], true);
     assert_eq!(status["balances"]["realUsd"], 0);
@@ -236,4 +246,78 @@ fn large_legacy_state_status_stays_responsive() {
         elapsed.as_millis() < 800,
         "large coordinator status took {elapsed:?}"
     );
+}
+
+#[test]
+fn offline_mode_ignores_saved_coordinator_url() {
+    let _guard = guard();
+    std::env::remove_var("PBD_BOINC_SERVER_URL");
+    std::env::set_var("PBD_OFFLINE", "1");
+    let dir = common::temp_data();
+    common::pack_offline_bundle(dir.path());
+    fs::write(
+        dir.path().join("coordinator-url.txt"),
+        "http://127.0.0.1:9\n",
+    )
+    .unwrap();
+    let slice = slices_for("epilepsy")
+        .into_iter()
+        .next()
+        .expect("offline epilepsy catalog");
+    write_state(dir.path(), leftover_local_state(&slice));
+    let coordinator = Coordinator::new(dir.path().to_path_buf()).unwrap();
+    let status = coordinator.status();
+    assert_eq!(status["coordinatorCatalog"], false);
+    let units = status["units"].as_array().unwrap();
+    assert_eq!(units.len(), 2);
+    assert_eq!(units[0]["unitId"], "wu-0001");
+    let epilepsy = status["catalogs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|catalog| catalog["id"] == "epilepsy")
+        .unwrap();
+    assert_eq!(epilepsy["size"], 2850);
+}
+
+#[test]
+fn coordinator_units_without_slice_tier_use_the_unit_id() {
+    let _guard = guard();
+    let dir = common::temp_data();
+    common::pack_offline_bundle(dir.path());
+    let mut state = leftover_local_state(&json!({"id": "legacy", "index": 0}));
+    state["units"].as_array_mut().unwrap().push(json!({
+        "unitId": "epilepsy-t2-0007",
+        "researchCause": "epilepsy",
+        "researchLabel": "Epilepsy",
+        "status": "awaiting_quorum",
+        "remote": true,
+        "slice": {
+            "index": 7,
+            "id": "chb01/chb01_03.edf",
+            "label": "chb01_03.edf",
+            "progress": "Slice 8 of 686 · chb01_03.edf",
+            "total": 686
+        },
+        "compute": {"elapsedMs": 1800, "computeLane": "cpu"},
+        "resultSummary": "pending",
+        "bundleSha256": "",
+        "bundleGeneration": 0
+    }));
+    write_state(dir.path(), state);
+    std::env::set_var("PBD_OFFLINE", "1");
+    std::env::set_var("PBD_BOINC_SERVER_URL", "http://127.0.0.1:9");
+    let coordinator = Coordinator::new(dir.path().to_path_buf()).unwrap();
+    let status = coordinator.status();
+    std::env::remove_var("PBD_BOINC_SERVER_URL");
+    assert_eq!(status["units"][0]["slice"]["tier"], 2);
+    assert_eq!(status["catalogs"].as_array().unwrap().iter().find(|c| c["id"] == "epilepsy").unwrap()["tier"], 2);
+    assert!(status["catalogProgress"]
+        .as_str()
+        .unwrap()
+        .contains("current tier:"));
+    assert!(status["catalogProgress"]
+        .as_str()
+        .unwrap()
+        .contains("686"));
 }

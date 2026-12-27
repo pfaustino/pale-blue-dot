@@ -365,6 +365,9 @@ impl Inner {
     }
 
     fn coordinator_configured(&self) -> bool {
+        if crate::paths::offline() && crate::remote::env_coordinator_url().is_none() {
+            return false;
+        }
         self.remote.is_some()
             || self.coordinator_url.is_some()
             || coordinator_base().is_some()
@@ -372,6 +375,10 @@ impl Inner {
     }
 
     fn remember_configured_coordinator(&mut self) {
+        if crate::paths::offline() && crate::remote::env_coordinator_url().is_none() {
+            self.coordinator_url = None;
+            return;
+        }
         if let Some(url) = crate::remote::env_coordinator_url().or_else(|| {
             fs::read_to_string(self.data_dir.join("coordinator-url.txt"))
                 .ok()
@@ -954,9 +961,45 @@ impl Inner {
     }
 
     fn coordinator_catalog_slices(&self, cause: &str) -> Vec<Value> {
+        self.coordinator_tier_slices(cause, self.current_coordinator_tier(cause))
+    }
+
+    fn current_coordinator_tier(&self, cause: &str) -> u32 {
+        self.dashboard_units()
+            .iter()
+            .rev()
+            .find(|unit| unit.get("researchCause").and_then(|v| v.as_str()) == Some(cause))
+            .and_then(|unit| unit_tier(unit))
+            .unwrap_or(1)
+    }
+
+    fn current_tier_size(&self, cause: &str, tier: u32) -> usize {
+        if let Some(total) = self
+            .dashboard_units()
+            .iter()
+            .rev()
+            .find(|unit| {
+                unit.get("researchCause").and_then(|v| v.as_str()) == Some(cause)
+                    && unit_tier(unit) == Some(tier)
+            })
+            .and_then(|unit| unit.get("slice"))
+            .and_then(|slice| slice.get("total"))
+            .and_then(|v| v.as_u64())
+        {
+            if total > 0 {
+                return total as usize;
+            }
+        }
+        self.coordinator_tier_slices(cause, tier).len()
+    }
+
+    fn coordinator_tier_slices(&self, cause: &str, tier: u32) -> Vec<Value> {
         let mut slices = Vec::new();
         let mut seen = HashSet::new();
-        let push_slice = |slices: &mut Vec<Value>, seen: &mut HashSet<String>, slice: Value| {
+        let push_slice = |slices: &mut Vec<Value>, seen: &mut HashSet<String>, mut slice: Value| {
+            if slice.get("tier").is_none() {
+                slice["tier"] = json!(tier);
+            }
             let id = slice
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -967,22 +1010,48 @@ impl Inner {
             }
             slices.push(slice);
         };
-        for tier in 1..=max_tier(cause) {
-            let tier_slices = if tier <= 1 {
-                slices_for(cause)
-            } else {
-                expansion_slices(cause, tier, "")
-            };
-            for slice in tier_slices {
-                push_slice(&mut slices, &mut seen, slice);
-            }
+        let tier_slices = if tier <= 1 {
+            slices_for(cause)
+        } else {
+            expansion_slices(cause, tier, "")
+        };
+        for slice in tier_slices {
+            push_slice(&mut slices, &mut seen, slice);
         }
         for unit in self.dashboard_units() {
             if unit.get("researchCause").and_then(|v| v.as_str()) != Some(cause) {
                 continue;
             }
-            if let Some(slice) = unit.get("slice").cloned() {
+            if unit_tier(unit) != Some(tier) {
+                continue;
+            }
+            if let Some(mut slice) = unit.get("slice").cloned() {
+                if slice.get("tier").is_none() {
+                    slice["tier"] = json!(tier);
+                }
                 push_slice(&mut slices, &mut seen, slice);
+            }
+        }
+        let total = self
+            .dashboard_units()
+            .iter()
+            .find(|unit| {
+                unit.get("researchCause").and_then(|v| v.as_str()) == Some(cause)
+                    && unit_tier(unit) == Some(tier)
+            })
+            .and_then(|unit| unit.get("slice"))
+            .and_then(|slice| slice.get("total"))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        if total > slices.len() && total <= 5000 {
+            for index in slices.len()..total {
+                slices.push(json!({
+                    "index": index,
+                    "id": format!("{cause}-t{tier}-{index}"),
+                    "label": format!("Slice {}", index + 1),
+                    "progress": format!("Slice {} of {}", index + 1, total),
+                    "tier": tier,
+                }));
             }
         }
         slices
@@ -1744,44 +1813,48 @@ impl Inner {
         } else {
             verified_slice_count(&self.active_slices(cause_id), &self.dashboard_units(), cause_id)
         };
+        let tier = if self.coordinator_configured() {
+            self.current_coordinator_tier(cause_id)
+        } else {
+            self.cause_tiers.get(cause_id).copied().unwrap_or(1)
+        };
+        let tier_size = if self.coordinator_configured() {
+            self.current_tier_size(cause_id, tier)
+        } else {
+            slices.len()
+        };
         json!({
             "id": cause_id,
             "cause": cause_name,
-            "tier": self.cause_tiers.get(cause_id).copied().unwrap_or(1),
-            "tierLabel": if self.coordinator_configured() {
-                self.dashboard_catalog_tier_for(cause_id)
-            } else {
-                tier_label(cause_id, self.cause_tiers.get(cause_id).copied().unwrap_or(1))
-            },
+            "tier": tier,
+            "tierLabel": tier_label(cause_id, tier),
+            "tierSize": tier_size,
             "size": size,
             "verified": verified,
             "pending": self.dashboard_pending_count(cause_id),
+            "verifiedScope": if self.coordinator_configured() { "coordinator" } else { "local" },
+            "pendingScope": if self.coordinator_configured() { "device" } else { "local" },
+            "mapLabel": if self.coordinator_configured() {
+                format!(
+                    "Current tier slice map · {} · {} slices",
+                    tier_label(cause_id, tier),
+                    if include_slices { slices.len() } else { tier_size }
+                )
+            } else {
+                "Slice map".into()
+            },
             "slices": if include_slices {
                 slices.iter().enumerate().map(|(index, s)| json!({
                     "index": s.get("index").cloned().unwrap_or(json!(index)),
                     "id": s.get("id"),
                     "label": s.get("label"),
                     "progress": s.get("progress"),
+                    "tier": s.get("tier").cloned().unwrap_or(json!(tier)),
                 })).collect::<Vec<_>>()
             } else {
                 Vec::<Value>::new()
             },
         })
-    }
-
-    fn dashboard_catalog_tier_for(&self, cause_id: &str) -> String {
-        if let Some(tier) = self
-            .dashboard_units()
-            .iter()
-            .rev()
-            .find(|unit| unit.get("researchCause").and_then(|v| v.as_str()) == Some(cause_id))
-            .and_then(|unit| unit.get("slice"))
-            .and_then(|slice| slice.get("tier"))
-            .and_then(|v| v.as_u64())
-        {
-            return tier_label(cause_id, tier as u32);
-        }
-        "Coordinator catalog".into()
     }
 
     fn balances(&self) -> Value {
@@ -1831,14 +1904,35 @@ fn catalog_progress_text(catalog: Option<&Value>, coordinator: bool) -> String {
     if total > 0 && verified >= total {
         format!("Catalog complete: {verified}/{total} slices processed")
     } else if coordinator {
-        let mut text = format!("{tier} · {verified} of {total} verified");
+        let tier_size = catalog.get("tierSize").and_then(|v| v.as_u64()).unwrap_or(0);
+        let mut text = format!(
+            "All tiers · {verified} of {total} verified by the coordinator · current tier: {tier}"
+        );
+        if tier_size > 0 && !tier.contains(&tier_size.to_string()) {
+            text.push_str(&format!(" ({tier_size} slices)"));
+        }
         if pending > 0 {
-            text.push_str(&format!(" · {pending} waiting for confirmation"));
+            text.push_str(&format!(
+                " · this device: {pending} waiting for confirmation"
+            ));
         }
         text
     } else {
         format!("{tier} · {verified} of {total} verified")
     }
+}
+
+fn unit_tier(unit: &Value) -> Option<u32> {
+    if let Some(tier) = unit
+        .get("slice")
+        .and_then(|slice| slice.get("tier"))
+        .and_then(|v| v.as_u64())
+    {
+        return Some(tier as u32);
+    }
+    let unit_id = unit.get("unitId").and_then(|v| v.as_str())?;
+    let rest = unit_id.rsplit_once("-t")?.1;
+    rest.split('-').next()?.parse().ok()
 }
 
 fn verified_slice_count(slices: &[Value], units: &[&Value], cause: &str) -> usize {
@@ -1884,6 +1978,11 @@ fn slim_dashboard_unit(unit: &Value) -> Value {
     if slice.get("index").is_none() {
         if let Some(index) = unit.get("unitIndex").and_then(|v| v.as_u64()) {
             slice["index"] = json!(index.saturating_sub(1));
+        }
+    }
+    if slice.get("tier").is_none() {
+        if let Some(tier) = unit_tier(unit) {
+            slice["tier"] = json!(tier);
         }
     }
     json!({

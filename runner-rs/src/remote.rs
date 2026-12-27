@@ -122,14 +122,7 @@ pub fn discover_coordinator_url(data_dir: &Path) -> Result<Option<String>> {
     }
     let cache_path = data_dir.join("coordinator-url.txt");
     if offline() {
-        if let Ok(text) = fs::read_to_string(&cache_path) {
-            if let Some(url) = trim_url(&text) {
-                let mut slot = discovered_slot().lock().unwrap();
-                slot.done = true;
-                slot.url = Some(url.clone());
-                return Ok(Some(url));
-            }
-        }
+        // Offline mode stays local unless a coordinator URL is set explicitly.
         return Ok(None);
     }
     let manifest: Value = match crate::datasets::fetch_buffer(&release_manifest_url())

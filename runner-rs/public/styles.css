@@ -283,7 +283,7 @@ td { white-space: normal; }
 .cause-bars { display: grid; gap: 8px; margin-bottom: 16px; }
 .cause-bar {
   display: grid;
-  grid-template-columns: 180px 1fr 120px;
+  grid-template-columns: 180px 1fr 220px;
   gap: 10px;
   align-items: center;
   font-size: 13px;
