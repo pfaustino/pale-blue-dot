@@ -73,6 +73,24 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         .await
         .unwrap();
     assert!(css.status().is_success());
+    let css_text = css.text().await.unwrap();
+    for token in [
+        "--slice-verified: #1dff6a",
+        "--slice-running: #2ea8ff",
+        "--slice-pending: #ff9f1a",
+        "--slice-queued: #9aa3ad",
+        "--slice-idle: #141a20",
+        "--slice-failed: #ff2a2a",
+        ".slice-tile.pending",
+        ".slice-tile.failed",
+        "repeating-linear-gradient",
+    ] {
+        assert!(css_text.contains(token), "missing slice palette token {token}");
+    }
+    assert!(
+        !css_text.contains(".slice-tile.verified { background: var(--cause)"),
+        "slice tiles must not use the cause accent"
+    );
     let app_js = client
         .get(format!("{base}/app.js"))
         .send()
