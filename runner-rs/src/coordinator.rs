@@ -463,8 +463,17 @@ impl Inner {
             return Ok(());
         }
         let cause = self.research_cause.clone();
-        match client.lease(&cause) {
+        match client.lease(&cause, &self.bundle_sha256) {
             Ok(lease) => {
+                if !lease.bundle_sha256.is_empty()
+                    && !self.bundle_sha256.is_empty()
+                    && lease.bundle_sha256 != self.bundle_sha256
+                {
+                    self.coordinator_status =
+                        "The coordinator leased work for a different workload bundle. Reloading before computing.".into();
+                    self.push_log("Dropped lease whose bundle SHA-256 did not match the loaded bundle");
+                    return Ok(());
+                }
                 let slice = lease.payload.get("slice").cloned().unwrap_or(Value::Null);
                 let cause_meta = cause_by_id(&lease.cause_id);
                 let unit = json!({
@@ -1121,7 +1130,7 @@ impl Inner {
                     if let Some(client) = self.remote.clone() {
                         drop(remote_lease);
                         let summary = output.get("summary").and_then(|v| v.as_str()).unwrap_or("");
-                        match client.submit(&unit_id, &digest, &lane, elapsed, summary) {
+                        match client.submit(&unit_id, &digest, &lane, elapsed, summary, &self.bundle_sha256) {
                             Ok(outcome) => {
                                 self.ledger.append(
                                     "unit_returned",
@@ -1160,6 +1169,8 @@ impl Inner {
                             Err(err) => {
                                 let message = err.to_string();
                                 if message.contains("bundle changed")
+                                    || message.contains("bundle mismatch")
+                                    || message.contains("bundle_sha256 is required")
                                     || message.contains("no active lease")
                                 {
                                     self.units.remove(index);

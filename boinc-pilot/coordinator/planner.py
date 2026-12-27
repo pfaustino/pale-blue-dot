@@ -43,6 +43,7 @@ class CatalogPlanner:
         self.error: str | None = None
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
+        self._generation = 0
         self._init_counts()
         self._recover_progress()
 
@@ -208,35 +209,50 @@ class CatalogPlanner:
             self.expanding = True
             self.ready = False
             self._publish_flags()
-            self._thread = threading.Thread(target=self._count_remaining_tiers, name="catalog-count", daemon=True)
+            generation = self._generation
+            stop = self._stop
+            self._thread = threading.Thread(
+                target=self._count_remaining_tiers,
+                args=(generation, stop),
+                name="catalog-count",
+                daemon=True,
+            )
             self._thread.start()
 
-    def _count_remaining_tiers(self) -> None:
+    def _generation_active(self, generation: int, stop: threading.Event) -> bool:
+        return generation == self._generation and not stop.is_set()
+
+    def _count_remaining_tiers(self, generation: int, stop: threading.Event) -> None:
         errors: list[str] = []
         for cause_id in self._cause_ids():
             for tier in range(2, self._max_tier(cause_id) + 1):
-                if self._stop.is_set():
+                if not self._generation_active(generation, stop):
                     return
                 if self.tier_counts.get(cause_id, {}).get(tier) is not None:
                     continue
                 try:
                     spec = self._tier_spec(cause_id, tier)
                     if spec.get("records"):
-                        self.tier_counts[cause_id][tier] = count_remote_catalog(spec.get("records"), tier)
+                        count = count_remote_catalog(spec.get("records"), tier)
                     else:
-                        self.tier_counts[cause_id][tier] = len(
-                            tier_slices(self.project, cause_id, tier, self.offline)
-                        )
+                        count = len(tier_slices(self.project, cause_id, tier, self.offline))
+                    if not self._generation_active(generation, stop):
+                        return
+                    self.tier_counts[cause_id][tier] = count
                 except Exception as exc:  # noqa: BLE001 - keep serving materialized units
+                    if not self._generation_active(generation, stop):
+                        return
                     errors.append(f"{cause_id} tier {tier}: {exc}")
+        if not self._generation_active(generation, stop):
+            return
         self.error = "; ".join(errors) if errors else None
         self.expanding = bool(errors)
         self.ready = not errors and self._counts_complete()
         self._publish_flags()
         if errors:
-            self._stop.wait(15)
-            if not self._stop.is_set():
-                self._count_remaining_tiers()
+            stop.wait(15)
+            if self._generation_active(generation, stop):
+                self._count_remaining_tiers(generation, stop)
 
     def _counts_complete(self) -> bool:
         for cause_id in self._cause_ids():
@@ -308,13 +324,18 @@ class CatalogPlanner:
         return self.ready and self._counts_complete()
 
     def close(self) -> None:
+        self._retire_counting_thread()
+
+    def _retire_counting_thread(self) -> None:
+        self._generation += 1
         self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=2)
-            self._thread = None
+        thread = self._thread
+        self._thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=30)
 
     def reload_project(self, project: dict[str, Any], bundle_sha256: str) -> None:
-        self.close()
+        self._retire_counting_thread()
         self.project = project
         self.bundle_sha256 = bundle_sha256
         self.tier_counts = {}
@@ -323,7 +344,6 @@ class CatalogPlanner:
         self.ready = self.offline
         self.error = None
         self._stop = threading.Event()
-        self._thread = None
         self._init_counts()
         self._recover_progress()
         self.seed_startup()

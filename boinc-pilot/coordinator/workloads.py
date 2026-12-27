@@ -128,6 +128,19 @@ def _validate_project(project: dict[str, Any]) -> None:
         raise RuntimeError(f"workload bundle missing causes: {', '.join(missing)}")
 
 
+def fetch_release_manifest(manifest_url: str | None = None) -> dict[str, Any]:
+    manifest_url = manifest_url or release_manifest_url()
+    manifest = json.loads(_download_bytes(manifest_url).decode("utf-8"))
+    if not isinstance(manifest, dict):
+        raise RuntimeError("release manifest is not an object")
+    sha = _manifest_sha(manifest)
+    if not sha:
+        raise RuntimeError("release manifest is missing bundle SHA-256")
+    manifest["sha256"] = sha
+    manifest["workload_sha256"] = sha
+    return manifest
+
+
 def fetch_release_bundle(
     staging_dir: Path,
     manifest_url: str | None = None,
@@ -184,9 +197,13 @@ def install_packed_bundle(packed: dict[str, Any], dest_dir: Path) -> dict[str, A
     return cached
 
 
-def _download_release_bundle(out_dir: Path) -> dict[str, Any]:
+def _download_release_bundle(
+    out_dir: Path,
+    manifest_url: str | None = None,
+    bundle_url: str | None = None,
+) -> dict[str, Any]:
     staging = out_dir / STAGING_DIRNAME
-    packed = fetch_release_bundle(staging)
+    packed = fetch_release_bundle(staging, manifest_url=manifest_url, bundle_url=bundle_url)
     return install_packed_bundle(packed, out_dir)
 
 
@@ -214,16 +231,23 @@ def _cached_bundle(out_dir: Path) -> dict[str, Any] | None:
         return None
 
 
-def pack_universal_loader(out_dir: Path) -> dict[str, Any]:
+def pack_universal_loader(
+    out_dir: Path,
+    force_release: bool = False,
+    manifest_url: str | None = None,
+    bundle_url: str | None = None,
+) -> dict[str, Any]:
     """Pack the Universal Loader bundle, or download the published release bundle."""
     out_dir.mkdir(parents=True, exist_ok=True)
     pack_js = find_pack_js()
     node = _node_bin()
-    if pack_js is None or node is None:
+    if force_release or pack_js is None or node is None:
         last_error: Exception | None = None
         for attempt in range(4):
             try:
-                return _download_release_bundle(out_dir)
+                return _download_release_bundle(
+                    out_dir, manifest_url=manifest_url, bundle_url=bundle_url
+                )
             except Exception as exc:  # noqa: BLE001 - mid-republish SHA mismatch or transient CDN error
                 last_error = exc
                 cached = _cached_bundle(out_dir)

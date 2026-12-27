@@ -19,12 +19,14 @@ from coordinator.workloads import (
     BUNDLE_NAME,
     STAGING_DIRNAME,
     fetch_release_bundle,
+    fetch_release_manifest,
     install_packed_bundle,
     manifest_dict,
     pack_universal_loader,
     refresh_from_release_enabled,
     release_bundle_url,
     release_manifest_url,
+    sha256_file,
 )
 
 
@@ -38,6 +40,7 @@ class CoordinatorApp:
         refresh_interval_sec: float = 0,
         release_manifest_url_override: str = "",
         release_bundle_url_override: str = "",
+        force_release_bundle: bool = False,
     ):
         self.data_dir = data_dir
         self.public_base_url = public_base_url.rstrip("/")
@@ -45,11 +48,18 @@ class CoordinatorApp:
         self.release_manifest_url = release_manifest_url_override or release_manifest_url()
         self.release_bundle_url = release_bundle_url_override or release_bundle_url()
         self.refresh_interval_sec = refresh_interval_sec
+        self.force_release_bundle = force_release_bundle
         self.bundle_refresh_error: str | None = None
         self._bundle_lock = threading.RLock()
         self._refresh_stop = threading.Event()
         self._refresh_thread: threading.Thread | None = None
-        packed = pack_universal_loader(data_dir)
+        previous_disk_sha = self._previous_disk_sha(data_dir)
+        packed = pack_universal_loader(
+            data_dir,
+            force_release=force_release_bundle,
+            manifest_url=self.release_manifest_url,
+            bundle_url=self.release_bundle_url,
+        )
         self.zip_path = packed["bundle_path"]
         self.zip_sha256 = packed["sha256"]
         self.packed_manifest = packed["manifest"]
@@ -60,7 +70,7 @@ class CoordinatorApp:
             lease_ttl_sec=lease_ttl_sec,
             units=[],
         )
-        self.store.set_bundle_sha256(self.zip_sha256)
+        self.store.reconcile_bundle(self.zip_sha256, previous_disk_sha)
         self.planner = CatalogPlanner(
             data_dir, self.project, self.store, bundle_sha256=self.zip_sha256
         )
@@ -70,6 +80,20 @@ class CoordinatorApp:
         )
         if self.refresh_interval_sec > 0:
             self.start_bundle_refresh()
+
+    def _previous_disk_sha(self, data_dir: Path) -> str:
+        sha_path = data_dir / f"{BUNDLE_NAME}.sha256"
+        zip_path = data_dir / BUNDLE_NAME
+        if sha_path.is_file():
+            text = sha_path.read_text(encoding="utf-8").strip().lower()
+            if text:
+                return text
+        if zip_path.is_file():
+            try:
+                return sha256_file(zip_path)
+            except OSError:
+                return ""
+        return ""
 
     def wait_for_catalog(self, timeout: float = 180) -> bool:
         return self.planner.wait_ready(timeout)
@@ -92,6 +116,24 @@ class CoordinatorApp:
 
     def refresh_bundle(self) -> dict[str, Any]:
         """Fetch the published release and adopt it only when the pair is consistent."""
+        try:
+            remote_manifest = fetch_release_manifest(self.release_manifest_url)
+        except Exception as exc:  # noqa: BLE001 - failed refresh keeps the working bundle
+            self.bundle_refresh_error = str(exc)
+            return {
+                "changed": False,
+                "sha256": self.zip_sha256,
+                "error": self.bundle_refresh_error,
+            }
+        if remote_manifest["sha256"] == self.zip_sha256:
+            with self._bundle_lock:
+                self.packed_manifest = dict(remote_manifest)
+                self.bundle_refresh_error = None
+            return {
+                "changed": False,
+                "sha256": self.zip_sha256,
+                "metadata_updated": True,
+            }
         staging = self.data_dir / STAGING_DIRNAME
         try:
             packed = fetch_release_bundle(
@@ -109,16 +151,49 @@ class CoordinatorApp:
         if packed["sha256"] == self.zip_sha256:
             self.bundle_refresh_error = None
             return {"changed": False, "sha256": self.zip_sha256}
+        previous_sha = self.zip_sha256
+        previous_manifest = dict(self.packed_manifest)
+        previous_project = self.project
+        previous_bytes = self.zip_bytes
+        previous_path = self.zip_path
+        adopted = False
         with self._bundle_lock:
-            installed = install_packed_bundle(packed, self.data_dir)
-            self.store.adopt_bundle(installed["sha256"])
-            self.planner.reload_project(installed["project"], installed["sha256"])
-            self.zip_path = installed["bundle_path"]
-            self.zip_sha256 = installed["sha256"]
-            self.packed_manifest = installed["manifest"]
-            self.project = installed["project"]
-            self.zip_bytes = self.zip_path.read_bytes()
-            self.bundle_refresh_error = None
+            try:
+                installed = install_packed_bundle(packed, self.data_dir)
+                self.store.adopt_bundle(installed["sha256"])
+                adopted = True
+                self.planner.reload_project(installed["project"], installed["sha256"])
+                self.zip_path = installed["bundle_path"]
+                self.zip_sha256 = installed["sha256"]
+                self.packed_manifest = installed["manifest"]
+                self.project = installed["project"]
+                self.zip_bytes = self.zip_path.read_bytes()
+                self.bundle_refresh_error = None
+            except Exception as exc:  # noqa: BLE001 - restore the working generation
+                self.bundle_refresh_error = str(exc)
+                if adopted:
+                    try:
+                        self.store.adopt_bundle(previous_sha)
+                        self.planner.reload_project(previous_project, previous_sha)
+                    except Exception as restore_exc:  # noqa: BLE001
+                        self.bundle_refresh_error = f"{exc}; restore failed: {restore_exc}"
+                self.zip_path = previous_path
+                self.zip_sha256 = previous_sha
+                self.packed_manifest = previous_manifest
+                self.project = previous_project
+                self.zip_bytes = previous_bytes
+                try:
+                    previous_path.write_bytes(previous_bytes)
+                    (self.data_dir / f"{BUNDLE_NAME}.sha256").write_text(
+                        previous_sha + "\n", encoding="utf-8"
+                    )
+                except OSError:
+                    pass
+                return {
+                    "changed": False,
+                    "sha256": self.zip_sha256,
+                    "error": self.bundle_refresh_error,
+                }
         return {"changed": True, "sha256": self.zip_sha256}
 
     def bundle_snapshot(self) -> tuple[str, bytes, dict[str, Any]]:

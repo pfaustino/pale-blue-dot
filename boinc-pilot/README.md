@@ -49,8 +49,8 @@ the same health check in the dashboard.
 - `GET /workloads/pale-blue-dot-workloads.zip` — runtime bundle.
 - `GET /workloads/pale-blue-dot-workloads.zip.sha256` — checksum.
 - `POST /api/boinc/register` — `device_id`, `contributor_id`, capabilities, optional `cause_id`.
-- `POST /api/boinc/lease` — next unit for `causeId`. Stay-on-cause is strict. Two replicas of one unit go to two different `device_id`s.
-- `POST /api/boinc/submit` — result hash. Two matching hashes verify the unit. A mismatch opens a third tie-breaker replica.
+- `POST /api/boinc/lease` — next unit for `causeId`. Stay-on-cause is strict. Two replicas of one unit go to two different `device_id`s. The runner must send `bundle_sha256` for the workload bundle it actually loaded.
+- `POST /api/boinc/submit` — result hash. Two matching hashes verify the unit. A mismatch opens a third tie-breaker replica. `bundle_sha256` must match the loaded bundle.
 - `GET /api/boinc/stats` — active volunteers, verified units, quorum pass rate, per-cause progress, recent verified results.
 
 Verified rows are appended to `/data/verified.jsonl`. Lease state lives in `/data/coordinator.sqlite`.
@@ -69,9 +69,20 @@ previous bundle are invalidated, unverified units are archived, and the
 catalog is rematerialized from the new `project.json`. Quorum compares
 replicas only inside one bundle SHA-256. Verified rows already written to
 `verified.jsonl` stay there as history and are not reopened or mixed with
-results from the new bundle. The Rust runner re-reads the coordinator
-manifest on each tick, reloads the bundle when the SHA-256 changes, and
-drops leases that the coordinator retired.
+results from the new bundle. Startup reconciles the stored generation with
+the loaded bundle the same way a live refresh does. A pre-PR #6 database
+with empty bundle SHAs is stamped only when the previous on-disk zip matches
+the loaded bundle; otherwise those units are archived and rematerialized.
+
+Lease and submit require the runner to send the SHA-256 of the bundle it
+loaded. A mismatch is refused. The already-published PR #5 runner does not
+send this field, so the coordinator refuses those requests with a message to
+update rather than accepting unverifiable results. The Rust runner re-reads
+the coordinator manifest on each tick, reloads the bundle when the SHA-256
+changes, and drops leases that the coordinator retired. When a coordinator
+is configured, the runner keeps the coordinator bundle if the coordinator is
+briefly unavailable; it does not install the GitHub release bundle in that
+window, because that release can be a different SHA.
 
 ### Local run
 

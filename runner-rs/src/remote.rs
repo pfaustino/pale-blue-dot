@@ -348,11 +348,13 @@ impl RemoteClient {
         .map(|(_, v)| v)
     }
 
-    pub fn lease(&self, cause_id: &str) -> Result<Lease, RemoteError> {
+    pub fn lease(&self, cause_id: &str, bundle_sha256: &str) -> Result<Lease, RemoteError> {
         let body = json!({
             "device_id": self.identity.device_id,
             "causeId": cause_id,
             "cause_id": cause_id,
+            "bundle_sha256": bundle_sha256,
+            "bundleSha256": bundle_sha256,
         });
         let (_, value) = request_json(
             "POST",
@@ -407,6 +409,7 @@ impl RemoteClient {
         compute_lane: &str,
         compute_ms: u64,
         summary: &str,
+        bundle_sha256: &str,
     ) -> Result<SubmitOutcome, RemoteError> {
         let body = json!({
             "work_unit_id": work_unit_id,
@@ -416,6 +419,8 @@ impl RemoteClient {
             "compute_lane": compute_lane,
             "compute_ms": compute_ms,
             "summary": summary,
+            "bundle_sha256": bundle_sha256,
+            "bundleSha256": bundle_sha256,
         });
         let (_, value) = request_json(
             "POST",
