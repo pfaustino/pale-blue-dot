@@ -1,5 +1,16 @@
 use serde_json::{json, Value};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use sysinfo::System;
+
+struct GpuCache {
+    at: Instant,
+    adapter: Option<String>,
+    gpu: Option<Value>,
+    gpus: Vec<Value>,
+}
+
+static GPU_CACHE: OnceLock<Mutex<Option<GpuCache>>> = OnceLock::new();
 
 pub fn hardware_profile() -> Value {
     let mut sys = System::new_all();
@@ -32,6 +43,29 @@ pub fn hardware_profile() -> Value {
 }
 
 pub fn detect_gpus(adapter_name: Option<&str>) -> (Option<Value>, Vec<Value>) {
+    let cache = GPU_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.as_ref() {
+            if cached.at.elapsed() < Duration::from_secs(2)
+                && cached.adapter.as_deref() == adapter_name
+            {
+                return (cached.gpu.clone(), cached.gpus.clone());
+            }
+        }
+    }
+    let detected = detect_gpus_uncached(adapter_name);
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(GpuCache {
+            at: Instant::now(),
+            adapter: adapter_name.map(|s| s.to_string()),
+            gpu: detected.0.clone(),
+            gpus: detected.1.clone(),
+        });
+    }
+    detected
+}
+
+fn detect_gpus_uncached(adapter_name: Option<&str>) -> (Option<Value>, Vec<Value>) {
     let mut gpus = nvidia_smi_gpus();
     if gpus.is_empty() {
         if let Some(name) = adapter_name {

@@ -283,7 +283,7 @@ td { white-space: normal; }
 .cause-bars { display: grid; gap: 8px; margin-bottom: 16px; }
 .cause-bar {
   display: grid;
-  grid-template-columns: 180px 1fr 72px;
+  grid-template-columns: 180px 1fr 220px;
   gap: 10px;
   align-items: center;
   font-size: 13px;
@@ -302,6 +302,7 @@ td { white-space: normal; }
 .swatch.verified { background: var(--cause); }
 .swatch.running { background: var(--cause-2); box-shadow: 0 0 8px var(--cause); }
 .swatch.queued { background: color-mix(in srgb, var(--cause) 45%, #173044); }
+.swatch.pending { background: #e0b15a; }
 .swatch.idle { background: #1a2c3a; }
 .swatch.failed { background: #e08a8a; }
 .slice-map {
@@ -325,6 +326,7 @@ td { white-space: normal; }
 }
 .slice-tile.verified { background: var(--cause); cursor: pointer; }
 .slice-tile.queued { background: color-mix(in srgb, var(--cause) 42%, #173044); }
+.slice-tile.pending { background: #e0b15a; cursor: pointer; }
 .slice-tile.running {
   background: linear-gradient(180deg, var(--cause-2), var(--cause));
   outline: 2px solid #fff;

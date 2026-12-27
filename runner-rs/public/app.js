@@ -124,18 +124,43 @@ function causeColor(status, causeId) {
   return (cause && cause.accent) || "#4f9cc7";
 }
 
+function statusLabel(unitOrStatus) {
+  const status = typeof unitOrStatus === "string" ? unitOrStatus : (unitOrStatus && (unitOrStatus.displayStatus || unitOrStatus.status));
+  if (!status) return "—";
+  if (status === "assigned" || status === "verifying" || status === "unverified" || status === "running") return "running";
+  if (status === "awaiting_quorum" || status === "waiting for confirmation") return "waiting for confirmation";
+  if (status === "verified") return "verified";
+  if (status === "quarantined") return "quarantined";
+  if (status === "queued") return "queued";
+  return status;
+}
+
 function sliceState(unit) {
   if (!unit) return "idle";
   if (unit.status === "verified") return "verified";
   if (unit.status === "quarantined") return "failed";
   if (unit.status === "queued") return "queued";
+  if (unit.status === "awaiting_quorum") return "pending";
   return "running";
 }
 
-function unitForSlice(units, causeId, sliceId) {
-  const matches = units.filter((u) => u.researchCause === causeId && u.slice && u.slice.id === sliceId);
+function unitForSlice(units, causeId, slice) {
+  const sliceId = slice && slice.id;
+  const sliceIndex = slice && slice.index;
+  const sliceTier = slice && slice.tier;
+  const matches = units.filter((u) => {
+    if (u.researchCause !== causeId) return false;
+    const unitIndex = u.sliceIndex != null ? u.sliceIndex : (u.slice && u.slice.index);
+    const unitTier = u.slice && u.slice.tier;
+    if (sliceIndex != null && unitIndex === sliceIndex && (sliceTier == null || unitTier == null || unitTier === sliceTier)) {
+      return true;
+    }
+    if (sliceIndex == null && sliceId) return Boolean(u.slice && u.slice.id === sliceId);
+    return false;
+  });
   return (
     matches.find((u) => sliceState(u) === "running") ||
+    matches.find((u) => sliceState(u) === "pending") ||
     matches.find((u) => u.status === "verified") ||
     matches[matches.length - 1] ||
     null
@@ -150,18 +175,40 @@ function renderProgress(status) {
   const catalogs = status.catalogs || [];
   const activeCatalog = catalogs.find((c) => c.id === status.researchCause) || { size: 0, slices: [], cause: "Research" };
   const causeUnits = (status.units || []).filter((u) => u.researchCause === status.researchCause);
-  const verified = activeCatalog.slices.filter((slice) => {
-    const unit = unitForSlice(causeUnits, status.researchCause, slice.id);
-    return unit && unit.status === "verified";
-  }).length;
+  const verified = activeCatalog.verified != null
+    ? Number(activeCatalog.verified)
+    : activeCatalog.slices.filter((slice) => {
+        const unit = unitForSlice(causeUnits, status.researchCause, slice);
+        return unit && unit.status === "verified";
+      }).length;
+  const pending = activeCatalog.pending != null
+    ? Number(activeCatalog.pending)
+    : causeUnits.filter((u) => u.status === "awaiting_quorum").length;
   const total = activeCatalog.size || 0;
   const pct = total ? Math.round((verified / total) * 1000) / 10 : 0;
   const noun = (activeCause && activeCause.noun) || "slices";
   document.getElementById("heroTitle").textContent = (activeCatalog.cause || "Research") + " progress";
-  document.getElementById("heroMeta").textContent =
-    (status.catalogTier || activeCatalog.tierLabel || "Tier 1") + " · " +
-    verified + " of " + total + " " + noun + " · " + pct.toFixed(1) + "%";
-  document.getElementById("sliceMap").classList.toggle("dense", total > 300);
+  if (status.coordinatorCatalog) {
+    const tierSize = activeCatalog.tierSize != null ? Number(activeCatalog.tierSize) : (activeCatalog.slices || []).length;
+    document.getElementById("heroMeta").textContent =
+      "All tiers · " + verified + " of " + total + " " + noun + " verified by the coordinator · " +
+      pct.toFixed(1) + "% · current tier: " + (activeCatalog.tierLabel || status.catalogTier || "Tier 1") +
+      (tierSize && String(activeCatalog.tierLabel || "").indexOf(String(tierSize)) === -1
+        ? " (" + tierSize + " " + noun + ")"
+        : "") +
+      (pending ? " · this device: " + pending + " waiting for confirmation" : "");
+  } else {
+    document.getElementById("heroMeta").textContent =
+      (status.catalogTier || activeCatalog.tierLabel || "Tier 1") + " · " +
+      verified + " of " + total + " " + noun + " · " + pct.toFixed(1) + "%";
+  }
+  const sliceMapTitle = document.getElementById("sliceMapTitle");
+  if (sliceMapTitle) {
+    sliceMapTitle.textContent = activeCatalog.mapLabel || (status.coordinatorCatalog
+      ? "Current tier slice map"
+      : "Slice map");
+  }
+  document.getElementById("sliceMap").classList.toggle("dense", (activeCatalog.slices || []).length > 300);
   document.getElementById("heroBar").style.width = pct + "%";
   const ring = document.getElementById("ringValue");
   const circ = 2 * Math.PI * 46;
@@ -172,17 +219,20 @@ function renderProgress(status) {
   document.getElementById("causeBars").innerHTML = catalogs
     .map((catalog) => {
       const units = (status.units || []).filter((u) => u.researchCause === catalog.id);
-      const done = catalog.slices.filter((slice) => {
-        const unit = unitForSlice(units, catalog.id, slice.id);
-        return unit && unit.status === "verified";
-      }).length;
-      if (!done && catalog.id !== status.researchCause && !(status.causeCursors && status.causeCursors[catalog.id])) return "";
+      const done = catalog.verified != null
+        ? Number(catalog.verified)
+        : catalog.slices.filter((slice) => {
+            const unit = unitForSlice(units, catalog.id, slice);
+            return unit && unit.status === "verified";
+          }).length;
+      const pending = catalog.pending != null ? Number(catalog.pending) : units.filter((u) => u.status === "awaiting_quorum").length;
+      if (!done && !pending && catalog.id !== status.researchCause && !(status.causeCursors && status.causeCursors[catalog.id])) return "";
       const share = catalog.size ? (done / catalog.size) * 100 : 0;
       const color = causeColor(status, catalog.id);
       return (
         "<div class='cause-bar'><span>" + catalog.cause + "</span>" +
         "<div class='track'><div class='fill' style='width:" + share + "%;background:" + color + "'></div></div>" +
-        "<span>" + done + "/" + catalog.size + "</span></div>"
+        "<span>" + done + "/" + catalog.size + " verified" + (pending ? " · " + pending + " waiting on this device" : "") + "</span></div>"
       );
     })
     .join("");
@@ -192,11 +242,11 @@ function renderProgress(status) {
     : 0;
   document.getElementById("sliceMap").innerHTML = activeCatalog.slices
     .map((slice) => {
-      const unit = unitForSlice(causeUnits, status.researchCause, slice.id);
+      const unit = unitForSlice(causeUnits, status.researchCause, slice);
       const state = sliceState(unit);
       const tip = [
         slice.progress,
-        unit ? unit.unitId + " · " + unit.status : "not started",
+        unit ? unit.unitId + " · " + statusLabel(unit) : "not started",
         unit ? unitDuration(unit, status.active) : "",
         unit && unit.resultSummary ? unit.resultSummary : "",
         state === "running" ? livePct + "% live" : "",
@@ -228,7 +278,7 @@ function renderProgress(status) {
       return (
         "<article class='recent-card'><strong>" + u.unitId + "</strong> · " + (u.researchLabel || "") +
         "<div>" + (u.sliceProgress || u.inputLabel || "—") + "</div>" +
-        "<div>" + (u.resultSummary || u.status) + "</div>" +
+        "<div>" + statusLabel(u) + (u.resultSummary ? " · " + u.resultSummary : "") + "</div>" +
         "<div>" + unitDuration(u, status.active) + "</div>" +
         (u.status === "verified" ? "<a href='/api/results/" + u.unitId + "' target='_blank'>View / Download Result</a>" : "") +
         "</article>"
@@ -437,7 +487,7 @@ function render(status) {
         "<td>" + (u.resultSummary || "—") +
           (u.status === "verified" ? " <a href='/api/results/" + u.unitId + "' target='_blank'>View / Download Result</a>" : "") +
           "</td>" +
-        "<td class='status-" + u.status + "'>" + u.status + "</td>" +
+        "<td class='status-" + u.status + "'>" + statusLabel(u) + "</td>" +
         "<td class='duration'>" + unitDuration(u, status.active) + "</td>" +
         "<td class='hash'>" + (u.sha256 || "—") + "</td>" +
         "<td class='hash'>" + shortHash(u.compute && u.compute.sha256) + "</td>" +
