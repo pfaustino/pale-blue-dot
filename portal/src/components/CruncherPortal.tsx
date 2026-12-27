@@ -427,7 +427,10 @@ export function CruncherPortal() {
         <div className="panel-head">
           <div>
             <h2>Transparent Accounting & Payouts</h2>
-            <p>Append-only history of verified work. Balances are derived from the ledger.</p>
+            <p>
+              Append-only history of verified work. Balances are derived from the ledger.
+              Dollar figures here are simulated credit estimates only — no real payouts yet.
+            </p>
           </div>
           <div className="btn-row">
             <button
@@ -451,7 +454,7 @@ export function CruncherPortal() {
           <article className="stat">
             <p className="eyebrow">Available balance</p>
             <strong>{usd(balanceUsd, 4)}</strong>
-            <span>Simulated credits · Phase 1 dollar figure</span>
+            <span>Simulated credit estimate · not a real payout</span>
           </article>
           <article className="stat">
             <p className="eyebrow">Batched payout threshold</p>
@@ -461,7 +464,7 @@ export function CruncherPortal() {
             <div className="bar">
               <span style={{ width: `${payoutProgress}%` }} />
             </div>
-            <span>Payouts aggregate. The balance never expires silently.</span>
+            <span>Simulated payouts would aggregate. The balance never expires silently.</span>
           </article>
           <article className="stat">
             <p className="eyebrow">Electricity floor</p>
@@ -494,13 +497,14 @@ export function CruncherPortal() {
               onClick={requestPayout}
               disabled={balanceUsd < payoutThresholdUsd}
             >
-              Request batched payout
+              Request simulated batched payout
             </button>
           )}
           <p className="fine">
             Platform cut on posted experiments is visible at{' '}
-            {Math.round(DEFAULT_PLATFORM_CUT * 100)}% in this pilot. Crunchers receive the
-            rest, split between the computing machine and the verifying machine.
+            {Math.round(DEFAULT_PLATFORM_CUT * 100)}% in this pilot. People lending a device
+            receive the rest, split between the computing machine and the verifying machine.
+            These figures are simulated credit estimates only.
           </p>
         </div>
 

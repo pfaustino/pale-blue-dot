@@ -90,6 +90,30 @@ p {
   border-bottom: 1px solid var(--line);
 }
 
+.pilot-notice {
+  background: #e7f0f7;
+  border-bottom: 1px solid #c5d7e6;
+}
+
+.pilot-notice-inner {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 0.85rem 1.25rem 0.95rem;
+}
+
+.pilot-notice-title {
+  margin: 0 0 0.25rem;
+  font-family: var(--serif);
+  font-size: 1.05rem;
+  color: var(--ink);
+}
+
+.pilot-notice p:last-child {
+  margin: 0;
+  color: var(--ink-soft);
+  font-size: 0.92rem;
+}
+
 .nav-inner {
   max-width: 1280px;
   margin: 0 auto;

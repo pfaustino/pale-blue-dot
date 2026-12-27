@@ -1,6 +1,7 @@
 import { CruncherPortal } from './components/CruncherPortal'
 import { Landing } from './components/Landing'
 import { Nav } from './components/Nav'
+import { PilotNotice } from './components/PilotNotice'
 import { ResearcherPortal } from './components/ResearcherPortal'
 import { usePortal } from './usePortal'
 
@@ -10,6 +11,7 @@ export default function App() {
   return (
     <div className="app">
       <Nav />
+      <PilotNotice />
       <main>
         {state.view === 'landing' && <Landing />}
         {state.view === 'cruncher' && <CruncherPortal />}
