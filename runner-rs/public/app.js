@@ -147,10 +147,15 @@ function sliceState(unit) {
 function unitForSlice(units, causeId, slice) {
   const sliceId = slice && slice.id;
   const sliceIndex = slice && slice.index;
+  const sliceTier = slice && slice.tier;
   const matches = units.filter((u) => {
     if (u.researchCause !== causeId) return false;
-    if (sliceId) return Boolean(u.slice && u.slice.id === sliceId);
-    if (sliceIndex != null && (u.sliceIndex === sliceIndex || (u.slice && u.slice.index === sliceIndex))) return true;
+    const unitIndex = u.sliceIndex != null ? u.sliceIndex : (u.slice && u.slice.index);
+    const unitTier = u.slice && u.slice.tier;
+    if (sliceIndex != null && unitIndex === sliceIndex && (sliceTier == null || unitTier == null || unitTier === sliceTier)) {
+      return true;
+    }
+    if (sliceIndex == null && sliceId) return Boolean(u.slice && u.slice.id === sliceId);
     return false;
   });
   return (

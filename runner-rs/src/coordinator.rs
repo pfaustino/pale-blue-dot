@@ -990,34 +990,41 @@ impl Inner {
                 return total as usize;
             }
         }
-        self.coordinator_tier_slices(cause, tier).len()
-    }
-
-    fn coordinator_tier_slices(&self, cause: &str, tier: u32) -> Vec<Value> {
-        let mut slices = Vec::new();
-        let mut seen = HashSet::new();
-        let push_slice = |slices: &mut Vec<Value>, seen: &mut HashSet<String>, mut slice: Value| {
-            if slice.get("tier").is_none() {
-                slice["tier"] = json!(tier);
-            }
-            let id = slice
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if !id.is_empty() && !seen.insert(id) {
-                return;
-            }
-            slices.push(slice);
-        };
-        let tier_slices = if tier <= 1 {
+        let known = if tier <= 1 {
             slices_for(cause)
         } else {
             expansion_slices(cause, tier, "")
         };
-        for slice in tier_slices {
-            push_slice(&mut slices, &mut seen, slice);
+        known.len()
+    }
+
+    fn coordinator_tier_slices(&self, cause: &str, tier: u32) -> Vec<Value> {
+        self.coordinator_tier_map(cause, tier).0
+    }
+
+    fn coordinator_map_label(&self, cause: &str, tier: u32) -> String {
+        self.coordinator_tier_map(cause, tier).1
+    }
+
+    fn coordinator_tier_map(&self, cause: &str, tier: u32) -> (Vec<Value>, String) {
+        const MAP_TILE_CAP: usize = 2048;
+        let mut by_index: HashMap<usize, Value> = HashMap::new();
+        let known = if tier <= 1 {
+            slices_for(cause)
+        } else {
+            expansion_slices(cause, tier, "")
+        };
+        for (fallback, mut slice) in known.into_iter().enumerate() {
+            let index = slice
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(fallback as u64) as usize;
+            slice["index"] = json!(index);
+            slice["tier"] = json!(tier);
+            by_index.entry(index).or_insert(slice);
         }
+        let mut focus = 0usize;
+        let mut max_index = by_index.keys().copied().max().unwrap_or(0);
         for unit in self.dashboard_units() {
             if unit.get("researchCause").and_then(|v| v.as_str()) != Some(cause) {
                 continue;
@@ -1025,36 +1032,87 @@ impl Inner {
             if unit_tier(unit) != Some(tier) {
                 continue;
             }
-            if let Some(mut slice) = unit.get("slice").cloned() {
-                if slice.get("tier").is_none() {
-                    slice["tier"] = json!(tier);
+            let Some(mut slice) = unit.get("slice").cloned() else {
+                continue;
+            };
+            let index = slice
+                .get("index")
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    unit.get("unitId")
+                        .and_then(|v| v.as_str())
+                        .and_then(|id| id.rsplit('-').next())
+                        .and_then(|n| n.parse::<u64>().ok())
+                })
+                .unwrap_or(0) as usize;
+            slice["index"] = json!(index);
+            slice["tier"] = json!(tier);
+            by_index.insert(index, slice);
+            max_index = max_index.max(index);
+            focus = focus.max(index);
+        }
+        if let Some(active_id) = self
+            .active
+            .as_ref()
+            .and_then(|active| active.get("unitId"))
+            .and_then(|v| v.as_str())
+        {
+            if let Some(unit) = self.dashboard_units().into_iter().find(|unit| {
+                unit.get("unitId").and_then(|v| v.as_str()) == Some(active_id)
+            }) {
+                if unit_tier(unit) == Some(tier) {
+                    if let Some(index) = unit
+                        .get("slice")
+                        .and_then(|slice| slice.get("index"))
+                        .and_then(|v| v.as_u64())
+                    {
+                        focus = index as usize;
+                    }
                 }
-                push_slice(&mut slices, &mut seen, slice);
             }
         }
-        let total = self
-            .dashboard_units()
-            .iter()
-            .find(|unit| {
-                unit.get("researchCause").and_then(|v| v.as_str()) == Some(cause)
-                    && unit_tier(unit) == Some(tier)
-            })
-            .and_then(|unit| unit.get("slice"))
-            .and_then(|slice| slice.get("total"))
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize;
-        if total > slices.len() && total <= 5000 {
-            for index in slices.len()..total {
-                slices.push(json!({
+        let tier_size = self.current_tier_size(cause, tier).max(max_index + 1);
+        let (start, end) = if tier_size <= MAP_TILE_CAP {
+            (0, tier_size)
+        } else {
+            let half = MAP_TILE_CAP / 2;
+            let mut start = focus.saturating_sub(half);
+            let end = (start + MAP_TILE_CAP).min(tier_size);
+            if end - start < MAP_TILE_CAP {
+                start = end.saturating_sub(MAP_TILE_CAP);
+            }
+            (start, end)
+        };
+        let mut slices = Vec::with_capacity(end.saturating_sub(start));
+        for index in start..end {
+            let slice = by_index.remove(&index).unwrap_or_else(|| {
+                json!({
                     "index": index,
-                    "id": format!("{cause}-t{tier}-{index}"),
+                    "id": format!("{cause}-t{tier}-{index:04}"),
                     "label": format!("Slice {}", index + 1),
-                    "progress": format!("Slice {} of {}", index + 1, total),
+                    "progress": format!("Slice {} of {}", index + 1, tier_size),
                     "tier": tier,
-                }));
-            }
+                })
+            });
+            slices.push(slice);
         }
-        slices
+        let label = if start == 0 && end == tier_size {
+            format!(
+                "This device · current tier slice map · {} · slices 1–{} of {}",
+                tier_label(cause, tier),
+                tier_size,
+                tier_size
+            )
+        } else {
+            format!(
+                "This device · current tier slice map · {} · slices {}–{} of {}",
+                tier_label(cause, tier),
+                start + 1,
+                end,
+                tier_size
+            )
+        };
+        (slices, label)
     }
 
     fn dashboard_verified_count(&self, cause: &str) -> usize {
@@ -1835,14 +1893,11 @@ impl Inner {
             "verifiedScope": if self.coordinator_configured() { "coordinator" } else { "local" },
             "pendingScope": if self.coordinator_configured() { "device" } else { "local" },
             "mapLabel": if self.coordinator_configured() {
-                format!(
-                    "Current tier slice map · {} · {} slices",
-                    tier_label(cause_id, tier),
-                    if include_slices { slices.len() } else { tier_size }
-                )
+                self.coordinator_map_label(cause_id, tier)
             } else {
                 "Slice map".into()
             },
+            "mapScope": if self.coordinator_configured() { "device" } else { "local" },
             "slices": if include_slices {
                 slices.iter().enumerate().map(|(index, s)| json!({
                     "index": s.get("index").cloned().unwrap_or(json!(index)),

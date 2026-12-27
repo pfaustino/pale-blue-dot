@@ -163,13 +163,25 @@ fn coordinator_dashboard_ignores_legacy_local_history() {
     assert!(epilepsy["mapLabel"]
         .as_str()
         .unwrap()
-        .contains("Current tier slice map"));
+        .contains("current tier slice map"));
     let map_slices = epilepsy["slices"].as_array().unwrap();
     assert!(!map_slices.is_empty());
     assert!(map_slices.iter().all(|slice| slice["id"] != "legacy-epi-0"));
     assert!(map_slices
         .iter()
         .all(|slice| slice.get("tier").and_then(|v| v.as_u64()).unwrap_or(1) == 1));
+    let indexes: Vec<u64> = map_slices
+        .iter()
+        .map(|slice| slice["index"].as_u64().unwrap())
+        .collect();
+    let mut ordered = indexes.clone();
+    ordered.sort_unstable();
+    assert_eq!(indexes, ordered);
+    assert_eq!(map_slices[48]["index"], 48);
+    assert!(epilepsy["mapLabel"]
+        .as_str()
+        .unwrap()
+        .contains("This device"));
     assert_eq!(status["balances"]["verifiedUniqueSlices"], 0);
     assert_eq!(status["balances"]["simulated"], true);
     assert_eq!(status["balances"]["realUsd"], 0);
@@ -320,4 +332,94 @@ fn coordinator_units_without_slice_tier_use_the_unit_id() {
         .as_str()
         .unwrap()
         .contains("686"));
+}
+
+#[test]
+fn coordinator_slice_map_orders_tiles_by_index_and_caps_large_tiers() {
+    let _guard = guard();
+    let dir = common::temp_data();
+    common::pack_offline_bundle(dir.path());
+    let mut state = leftover_local_state(&json!({"id": "legacy", "index": 0}));
+    for (unit_id, index) in [
+        ("epilepsy-t2-0005", 5u64),
+        ("epilepsy-t2-0001", 1),
+        ("epilepsy-t2-0003", 3),
+    ] {
+        state["units"].as_array_mut().unwrap().push(json!({
+            "unitId": unit_id,
+            "researchCause": "epilepsy",
+            "researchLabel": "Epilepsy",
+            "status": "awaiting_quorum",
+            "remote": true,
+            "slice": {
+                "index": index,
+                "id": format!("unit-slice-{index}"),
+                "label": format!("slice-{index}"),
+                "progress": format!("Slice {} of 12", index + 1),
+                "total": 12,
+                "tier": 2
+            },
+            "compute": {"elapsedMs": 1200, "computeLane": "cpu"},
+            "bundleSha256": "",
+            "bundleGeneration": 0
+        }));
+    }
+    write_state(dir.path(), state);
+    std::env::set_var("PBD_OFFLINE", "1");
+    std::env::set_var("PBD_BOINC_SERVER_URL", "http://127.0.0.1:9");
+    let coordinator = Coordinator::new(dir.path().to_path_buf()).unwrap();
+    let status = coordinator.status();
+    let epilepsy = status["catalogs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|catalog| catalog["id"] == "epilepsy")
+        .unwrap();
+    let slices = epilepsy["slices"].as_array().unwrap();
+    let indexes: Vec<u64> = slices.iter().map(|slice| slice["index"].as_u64().unwrap()).collect();
+    assert_eq!(indexes, (0..indexes.len() as u64).collect::<Vec<_>>());
+    assert_eq!(slices[1]["id"], "unit-slice-1");
+    assert_eq!(slices[3]["id"], "unit-slice-3");
+    assert_eq!(slices[5]["id"], "unit-slice-5");
+    assert!(epilepsy["mapLabel"].as_str().unwrap().contains("This device"));
+
+    let mut large = leftover_local_state(&json!({"id": "legacy", "index": 0}));
+    large["units"].as_array_mut().unwrap().push(json!({
+        "unitId": "epilepsy-t8-10000",
+        "researchCause": "epilepsy",
+        "researchLabel": "Epilepsy",
+        "status": "assigned",
+        "remote": true,
+        "slice": {
+            "index": 10000,
+            "id": "sweep-10000",
+            "label": "sweep-10000",
+            "progress": "Slice 10001 of 349952",
+            "total": 349952,
+            "tier": 8
+        },
+        "bundleSha256": "",
+        "bundleGeneration": 0
+    }));
+    write_state(dir.path(), large);
+    let coordinator = Coordinator::new(dir.path().to_path_buf()).unwrap();
+    let status = coordinator.status();
+    std::env::remove_var("PBD_BOINC_SERVER_URL");
+    let epilepsy = status["catalogs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|catalog| catalog["id"] == "epilepsy")
+        .unwrap();
+    let slices = epilepsy["slices"].as_array().unwrap();
+    assert!(slices.len() <= 2048, "map has {} tiles", slices.len());
+    assert!(slices.iter().any(|slice| slice["index"] == 10000));
+    let indexes: Vec<u64> = slices.iter().map(|slice| slice["index"].as_u64().unwrap()).collect();
+    let mut ordered = indexes.clone();
+    ordered.sort_unstable();
+    assert_eq!(indexes, ordered);
+    let label = epilepsy["mapLabel"].as_str().unwrap();
+    assert!(label.contains("This device"));
+    assert!(label.contains("349952"));
+    assert!(label.contains("10001") || label.contains("slices"));
 }
