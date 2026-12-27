@@ -36,6 +36,7 @@ pub struct Lease {
     pub cause_id: String,
     pub lease_ttl_sec: u64,
     pub payload: Value,
+    pub bundle_sha256: String,
 }
 
 #[derive(Debug, Clone)]
@@ -378,6 +379,11 @@ impl RemoteClient {
                 .and_then(|v| v.as_u64())
                 .unwrap_or(120),
             payload: value.get("payload").cloned().unwrap_or(Value::Null),
+            bundle_sha256: value
+                .get("bundle_sha256")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
         })
     }
 

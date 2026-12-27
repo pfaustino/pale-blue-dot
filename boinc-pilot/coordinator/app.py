@@ -17,8 +17,14 @@ from coordinator.planner import CatalogPlanner
 from coordinator.store import CoordinatorError, Store
 from coordinator.workloads import (
     BUNDLE_NAME,
+    STAGING_DIRNAME,
+    fetch_release_bundle,
+    install_packed_bundle,
     manifest_dict,
     pack_universal_loader,
+    refresh_from_release_enabled,
+    release_bundle_url,
+    release_manifest_url,
 )
 
 
@@ -29,30 +35,101 @@ class CoordinatorApp:
         lease_ttl_sec: int = 120,
         public_base_url: str = "",
         upstream_manifest_url: str = "",
+        refresh_interval_sec: float = 0,
+        release_manifest_url_override: str = "",
+        release_bundle_url_override: str = "",
     ):
         self.data_dir = data_dir
         self.public_base_url = public_base_url.rstrip("/")
         self.upstream_manifest_url = upstream_manifest_url
+        self.release_manifest_url = release_manifest_url_override or release_manifest_url()
+        self.release_bundle_url = release_bundle_url_override or release_bundle_url()
+        self.refresh_interval_sec = refresh_interval_sec
+        self.bundle_refresh_error: str | None = None
+        self._bundle_lock = threading.RLock()
+        self._refresh_stop = threading.Event()
+        self._refresh_thread: threading.Thread | None = None
         packed = pack_universal_loader(data_dir)
         self.zip_path = packed["bundle_path"]
         self.zip_sha256 = packed["sha256"]
         self.packed_manifest = packed["manifest"]
         self.project = packed["project"]
+        self.zip_bytes = self.zip_path.read_bytes()
         self.store = Store(
             data_dir,
             lease_ttl_sec=lease_ttl_sec,
             units=[],
         )
-        self.planner = CatalogPlanner(data_dir, self.project, self.store)
+        self.store.set_bundle_sha256(self.zip_sha256)
+        self.planner = CatalogPlanner(
+            data_dir, self.project, self.store, bundle_sha256=self.zip_sha256
+        )
         self.planner.seed_startup()
         (data_dir / f"{BUNDLE_NAME}.sha256").write_text(
             self.zip_sha256 + "\n", encoding="utf-8"
         )
+        if self.refresh_interval_sec > 0:
+            self.start_bundle_refresh()
 
     def wait_for_catalog(self, timeout: float = 180) -> bool:
         return self.planner.wait_ready(timeout)
 
+    def start_bundle_refresh(self) -> None:
+        if self._refresh_thread is not None:
+            return
+        self._refresh_stop.clear()
+        self._refresh_thread = threading.Thread(
+            target=self._refresh_loop, name="bundle-refresh", daemon=True
+        )
+        self._refresh_thread.start()
+
+    def _refresh_loop(self) -> None:
+        while not self._refresh_stop.wait(self.refresh_interval_sec):
+            try:
+                self.refresh_bundle()
+            except Exception as exc:  # noqa: BLE001 - keep serving the current bundle
+                self.bundle_refresh_error = str(exc)
+
+    def refresh_bundle(self) -> dict[str, Any]:
+        """Fetch the published release and adopt it only when the pair is consistent."""
+        staging = self.data_dir / STAGING_DIRNAME
+        try:
+            packed = fetch_release_bundle(
+                staging,
+                manifest_url=self.release_manifest_url,
+                bundle_url=self.release_bundle_url,
+            )
+        except Exception as exc:  # noqa: BLE001 - failed refresh keeps the working bundle
+            self.bundle_refresh_error = str(exc)
+            return {
+                "changed": False,
+                "sha256": self.zip_sha256,
+                "error": self.bundle_refresh_error,
+            }
+        if packed["sha256"] == self.zip_sha256:
+            self.bundle_refresh_error = None
+            return {"changed": False, "sha256": self.zip_sha256}
+        with self._bundle_lock:
+            installed = install_packed_bundle(packed, self.data_dir)
+            self.store.adopt_bundle(installed["sha256"])
+            self.planner.reload_project(installed["project"], installed["sha256"])
+            self.zip_path = installed["bundle_path"]
+            self.zip_sha256 = installed["sha256"]
+            self.packed_manifest = installed["manifest"]
+            self.project = installed["project"]
+            self.zip_bytes = self.zip_path.read_bytes()
+            self.bundle_refresh_error = None
+        return {"changed": True, "sha256": self.zip_sha256}
+
+    def bundle_snapshot(self) -> tuple[str, bytes, dict[str, Any]]:
+        with self._bundle_lock:
+            return self.zip_sha256, self.zip_bytes, dict(self.packed_manifest)
+
     def close(self) -> None:
+        self._refresh_stop.set()
+        if self._refresh_thread is not None:
+            self._refresh_thread.join(timeout=2)
+            self._refresh_thread = None
         self.planner.close()
         self.store.close()
 
@@ -88,7 +165,8 @@ class CoordinatorApp:
         return host in self_hosts and path in self_paths
 
     def manifest(self, handler: BaseHTTPRequestHandler) -> dict[str, Any]:
-        local = manifest_dict(self.base_url(handler), self.zip_sha256, self.packed_manifest)
+        zip_sha256, _zip_bytes, packed_manifest = self.bundle_snapshot()
+        local = manifest_dict(self.base_url(handler), zip_sha256, packed_manifest)
         if not self.upstream_manifest_url or self._upstream_points_at_self(handler):
             if self.upstream_manifest_url and self._upstream_points_at_self(handler):
                 local["upstream_manifest_error"] = "skipped upstream manifest that points at this coordinator"
@@ -164,19 +242,21 @@ def make_handler(app: CoordinatorApp):
                     "/workloads/pale-blue-dot-workloads.zip",
                     "/api/boinc/download/pale-blue-dot-workloads.zip",
                 ):
-                    data = app.zip_path.read_bytes()
+                    _sha, data, _manifest = app.bundle_snapshot()
                     self._send(200, data, "application/zip")
                     return
                 if path == "/workloads/pale-blue-dot-workloads.zip.sha256":
+                    sha, _data, _manifest = app.bundle_snapshot()
                     self._send(
                         200,
-                        (app.zip_sha256 + "\n").encode("utf-8"),
+                        (sha + "\n").encode("utf-8"),
                         "text/plain; charset=utf-8",
                     )
                     return
                 if path == "/api/boinc/stats":
                     stats = app.store.stats()
                     stats["causes"] = app.planner.stats_overlay(stats.get("causes") or [])
+                    stats["bundle_refresh_error"] = app.bundle_refresh_error
                     stats["total_work_units"] = sum(int(row.get("total") or 0) for row in stats["causes"])
                     stats["materialized_work_units"] = sum(int(row.get("materialized") or 0) for row in stats["causes"])
                     self._json(200, stats)
@@ -199,15 +279,21 @@ def make_handler(app: CoordinatorApp):
                 if path == "/api/boinc/lease":
                     cause_id = body.get("causeId") or body.get("cause_id")
                     device_id = body.get("device_id")
-                    if cause_id and device_id:
-                        app.planner.ensure_cause_work(str(cause_id), str(device_id))
-                    self._json(200, app.store.lease(body))
+                    with app._bundle_lock:
+                        if cause_id and device_id:
+                            app.planner.ensure_cause_work(str(cause_id), str(device_id))
+                        leased = app.store.lease(body)
+                    self._json(200, leased)
                     return
                 if path == "/api/boinc/renew":
-                    self._json(200, app.store.renew(body))
+                    with app._bundle_lock:
+                        renewed = app.store.renew(body)
+                    self._json(200, renewed)
                     return
                 if path == "/api/boinc/submit":
-                    self._json(200, app.store.submit(body))
+                    with app._bundle_lock:
+                        submitted = app.store.submit(body)
+                    self._json(200, submitted)
                     return
                 self._json(404, {"error": "not found"})
             except CoordinatorError as exc:
@@ -231,9 +317,13 @@ def app_from_env() -> CoordinatorApp:
     except OSError:
         data_dir = Path(os.environ.get("PBD_DATA_DIR_FALLBACK") or "./data")
         data_dir.mkdir(parents=True, exist_ok=True)
+    refresh_interval = 0.0
+    if refresh_from_release_enabled():
+        refresh_interval = float(os.environ.get("PBD_BUNDLE_REFRESH_SEC") or "60")
     return CoordinatorApp(
         data_dir=data_dir,
         lease_ttl_sec=int(os.environ.get("PBD_LEASE_TTL_SEC") or "120"),
         public_base_url=os.environ.get("PBD_PUBLIC_BASE_URL") or "",
         upstream_manifest_url=os.environ.get("PBD_UPSTREAM_MANIFEST_URL") or "",
+        refresh_interval_sec=refresh_interval,
     )

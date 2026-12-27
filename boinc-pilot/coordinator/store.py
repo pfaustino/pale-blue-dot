@@ -43,6 +43,7 @@ class Store:
         self.catalog_expanding = False
         self.catalog_ready = True
         self.catalog_error = None
+        self.bundle_sha256 = ""
         if units:
             self._seed_if_empty(units)
 
@@ -57,6 +58,7 @@ class Store:
                 FROM replicas r
                 JOIN work_units u ON u.work_unit_id = r.work_unit_id
                 WHERE u.cause_id = ?
+                  AND IFNULL(u.archived, 0) = 0
                   AND u.status IN ('open', 'leased', 'tiebreak')
                   AND r.status = 'available'
                   AND NOT EXISTS (
@@ -73,7 +75,9 @@ class Store:
 
     def materialized_counts(self) -> dict[str, dict[int, int]]:
         with self._lock:
-            rows = self._conn.execute("SELECT cause_id, payload_json FROM work_units").fetchall()
+            rows = self._conn.execute(
+                "SELECT cause_id, payload_json FROM work_units WHERE IFNULL(archived, 0) = 0"
+            ).fetchall()
         counts: dict[str, dict[int, int]] = {}
         for row in rows:
             try:
@@ -144,7 +148,21 @@ class Store:
             );
             """
         )
+        self._migrate_schema()
         self._conn.commit()
+
+    def _table_columns(self, table: str) -> set[str]:
+        return {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
+
+    def _migrate_schema(self) -> None:
+        unit_cols = self._table_columns("work_units")
+        if "bundle_sha256" not in unit_cols:
+            self._conn.execute("ALTER TABLE work_units ADD COLUMN bundle_sha256 TEXT NOT NULL DEFAULT ''")
+        if "archived" not in unit_cols:
+            self._conn.execute("ALTER TABLE work_units ADD COLUMN archived INTEGER NOT NULL DEFAULT 0")
+        replica_cols = self._table_columns("replicas")
+        if "bundle_sha256" not in replica_cols:
+            self._conn.execute("ALTER TABLE replicas ADD COLUMN bundle_sha256 TEXT NOT NULL DEFAULT ''")
 
     def _payload_is_catalog_unit(self, payload_json: str) -> bool:
         try:
@@ -159,34 +177,133 @@ class Store:
         self._conn.execute("DELETE FROM quorum_events")
         self._conn.commit()
 
+    def set_bundle_sha256(self, bundle_sha256: str) -> None:
+        with self._lock:
+            self.bundle_sha256 = bundle_sha256
+            self._conn.execute(
+                """
+                UPDATE work_units
+                SET bundle_sha256 = ?
+                WHERE IFNULL(archived, 0) = 0 AND (bundle_sha256 IS NULL OR bundle_sha256 = '')
+                """,
+                (bundle_sha256,),
+            )
+            self._conn.execute(
+                """
+                UPDATE replicas
+                SET bundle_sha256 = ?
+                WHERE bundle_sha256 IS NULL OR bundle_sha256 = ''
+                """,
+                (bundle_sha256,),
+            )
+            self._conn.commit()
+
+    def adopt_bundle(self, new_sha256: str) -> dict[str, Any]:
+        """Retire the current generation so results from two bundles are never compared.
+
+        Verified ledger rows stay in verified.jsonl. Current work units are archived
+        under generation-specific ids, in-flight leases are invalidated, and the
+        planner rematerializes the new catalog as a fresh generation.
+        """
+        with self._lock:
+            previous = self.bundle_sha256
+            if previous == new_sha256:
+                return {"changed": False, "archived": 0, "previous": previous, "current": new_sha256}
+            now = time.time()
+            current = self._conn.execute(
+                "SELECT work_unit_id FROM work_units WHERE IFNULL(archived, 0) = 0"
+            ).fetchall()
+            archived = 0
+            self._conn.execute("PRAGMA foreign_keys=OFF")
+            try:
+                for row in current:
+                    original = row["work_unit_id"]
+                    archived_id = f"archived:{previous or 'unknown'}:{original}"
+                    self._conn.execute(
+                        """
+                        UPDATE replicas
+                        SET work_unit_id = ?,
+                            status = CASE
+                                WHEN status IN ('leased', 'available') THEN 'superseded'
+                                ELSE status
+                            END,
+                            lease_expires_at = NULL
+                        WHERE work_unit_id = ?
+                        """,
+                        (archived_id, original),
+                    )
+                    self._conn.execute(
+                        """
+                        UPDATE work_units
+                        SET work_unit_id = ?, archived = 1
+                        WHERE work_unit_id = ?
+                        """,
+                        (archived_id, original),
+                    )
+                    self._event(
+                        original,
+                        "bundle_superseded",
+                        {
+                            "previous_bundle_sha256": previous,
+                            "next_bundle_sha256": new_sha256,
+                            "archived_work_unit_id": archived_id,
+                        },
+                        now,
+                    )
+                    archived += 1
+            finally:
+                self._conn.execute("PRAGMA foreign_keys=ON")
+            self.bundle_sha256 = new_sha256
+            self._conn.commit()
+            return {
+                "changed": True,
+                "archived": archived,
+                "previous": previous,
+                "current": new_sha256,
+            }
+
     def _insert_unit(self, unit: dict[str, Any], now: float) -> None:
         self._conn.execute(
             """
-            INSERT INTO work_units (work_unit_id, cause_id, payload_json, status, created_at)
-            VALUES (?, ?, ?, 'open', ?)
+            INSERT INTO work_units (
+                work_unit_id, cause_id, payload_json, status, created_at, bundle_sha256, archived
+            )
+            VALUES (?, ?, ?, 'open', ?, ?, 0)
             """,
-            (unit["work_unit_id"], unit["cause_id"], json.dumps(unit["payload"]), now),
+            (
+                unit["work_unit_id"],
+                unit["cause_id"],
+                json.dumps(unit["payload"]),
+                now,
+                self.bundle_sha256,
+            ),
         )
         for slot in (1, 2):
             self._conn.execute(
                 """
-                INSERT INTO replicas (work_unit_id, slot, status)
-                VALUES (?, ?, 'available')
+                INSERT INTO replicas (work_unit_id, slot, status, bundle_sha256)
+                VALUES (?, ?, 'available', ?)
                 """,
-                (unit["work_unit_id"], slot),
+                (unit["work_unit_id"], slot, self.bundle_sha256),
             )
 
     def _seed_if_empty(self, units: list[dict[str, Any]]) -> None:
-        count = self._conn.execute("SELECT COUNT(*) FROM work_units").fetchone()[0]
+        count = self._conn.execute(
+            "SELECT COUNT(*) FROM work_units WHERE IFNULL(archived, 0) = 0"
+        ).fetchone()[0]
         if count:
-            sample = self._conn.execute("SELECT payload_json FROM work_units LIMIT 1").fetchone()
+            sample = self._conn.execute(
+                "SELECT payload_json FROM work_units WHERE IFNULL(archived, 0) = 0 LIMIT 1"
+            ).fetchone()
             if not (sample and self._payload_is_catalog_unit(sample["payload_json"])):
                 self._reseed()
                 count = 0
         now = time.time()
         existing = {
             row["work_unit_id"]
-            for row in self._conn.execute("SELECT work_unit_id FROM work_units").fetchall()
+            for row in self._conn.execute(
+                "SELECT work_unit_id FROM work_units WHERE IFNULL(archived, 0) = 0"
+            ).fetchall()
         }
         added = 0
         for unit in units:
@@ -312,6 +429,7 @@ class Store:
                 FROM replicas r
                 JOIN work_units u ON u.work_unit_id = r.work_unit_id
                 WHERE u.cause_id = ?
+                  AND IFNULL(u.archived, 0) = 0
                   AND u.status IN ('open', 'leased', 'tiebreak')
                   AND r.status = 'available'
                   AND NOT EXISTS (
@@ -367,6 +485,7 @@ class Store:
                 "lease_expires_at": expires,
                 "lease_ttl_sec": self.lease_ttl_sec,
                 "payload": payload,
+                "bundle_sha256": self.bundle_sha256,
             }
 
     def renew(self, body: dict[str, Any]) -> dict[str, Any]:
@@ -416,7 +535,11 @@ class Store:
             self._expire_leases(now)
             self._conn.commit()
             unit = self._conn.execute(
-                "SELECT * FROM work_units WHERE work_unit_id = ?", (work_unit_id,)
+                """
+                SELECT * FROM work_units
+                WHERE work_unit_id = ? AND IFNULL(archived, 0) = 0
+                """,
+                (work_unit_id,),
             ).fetchone()
             if unit is None:
                 raise CoordinatorError(404, "unknown work unit")
@@ -433,6 +556,7 @@ class Store:
             "cause_id": unit["cause_id"],
             "status": unit["status"],
             "verified_sha256": unit["verified_sha256"],
+            "bundle_sha256": unit["bundle_sha256"] or self.bundle_sha256,
             "submitted": len(submitted),
             "needed": 2 if unit["status"] != "tiebreak" else 3,
             "replicas": [
@@ -475,6 +599,11 @@ class Store:
             ).fetchone()
             if unit is None:
                 raise CoordinatorError(404, "unknown work unit")
+            if int(unit["archived"] or 0) == 1:
+                raise CoordinatorError(409, "bundle changed; lease is no longer valid")
+            replica_bundle = replica["bundle_sha256"] or unit["bundle_sha256"] or ""
+            if self.bundle_sha256 and replica_bundle and replica_bundle != self.bundle_sha256:
+                raise CoordinatorError(409, "bundle changed; results from different bundles are not compared")
             if unit["status"] == "verified":
                 raise CoordinatorError(409, "work unit already verified")
 
@@ -515,6 +644,9 @@ class Store:
         ).fetchall()
         hashes = [row["result_sha256"] for row in submitted]
         devices = [row["device_id"] for row in submitted]
+        bundles = {(row["bundle_sha256"] or self.bundle_sha256 or "") for row in submitted}
+        if len(bundles) > 1:
+            raise CoordinatorError(409, "replicas from different bundles are not compared")
         if len(set(devices)) != len(devices):
             raise CoordinatorError(409, "replicas must come from different devices")
 
@@ -542,10 +674,10 @@ class Store:
             if existing_third is None:
                 self._conn.execute(
                     """
-                    INSERT INTO replicas (work_unit_id, slot, status)
-                    VALUES (?, 3, 'available')
+                    INSERT INTO replicas (work_unit_id, slot, status, bundle_sha256)
+                    VALUES (?, 3, 'available', ?)
                     """,
-                    (work_unit_id,),
+                    (work_unit_id, self.bundle_sha256),
                 )
             self._conn.execute(
                 "UPDATE work_units SET status = 'tiebreak' WHERE work_unit_id = ?",
@@ -607,6 +739,7 @@ class Store:
             "work_unit_id": work_unit_id,
             "cause_id": unit["cause_id"],
             "result_sha256": digest,
+            "bundle_sha256": unit["bundle_sha256"] or self.bundle_sha256,
             "verified_at": now,
             "replicas": [
                 {
@@ -641,9 +774,14 @@ class Store:
             ).fetchone()[0]
             volunteers = self._conn.execute("SELECT COUNT(*) FROM volunteers").fetchone()[0]
             verified = self._conn.execute(
-                "SELECT COUNT(*) FROM work_units WHERE status = 'verified'"
+                "SELECT COUNT(*) FROM work_units WHERE status = 'verified' AND IFNULL(archived, 0) = 0"
             ).fetchone()[0]
-            total = self._conn.execute("SELECT COUNT(*) FROM work_units").fetchone()[0]
+            total = self._conn.execute(
+                "SELECT COUNT(*) FROM work_units WHERE IFNULL(archived, 0) = 0"
+            ).fetchone()[0]
+            historical_verified = self._conn.execute(
+                "SELECT COUNT(*) FROM work_units WHERE status = 'verified' AND IFNULL(archived, 0) = 1"
+            ).fetchone()[0]
             matches = self._conn.execute(
                 "SELECT COUNT(*) FROM quorum_events WHERE kind IN ('quorum_match', 'tiebreak_match')"
             ).fetchone()[0]
@@ -658,6 +796,7 @@ class Store:
                        COUNT(*) AS total,
                        SUM(CASE WHEN status = 'verified' THEN 1 ELSE 0 END) AS verified
                 FROM work_units
+                WHERE IFNULL(archived, 0) = 0
                 GROUP BY cause_id
                 ORDER BY cause_id
                 """
@@ -679,7 +818,9 @@ class Store:
             "active_volunteers": active,
             "registered_volunteers": volunteers,
             "verified_work_units": verified,
+            "historical_verified_work_units": historical_verified,
             "total_work_units": total,
+            "bundle_sha256": self.bundle_sha256,
             "quorum_pass_rate": (matches / decided) if decided else None,
             "quorum_matches": matches,
             "quorum_mismatches": mismatches,

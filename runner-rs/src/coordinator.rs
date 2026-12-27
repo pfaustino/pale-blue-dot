@@ -51,6 +51,7 @@ struct Inner {
     verification_status: String,
     registered_cause: Option<String>,
     allow_cause_switch: bool,
+    bundle_sha256: String,
 }
 
 impl Coordinator {
@@ -84,6 +85,7 @@ impl Coordinator {
                 "Results are checked on this machine until a coordinator is configured.".into(),
             registered_cause: None,
             allow_cause_switch: false,
+            bundle_sha256: String::new(),
         };
         inner.load_state();
         if inner.ledger.entries.is_empty() {
@@ -201,9 +203,10 @@ impl Coordinator {
         }
         match ensure_workload_bundle(&inner.data_dir) {
             Ok(ready) => {
-                inner.project_dir = Some(ready.project_dir);
+                inner.project_dir = Some(ready.project_dir.clone());
                 inner.boinc_waiting = false;
                 inner.boinc_error = None;
+                inner.adopt_bundle_if_changed(&ready)?;
                 if ready.source.contains("coordinator-unavailable") {
                     inner.coordinator_status =
                         "The coordinator is temporarily unavailable, possibly during a deploy. Cached workloads are still loaded.".into();
@@ -286,6 +289,45 @@ impl Coordinator {
 }
 
 impl Inner {
+    fn adopt_bundle_if_changed(&mut self, ready: &crate::boinc::BundleReady) -> Result<()> {
+        let next = ready
+            .manifest
+            .get("sha256")
+            .and_then(|v| v.as_str())
+            .or_else(|| ready.manifest.get("workload_sha256").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        if next.is_empty() || next == self.bundle_sha256 {
+            if self.bundle_sha256.is_empty() {
+                self.bundle_sha256 = next;
+            }
+            return Ok(());
+        }
+        let previous = self.bundle_sha256.clone();
+        self.bundle_sha256 = next.clone();
+        if previous.is_empty() {
+            return Ok(());
+        }
+        self.expanded_slices.clear();
+        self.cause_tiers.clear();
+        self.catalog_complete.clear();
+        self.units.retain(|unit| {
+            unit.get("remote").and_then(|v| v.as_bool()) != Some(true)
+                || unit.get("status").and_then(|v| v.as_str()) == Some("verified")
+        });
+        self.push_log(&format!(
+            "Reloaded workload bundle {} (was {})",
+            &next[..next.len().min(12)],
+            &previous[..previous.len().min(12)]
+        ));
+        self.ledger.append(
+            "bundle_reloaded",
+            json!({"previousSha256": previous, "sha256": next, "source": ready.source}),
+        )?;
+        self.save()?;
+        Ok(())
+    }
+
     fn sync_remote(&mut self) -> Result<()> {
         let Some(url) = coordinator_base() else {
             self.remote = None;
@@ -446,6 +488,7 @@ impl Inner {
                     "sha256": Value::Null,
                     "replicaSlot": lease.replica_slot,
                     "leaseTtlSec": lease.lease_ttl_sec,
+                    "bundleSha256": lease.bundle_sha256,
                     "remote": true,
                 });
                 if !self.units.iter().any(|u| {
@@ -1115,10 +1158,23 @@ impl Inner {
                                 }
                             }
                             Err(err) => {
-                                self.units[index]["status"] = json!("queued");
-                                self.coordinator_status =
-                                    format!("Could not submit the result: {err}");
-                                self.push_log(&format!("{unit_id} submit failed: {err}"));
+                                let message = err.to_string();
+                                if message.contains("bundle changed")
+                                    || message.contains("no active lease")
+                                {
+                                    self.units.remove(index);
+                                    self.coordinator_status =
+                                        "The coordinator published a new workload bundle. This device will reload it and lease fresh work.".into();
+                                    self.push_log(&format!(
+                                        "{unit_id} dropped after bundle change: {message}"
+                                    ));
+                                    self.save()?;
+                                } else {
+                                    self.units[index]["status"] = json!("queued");
+                                    self.coordinator_status =
+                                        format!("Could not submit the result: {err}");
+                                    self.push_log(&format!("{unit_id} submit failed: {err}"));
+                                }
                             }
                         }
                     } else {

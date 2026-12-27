@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import sys
@@ -13,6 +14,8 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -508,6 +511,332 @@ class OnlineCoordinatorTests(unittest.TestCase):
             app.close()
             tmp.cleanup()
             os.environ["PBD_OFFLINE"] = "1"
+
+
+def _rewrite_bundle(src_zip: Path, dest_dir: Path, slice_id: str) -> tuple[Path, Path, str]:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(src_zip) as archive:
+        files = {name: archive.read(name) for name in archive.namelist()}
+    project = json.loads(files["project.json"].decode("utf-8"))
+    project["catalogs"]["lung-cancer"]["tiers"]["1"]["slices"][0]["id"] = slice_id
+    project["catalogs"]["lung-cancer"]["tiers"]["1"]["offlineSlices"][0]["id"] = slice_id
+    files["project.json"] = json.dumps(project).encode("utf-8")
+    dest_zip = dest_dir / "pale-blue-dot-workloads.zip"
+    with zipfile.ZipFile(dest_zip, "w") as archive:
+        for name, data in files.items():
+            archive.writestr(name, data)
+    digest = sha256_file(dest_zip)
+    manifest = {
+        "project": "pale-blue-dot",
+        "bundle": "pale-blue-dot-workloads.zip",
+        "sha256": digest,
+        "causes": project["causes"],
+    }
+    dest_manifest = dest_dir / "boinc-manifest.json"
+    dest_manifest.write_text(json.dumps(manifest), encoding="utf-8")
+    return dest_zip, dest_manifest, digest
+
+
+class _ReleaseState:
+    def __init__(self) -> None:
+        self.manifest = b"{}"
+        self.bundle = b""
+        self.fail = False
+        self.lock = threading.Lock()
+
+
+def _serve_release(state: _ReleaseState) -> tuple[ThreadingHTTPServer, str]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:  # noqa: A003
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            with state.lock:
+                fail = state.fail
+                manifest = state.manifest
+                bundle = state.bundle
+            if fail:
+                self.send_response(500)
+                self.end_headers()
+                return
+            if self.path.endswith("boinc-manifest.json"):
+                body = manifest
+                ctype = "application/json"
+            elif self.path.endswith("pale-blue-dot-workloads.zip"):
+                body = bundle
+                ctype = "application/zip"
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    return server, f"http://{host}:{port}"
+
+
+class BundleRefreshTests(unittest.TestCase):
+    def setUp(self) -> None:
+        os.environ["PBD_OFFLINE"] = "1"
+        os.environ["PBD_DOWNLOAD_ATTEMPTS"] = "1"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.release_dir = Path(self.tmp.name) / "release"
+        self.app = CoordinatorApp(Path(self.tmp.name) / "coord", lease_ttl_sec=30)
+        self.server = serve("127.0.0.1", 0, self.app)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        host, port = self.server.server_address
+        self.client = CoordinatorClient(f"http://{host}:{port}")
+        self.release_state = _ReleaseState()
+        self.release_server, self.release_base = _serve_release(self.release_state)
+        self.app.release_manifest_url = f"{self.release_base}/boinc-manifest.json"
+        self.app.release_bundle_url = f"{self.release_base}/pale-blue-dot-workloads.zip"
+        self.original_sha = self.app.zip_sha256
+
+    def tearDown(self) -> None:
+        os.environ.pop("PBD_DOWNLOAD_ATTEMPTS", None)
+        self.server.shutdown()
+        self.server.server_close()
+        self.release_server.shutdown()
+        self.release_server.server_close()
+        self.app.close()
+        self.tmp.cleanup()
+
+    def publish(self, slice_id: str) -> str:
+        zip_path, manifest_path, digest = _rewrite_bundle(
+            self.app.zip_path, self.release_dir, slice_id
+        )
+        with self.release_state.lock:
+            self.release_state.fail = False
+            self.release_state.bundle = zip_path.read_bytes()
+            self.release_state.manifest = manifest_path.read_bytes()
+        return digest
+
+    def register(self, device_id: str, contributor_id: str, cause_id: str) -> None:
+        status, payload = self.client.request(
+            "POST",
+            "/api/boinc/register",
+            {
+                "device_id": device_id,
+                "contributor_id": contributor_id,
+                "cause_id": cause_id,
+                "capabilities": {"cpu": True},
+            },
+        )
+        self.assertEqual(status, 200, payload)
+
+    def test_refresh_while_running_serves_new_consistent_bundle(self) -> None:
+        new_sha = self.publish("refresh-slice")
+        self.assertNotEqual(new_sha, self.original_sha)
+        result = self.app.refresh_bundle()
+        self.assertTrue(result["changed"], result)
+        self.assertEqual(result["sha256"], new_sha)
+
+        status, health = self.client.request("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(health["ok"])
+
+        status, manifest = self.client.request("GET", "/boinc-manifest.json")
+        self.assertEqual(status, 200)
+        self.assertEqual(manifest["sha256"], new_sha)
+        self.assertEqual(manifest["workload_sha256"], new_sha)
+        cause_ids = [cause["id"] for cause in manifest["causes"]]
+        self.assertEqual(cause_ids, list(CAUSE_IDS))
+
+        status, blob = self.client.request("GET", "/workloads/pale-blue-dot-workloads.zip")
+        self.assertEqual(status, 200)
+        self.assertEqual(hashlib.sha256(blob).hexdigest(), new_sha)
+        with zipfile.ZipFile(io.BytesIO(blob)) as archive:
+            project = json.loads(archive.read("project.json"))
+        self.assertEqual(
+            project["catalogs"]["lung-cancer"]["tiers"]["1"]["offlineSlices"][0]["id"],
+            "refresh-slice",
+        )
+
+        status, checksum = self.client.request(
+            "GET", "/workloads/pale-blue-dot-workloads.zip.sha256"
+        )
+        self.assertEqual(checksum.decode("utf-8").strip(), new_sha)
+
+        self.register("dev-a", "contrib-a", "lung-cancer")
+        status, lease = self.client.request(
+            "POST", "/api/boinc/lease", {"device_id": "dev-a", "causeId": "lung-cancer"}
+        )
+        self.assertEqual(status, 200, lease)
+        self.assertEqual(lease["bundle_sha256"], new_sha)
+        self.assertEqual(lease["payload"]["slice"]["id"], "refresh-slice")
+
+        status, stats = self.client.request("GET", "/api/boinc/stats")
+        self.assertEqual(status, 200)
+        self.assertEqual(stats["bundle_sha256"], new_sha)
+        self.assertEqual({row["cause_id"] for row in stats["causes"]}, set(CAUSE_IDS))
+
+    def test_background_refresh_picks_up_republish_without_restart(self) -> None:
+        self.app.refresh_interval_sec = 0.2
+        self.app.start_bundle_refresh()
+        new_sha = self.publish("background-slice")
+        deadline = time.time() + 5
+        seen = None
+        while time.time() < deadline:
+            status, manifest = self.client.request("GET", "/boinc-manifest.json")
+            self.assertEqual(status, 200)
+            seen = manifest["sha256"]
+            if seen == new_sha:
+                break
+            time.sleep(0.1)
+        self.assertEqual(seen, new_sha)
+        status, blob = self.client.request("GET", "/workloads/pale-blue-dot-workloads.zip")
+        self.assertEqual(hashlib.sha256(blob).hexdigest(), new_sha)
+
+    def test_mismatched_or_failed_refresh_keeps_current_bundle(self) -> None:
+        new_sha = self.publish("partial-slice")
+        with self.release_state.lock:
+            stale_manifest = {
+                "sha256": self.original_sha,
+                "bundle": "pale-blue-dot-workloads.zip",
+            }
+            self.release_state.manifest = json.dumps(stale_manifest).encode("utf-8")
+        result = self.app.refresh_bundle()
+        self.assertFalse(result["changed"])
+        self.assertIn("mismatch", result["error"])
+        status, manifest = self.client.request("GET", "/boinc-manifest.json")
+        self.assertEqual(manifest["sha256"], self.original_sha)
+        status, blob = self.client.request("GET", "/workloads/pale-blue-dot-workloads.zip")
+        self.assertEqual(hashlib.sha256(blob).hexdigest(), self.original_sha)
+
+        with self.release_state.lock:
+            self.release_state.fail = True
+        result = self.app.refresh_bundle()
+        self.assertFalse(result["changed"])
+        self.assertTrue(result["error"])
+        status, manifest = self.client.request("GET", "/boinc-manifest.json")
+        self.assertEqual(manifest["sha256"], self.original_sha)
+
+        self.publish("partial-slice")
+        result = self.app.refresh_bundle()
+        self.assertTrue(result["changed"], result)
+        self.assertEqual(result["sha256"], new_sha)
+
+    def test_quorum_does_not_compare_results_across_bundle_versions(self) -> None:
+        self.register("dev-a", "contrib-a", "lung-cancer")
+        self.register("dev-b", "contrib-b", "lung-cancer")
+        status, lease_a = self.client.request(
+            "POST", "/api/boinc/lease", {"device_id": "dev-a", "causeId": "lung-cancer"}
+        )
+        status_b, lease_b = self.client.request(
+            "POST", "/api/boinc/lease", {"device_id": "dev-b", "causeId": "lung-cancer"}
+        )
+        self.assertEqual(status, 200, lease_a)
+        self.assertEqual(status_b, 200, lease_b)
+        self.assertEqual(lease_a["work_unit_id"], lease_b["work_unit_id"])
+        status, first = self.client.request(
+            "POST",
+            "/api/boinc/submit",
+            {
+                "work_unit_id": lease_a["work_unit_id"],
+                "device_id": "dev-a",
+                "contributor_id": "contrib-a",
+                "result_sha256": DUMMY_A,
+            },
+        )
+        self.assertEqual(status, 200, first)
+        self.assertEqual(first["status"], "awaiting_quorum")
+
+        verified_before = list(self.app.store.ledger_records())
+        new_sha = self.publish("quorum-slice")
+        result = self.app.refresh_bundle()
+        self.assertTrue(result["changed"], result)
+
+        status, rejected = self.client.request(
+            "POST",
+            "/api/boinc/submit",
+            {
+                "work_unit_id": lease_b["work_unit_id"],
+                "device_id": "dev-b",
+                "contributor_id": "contrib-b",
+                "result_sha256": DUMMY_A,
+            },
+        )
+        self.assertEqual(status, 409, rejected)
+        self.assertIn("lease", rejected["error"])
+        self.assertEqual(self.app.store.ledger_records(), verified_before)
+
+        status, lease_a2 = self.client.request(
+            "POST", "/api/boinc/lease", {"device_id": "dev-a", "causeId": "lung-cancer"}
+        )
+        status, lease_b2 = self.client.request(
+            "POST", "/api/boinc/lease", {"device_id": "dev-b", "causeId": "lung-cancer"}
+        )
+        self.assertEqual(status, 200, lease_b2)
+        self.assertEqual(lease_a2["bundle_sha256"], new_sha)
+        self.assertEqual(lease_b2["bundle_sha256"], new_sha)
+        self.assertEqual(lease_a2["payload"]["slice"]["id"], "quorum-slice")
+        self.client.request(
+            "POST",
+            "/api/boinc/submit",
+            {
+                "work_unit_id": lease_a2["work_unit_id"],
+                "device_id": "dev-a",
+                "contributor_id": "contrib-a",
+                "result_sha256": DUMMY_B,
+            },
+        )
+        status, verified = self.client.request(
+            "POST",
+            "/api/boinc/submit",
+            {
+                "work_unit_id": lease_b2["work_unit_id"],
+                "device_id": "dev-b",
+                "contributor_id": "contrib-b",
+                "result_sha256": DUMMY_B,
+            },
+        )
+        self.assertEqual(status, 200, verified)
+        self.assertEqual(verified["status"], "verified")
+        records = self.app.store.ledger_records()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["bundle_sha256"], new_sha)
+        self.assertEqual(records[0]["result_sha256"], DUMMY_B)
+
+    def test_verified_history_survives_bundle_change(self) -> None:
+        self.register("dev-a", "contrib-a", "alzheimers")
+        self.register("dev-b", "contrib-b", "alzheimers")
+        _, lease_a = self.client.request(
+            "POST", "/api/boinc/lease", {"device_id": "dev-a", "causeId": "alzheimers"}
+        )
+        _, lease_b = self.client.request(
+            "POST", "/api/boinc/lease", {"device_id": "dev-b", "causeId": "alzheimers"}
+        )
+        for lease, contributor in ((lease_a, "contrib-a"), (lease_b, "contrib-b")):
+            self.client.request(
+                "POST",
+                "/api/boinc/submit",
+                {
+                    "work_unit_id": lease["work_unit_id"],
+                    "device_id": lease["device_id"],
+                    "contributor_id": contributor,
+                    "result_sha256": DUMMY_A,
+                },
+            )
+        self.assertEqual(len(self.app.store.ledger_records()), 1)
+        old_record = self.app.store.ledger_records()[0]
+        self.publish("history-slice")
+        self.app.refresh_bundle()
+        records = self.app.store.ledger_records()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["work_unit_id"], old_record["work_unit_id"])
+        self.assertEqual(records[0]["result_sha256"], DUMMY_A)
+        status, stats = self.client.request("GET", "/api/boinc/stats")
+        self.assertEqual(stats["historical_verified_work_units"], 1)
+        self.assertEqual(stats["verified_work_units"], 0)
+        self.assertEqual(stats["recent_verified"][0]["work_unit_id"], old_record["work_unit_id"])
 
 
 if __name__ == "__main__":

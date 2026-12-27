@@ -71,15 +71,35 @@ def _node_bin() -> str | None:
     return shutil.which("node") or shutil.which("nodejs")
 
 
-def _download(url: str, dest: Path, attempts: int = 5) -> None:
-    dest.parent.mkdir(parents=True, exist_ok=True)
+STAGING_DIRNAME = ".bundle-staging"
+
+
+def release_manifest_url() -> str:
+    return os.environ.get("PBD_RELEASE_MANIFEST_URL") or DEFAULT_RELEASE_MANIFEST_URL
+
+
+def release_bundle_url() -> str:
+    return os.environ.get("PBD_RELEASE_BUNDLE_URL") or DEFAULT_RELEASE_BUNDLE_URL
+
+
+def refresh_from_release_enabled() -> bool:
+    """Poll the published release when this process cannot pack locally, or when tests point at a mock release."""
+    if os.environ.get("PBD_RELEASE_MANIFEST_URL") or os.environ.get("PBD_RELEASE_BUNDLE_URL"):
+        return True
+    if os.environ.get("PBD_BUNDLE_REFRESH") == "1":
+        return True
+    return find_pack_js() is None or _node_bin() is None
+
+
+def _download_bytes(url: str, attempts: int | None = None) -> bytes:
+    if attempts is None:
+        attempts = max(1, int(os.environ.get("PBD_DOWNLOAD_ATTEMPTS") or "5"))
     last_error: Exception | None = None
     for attempt in range(attempts):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "PaleBlueDotCoordinator/1"})
             with urllib.request.urlopen(req, timeout=60) as resp:
-                dest.write_bytes(resp.read())
-            return
+                return resp.read()
         except Exception as exc:  # noqa: BLE001 - retry transient GitHub/CDN failures
             last_error = exc
             if attempt == attempts - 1:
@@ -88,26 +108,86 @@ def _download(url: str, dest: Path, attempts: int = 5) -> None:
     raise RuntimeError(f"failed to download {url}: {last_error}")
 
 
-def _download_release_bundle(out_dir: Path) -> dict[str, Any]:
-    manifest_url = os.environ.get("PBD_RELEASE_MANIFEST_URL") or DEFAULT_RELEASE_MANIFEST_URL
-    bundle_url = os.environ.get("PBD_RELEASE_BUNDLE_URL") or DEFAULT_RELEASE_BUNDLE_URL
-    manifest_path = out_dir / "boinc-manifest.json"
-    bundle_path = out_dir / BUNDLE_NAME
-    _download(manifest_url, manifest_path)
-    _download(bundle_url, bundle_path)
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    digest = sha256_file(bundle_path)
-    expected = manifest.get("sha256") or manifest.get("workload_sha256")
-    if expected and expected != digest:
+def _download(url: str, dest: Path, attempts: int = 5) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(_download_bytes(url, attempts=attempts))
+
+
+def _manifest_sha(manifest: dict[str, Any]) -> str:
+    return str(manifest.get("sha256") or manifest.get("workload_sha256") or "").strip().lower()
+
+
+def _validate_project(project: dict[str, Any]) -> None:
+    cause_ids = [
+        cause.get("id")
+        for cause in project.get("causes") or []
+        if isinstance(cause, dict) and cause.get("id")
+    ]
+    missing = [cause_id for cause_id in CAUSE_IDS if cause_id not in cause_ids]
+    if missing:
+        raise RuntimeError(f"workload bundle missing causes: {', '.join(missing)}")
+
+
+def fetch_release_bundle(
+    staging_dir: Path,
+    manifest_url: str | None = None,
+    bundle_url: str | None = None,
+) -> dict[str, Any]:
+    """Download a published release into staging and accept it only when the pair is consistent."""
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    manifest_url = manifest_url or release_manifest_url()
+    bundle_url = bundle_url or release_bundle_url()
+    manifest = json.loads(_download_bytes(manifest_url).decode("utf-8"))
+    if not isinstance(manifest, dict):
+        raise RuntimeError("release manifest is not an object")
+    zip_bytes = _download_bytes(bundle_url)
+    digest = sha256_bytes(zip_bytes)
+    expected = _manifest_sha(manifest)
+    if not expected or expected != digest:
         raise RuntimeError("downloaded Universal Loader bundle SHA-256 mismatch")
+    confirm = json.loads(_download_bytes(manifest_url).decode("utf-8"))
+    if not isinstance(confirm, dict) or _manifest_sha(confirm) != digest:
+        raise RuntimeError("release manifest changed during download")
+    bundle_path = staging_dir / BUNDLE_NAME
+    manifest_path = staging_dir / "boinc-manifest.json"
+    bundle_path.write_bytes(zip_bytes)
     manifest["sha256"] = digest
+    manifest["workload_sha256"] = digest
+    write_json(manifest_path, manifest)
     project = read_project_from_zip(bundle_path)
+    _validate_project(project)
     return {
         "bundle_path": bundle_path,
         "manifest": manifest,
         "sha256": digest,
         "project": project,
     }
+
+
+def install_packed_bundle(packed: dict[str, Any], dest_dir: Path) -> dict[str, Any]:
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    src_bundle = Path(packed["bundle_path"])
+    src_manifest = src_bundle.parent / "boinc-manifest.json"
+    dest_bundle = dest_dir / BUNDLE_NAME
+    dest_manifest = dest_dir / "boinc-manifest.json"
+    tmp_bundle = dest_dir / f".{BUNDLE_NAME}.tmp"
+    tmp_manifest = dest_dir / ".boinc-manifest.json.tmp"
+    tmp_bundle.write_bytes(src_bundle.read_bytes())
+    tmp_manifest.write_text(src_manifest.read_text(encoding="utf-8"), encoding="utf-8")
+    tmp_bundle.replace(dest_bundle)
+    tmp_manifest.replace(dest_manifest)
+    digest = packed["sha256"]
+    (dest_dir / f"{BUNDLE_NAME}.sha256").write_text(digest + "\n", encoding="utf-8")
+    cached = _cached_bundle(dest_dir)
+    if cached is None:
+        raise RuntimeError("installed workload bundle failed validation")
+    return cached
+
+
+def _download_release_bundle(out_dir: Path) -> dict[str, Any]:
+    staging = out_dir / STAGING_DIRNAME
+    packed = fetch_release_bundle(staging)
+    return install_packed_bundle(packed, out_dir)
 
 
 def _cached_bundle(out_dir: Path) -> dict[str, Any] | None:
@@ -122,11 +202,13 @@ def _cached_bundle(out_dir: Path) -> dict[str, Any] | None:
         if expected and expected != digest:
             return None
         manifest["sha256"] = digest
+        project = read_project_from_zip(bundle_path)
+        _validate_project(project)
         return {
             "bundle_path": bundle_path,
             "manifest": manifest,
             "sha256": digest,
-            "project": read_project_from_zip(bundle_path),
+            "project": project,
         }
     except (OSError, json.JSONDecodeError, RuntimeError, zipfile.BadZipFile):
         return None

@@ -22,10 +22,17 @@ DEFAULT_CHUNK_SIZE = 256
 
 
 class CatalogPlanner:
-    def __init__(self, data_dir: Path, project: dict[str, Any], store: Any):
+    def __init__(
+        self,
+        data_dir: Path,
+        project: dict[str, Any],
+        store: Any,
+        bundle_sha256: str = "",
+    ):
         self.data_dir = data_dir
         self.project = project
         self.store = store
+        self.bundle_sha256 = bundle_sha256
         self.offline = os.environ.get("PBD_OFFLINE") == "1"
         self.chunk_size = max(1, int(os.environ.get("PBD_MATERIALIZE_CHUNK") or DEFAULT_CHUNK_SIZE))
         self._lock = threading.Lock()
@@ -51,11 +58,16 @@ class CatalogPlanner:
         spec = (catalog.get("tiers") or {}).get(str(tier)) or {}
         return spec if isinstance(spec, dict) else {}
 
+    def _cache_root(self) -> Path:
+        if self.bundle_sha256:
+            return self.data_dir / "catalog-tiers" / self.bundle_sha256
+        return self.data_dir / "catalog-tiers"
+
     def _tier_cache(self, cause_id: str, tier: int) -> Path:
-        return self.data_dir / "catalog-tiers" / f"{cause_id}-t{tier}.json"
+        return self._cache_root() / f"{cause_id}-t{tier}.json"
 
     def _base_cache(self, cause_id: str, tier: int) -> Path:
-        return self.data_dir / "catalog-tiers" / f"{cause_id}-t{tier}-base.json"
+        return self._cache_root() / f"{cause_id}-t{tier}-base.json"
 
     def _init_counts(self) -> None:
         for cause_id in self._cause_ids():
@@ -299,3 +311,19 @@ class CatalogPlanner:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2)
+            self._thread = None
+
+    def reload_project(self, project: dict[str, Any], bundle_sha256: str) -> None:
+        self.close()
+        self.project = project
+        self.bundle_sha256 = bundle_sha256
+        self.tier_counts = {}
+        self.materialized_count = {}
+        self.expanding = False
+        self.ready = self.offline
+        self.error = None
+        self._stop = threading.Event()
+        self._thread = None
+        self._init_counts()
+        self._recover_progress()
+        self.seed_startup()

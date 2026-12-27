@@ -193,6 +193,10 @@ fn fetch_and_install_bundle(
     if digest != expected {
         return Err(anyhow!("BOINC workload bundle SHA-256 mismatch"));
     }
+    let confirm: Value = serde_json::from_slice(&fetch_buffer(manifest_url)?)?;
+    if manifest_sha256(&confirm) != Some(digest.as_str()) {
+        return Err(anyhow!("BOINC manifest changed during bundle download"));
+    }
     fs::create_dir_all(data_dir.join("boinc-cache"))?;
     fs::write(data_dir.join("boinc-cache").join(bundle_name), &zip)?;
     let _ = fs::remove_dir_all(project_dir);
