@@ -359,6 +359,16 @@ impl Inner {
         let Ok(stats) = client.stats() else {
             return;
         };
+        let stats_sha = stats
+            .get("bundle_sha256")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if !stats_sha.is_empty()
+            && !self.bundle_sha256.is_empty()
+            && stats_sha != self.bundle_sha256
+        {
+            return;
+        }
         if let Some(generation) = stats.get("bundle_generation").and_then(|v| v.as_u64()) {
             if self.bundle_generation != 0 && generation != self.bundle_generation {
                 self.bundle_generation = generation;
@@ -367,10 +377,8 @@ impl Inner {
                 self.bundle_generation = generation;
             }
         }
-        if let Some(sha) = stats.get("bundle_sha256").and_then(|v| v.as_str()) {
-            if !sha.is_empty() && self.bundle_sha256.is_empty() {
-                self.bundle_sha256 = sha.to_string();
-            }
+        if !stats_sha.is_empty() && self.bundle_sha256.is_empty() {
+            self.bundle_sha256 = stats_sha.to_string();
         }
     }
 

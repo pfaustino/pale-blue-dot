@@ -35,7 +35,7 @@ class CatalogPlanner:
         self.bundle_sha256 = bundle_sha256
         self.offline = os.environ.get("PBD_OFFLINE") == "1"
         self.chunk_size = max(1, int(os.environ.get("PBD_MATERIALIZE_CHUNK") or DEFAULT_CHUNK_SIZE))
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.tier_counts: dict[str, dict[int, int | None]] = {}
         self.materialized_count: dict[str, dict[int, int]] = {}
         self.expanding = False
@@ -168,7 +168,15 @@ class CatalogPlanner:
             return False
         return self._materialized(cause_id, tier) >= int(size)
 
+    def _assert_store_bundle(self) -> None:
+        store_sha = getattr(self.store, "bundle_sha256", "") or ""
+        if self.bundle_sha256 and store_sha and store_sha != self.bundle_sha256:
+            raise RuntimeError(
+                f"planner bundle {self.bundle_sha256} does not match store bundle {store_sha}"
+            )
+
     def materialize_chunk(self, cause_id: str, tier: int) -> int:
+        self._assert_store_bundle()
         start = self._materialized(cause_id, tier)
         size = self._tier_size(cause_id, tier)
         if start >= size:
@@ -342,14 +350,15 @@ class CatalogPlanner:
 
     def reload_project(self, project: dict[str, Any], bundle_sha256: str) -> None:
         self._retire_counting_thread()
-        self.project = project
-        self.bundle_sha256 = bundle_sha256
-        self.tier_counts = {}
-        self.materialized_count = {}
-        self.expanding = False
-        self.ready = self.offline
-        self.error = None
-        self._stop = threading.Event()
-        self._init_counts()
-        self._recover_progress()
-        self.seed_startup()
+        with self._lock:
+            self.project = project
+            self.bundle_sha256 = bundle_sha256
+            self.tier_counts = {}
+            self.materialized_count = {}
+            self.expanding = False
+            self.ready = self.offline
+            self.error = None
+            self._stop = threading.Event()
+            self._init_counts()
+            self._recover_progress()
+            self.seed_startup()

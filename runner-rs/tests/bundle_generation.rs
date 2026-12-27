@@ -340,7 +340,7 @@ fn runner_computes_reused_unit_id_after_bundle_change() {
                 && unit.get("bundleSha256").and_then(|v| v.as_str()) == Some(sha_b.as_str())
                 && matches!(
                     unit.get("status").and_then(|v| v.as_str()),
-                    Some("awaiting_quorum" | "verified" | "queued" | "assigned")
+                    Some("awaiting_quorum" | "verified")
                 )
         });
         let stalled_assigned = units.iter().any(|unit| {
@@ -431,9 +431,145 @@ fn runner_restart_does_not_credit_old_generation_or_stall_on_assigned() {
             unit.get("bundleSha256").and_then(|v| v.as_str()) == Some(sha_b.as_str())
                 && matches!(
                     unit.get("status").and_then(|v| v.as_str()),
-                    Some("queued" | "assigned" | "awaiting_quorum" | "verified")
+                    Some("awaiting_quorum" | "verified")
                 )
         });
         !credited_legacy && leased_new
+    });
+}
+
+#[test]
+fn runner_same_generation_restart_resubmits_recovered_unit() {
+    let _guard = guard();
+    let coord_dir = common::temp_data();
+    let runner_dir = common::temp_data();
+    let release = Arc::new(Mutex::new(Release {
+        manifest: b"{}".to_vec(),
+        bundle: Vec::new(),
+    }));
+    let release_base = spawn_release(release.clone());
+    let port = free_port();
+    let base = format!("http://127.0.0.1:{port}");
+    let _coord = start_coordinator(coord_dir.path(), port, &release_base);
+    assert!(wait_http(&format!("{base}/health"), Duration::from_secs(20)));
+    let original_zip = coord_dir.path().join("pale-blue-dot-workloads.zip");
+    let (bundle_a, manifest_a, sha_a) =
+        rewrite_bundle(&original_zip, &coord_dir.path().join("rel-a"), "same-a");
+    {
+        let mut next = release.lock().unwrap();
+        next.bundle = bundle_a;
+        next.manifest = manifest_a;
+    }
+    wait_sha(&base, &sha_a, Duration::from_secs(20));
+    configure_runner(runner_dir.path(), &base, "device-a");
+    {
+        let runner = Coordinator::new(runner_dir.path().to_path_buf()).unwrap();
+        tick_until(&runner, Duration::from_secs(40), |status| {
+            status["units"]
+                .as_array()
+                .map(|units| {
+                    units.iter().any(|unit| {
+                        unit.get("status").and_then(|v| v.as_str()) == Some("awaiting_quorum")
+                    })
+                })
+                .unwrap_or(false)
+        });
+    }
+    let mut state = read_state(runner_dir.path());
+    if let Some(units) = state.get_mut("units").and_then(|v| v.as_array_mut()) {
+        for unit in units {
+            if unit.get("status").and_then(|v| v.as_str()) == Some("awaiting_quorum") {
+                unit["status"] = json!("assigned");
+            }
+        }
+    }
+    fs::write(
+        runner_dir.path().join("state.json"),
+        serde_json::to_string_pretty(&state).unwrap(),
+    )
+    .unwrap();
+    let runner = Coordinator::new(runner_dir.path().to_path_buf()).unwrap();
+    tick_until(&runner, Duration::from_secs(40), |status| {
+        status["units"]
+            .as_array()
+            .map(|units| {
+                units.iter().any(|unit| {
+                    unit.get("bundleSha256").and_then(|v| v.as_str()) == Some(sha_a.as_str())
+                        && matches!(
+                            unit.get("status").and_then(|v| v.as_str()),
+                            Some("awaiting_quorum" | "verified")
+                        )
+                })
+            })
+            .unwrap_or(false)
+    });
+}
+
+#[test]
+fn runner_treats_a_b_a_as_a_new_generation() {
+    let _guard = guard();
+    let coord_dir = common::temp_data();
+    let runner_dir = common::temp_data();
+    let release = Arc::new(Mutex::new(Release {
+        manifest: b"{}".to_vec(),
+        bundle: Vec::new(),
+    }));
+    let release_base = spawn_release(release.clone());
+    let port = free_port();
+    let base = format!("http://127.0.0.1:{port}");
+    let _coord = start_coordinator(coord_dir.path(), port, &release_base);
+    assert!(wait_http(&format!("{base}/health"), Duration::from_secs(20)));
+    let original_zip = coord_dir.path().join("pale-blue-dot-workloads.zip");
+    let (bundle_a, manifest_a, sha_a) =
+        rewrite_bundle(&original_zip, &coord_dir.path().join("rel-a"), "aba-a");
+    {
+        let mut next = release.lock().unwrap();
+        next.bundle = bundle_a.clone();
+        next.manifest = manifest_a.clone();
+    }
+    wait_sha(&base, &sha_a, Duration::from_secs(20));
+    let generation_a = stats(&base)["bundle_generation"].as_u64().unwrap();
+    configure_runner(runner_dir.path(), &base, "device-a");
+    let runner = Coordinator::new(runner_dir.path().to_path_buf()).unwrap();
+    tick_until(&runner, Duration::from_secs(40), |status| {
+        status["units"]
+            .as_array()
+            .map(|units| {
+                units.iter().any(|unit| {
+                    unit.get("status").and_then(|v| v.as_str()) == Some("awaiting_quorum")
+                })
+            })
+            .unwrap_or(false)
+    });
+    let (bundle_b, manifest_b, sha_b) =
+        rewrite_bundle(&original_zip, &coord_dir.path().join("rel-b"), "aba-b");
+    {
+        let mut next = release.lock().unwrap();
+        next.bundle = bundle_b;
+        next.manifest = manifest_b;
+    }
+    wait_sha(&base, &sha_b, Duration::from_secs(20));
+    {
+        let mut next = release.lock().unwrap();
+        next.bundle = bundle_a;
+        next.manifest = manifest_a;
+    }
+    wait_sha(&base, &sha_a, Duration::from_secs(20));
+    let generation_back = stats(&base)["bundle_generation"].as_u64().unwrap();
+    assert!(generation_back > generation_a);
+    tick_until(&runner, Duration::from_secs(40), |status| {
+        status["units"]
+            .as_array()
+            .map(|units| {
+                units.iter().any(|unit| {
+                    unit.get("bundleSha256").and_then(|v| v.as_str()) == Some(sha_a.as_str())
+                        && unit.get("bundleGeneration").and_then(|v| v.as_u64()) == Some(generation_back)
+                        && matches!(
+                            unit.get("status").and_then(|v| v.as_str()),
+                            Some("awaiting_quorum" | "verified")
+                        )
+                })
+            })
+            .unwrap_or(false)
     });
 }

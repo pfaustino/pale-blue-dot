@@ -1183,6 +1183,89 @@ class ReviewFixTests(unittest.TestCase):
         )
         self.assertEqual(status, 200, lease)
         self.assertNotEqual(new_sha, self.original_sha)
+        self.assertFalse((self.data_dir / ".coordinator.sqlite.refresh-backup").exists())
+
+    def test_lease_waits_for_atomic_bundle_switch(self) -> None:
+        self.app.release_manifest_url = f"{self.release_base}/boinc-manifest.json"
+        self.app.release_bundle_url = f"{self.release_base}/pale-blue-dot-workloads.zip"
+        _bundle, _manifest, new_sha = self.publish_bytes("race-slice")
+        started = threading.Event()
+        release = threading.Event()
+        original = self.app.planner.reload_project
+
+        def slow_reload(project, bundle_sha256):
+            started.set()
+            release.wait(3)
+            return original(project, bundle_sha256)
+
+        self.app.planner.reload_project = slow_reload  # type: ignore[method-assign]
+        self.register("dev-a", "lung-cancer")
+        refresh_result: dict = {}
+
+        def run_refresh() -> None:
+            refresh_result.update(self.app.refresh_bundle())
+
+        worker = threading.Thread(target=run_refresh)
+        worker.start()
+        self.assertTrue(started.wait(3))
+        lease_holder: dict = {}
+
+        def run_lease() -> None:
+            status, current = self.client.request("GET", "/api/boinc/stats")
+            lease_holder["stats_status"] = status
+            lease_holder["stats"] = current
+            status, payload = self.client.request(
+                "POST",
+                "/api/boinc/lease",
+                {
+                    "device_id": "dev-a",
+                    "causeId": "lung-cancer",
+                    "bundle_sha256": current.get("bundle_sha256"),
+                    "bundle_generation": current.get("bundle_generation"),
+                },
+            )
+            lease_holder["status"] = status
+            lease_holder["payload"] = payload
+
+        lease_thread = threading.Thread(target=run_lease)
+        lease_thread.start()
+        time.sleep(0.3)
+        self.assertTrue(lease_thread.is_alive())
+        release.set()
+        worker.join(5)
+        lease_thread.join(5)
+        self.app.planner.reload_project = original  # type: ignore[method-assign]
+        self.assertTrue(refresh_result.get("changed"), refresh_result)
+        self.assertEqual(lease_holder.get("status"), 200, lease_holder)
+        payload = lease_holder["payload"]
+        self.assertEqual(payload["bundle_sha256"], new_sha)
+        self.assertEqual(payload["payload"]["slice"]["id"], "race-slice")
+        status, manifest = self.client.request("GET", "/boinc-manifest.json")
+        self.assertEqual(status, 200)
+        self.assertEqual(manifest["sha256"], new_sha)
+        self.assertEqual(manifest["bundle_generation"], self.app.store.generation)
+
+    def test_failed_backup_does_not_restore_stale_sqlite(self) -> None:
+        self.app.release_manifest_url = f"{self.release_base}/boinc-manifest.json"
+        self.app.release_bundle_url = f"{self.release_base}/pale-blue-dot-workloads.zip"
+        self.register("dev-keep", "lung-cancer")
+        stale = self.data_dir / ".coordinator.sqlite.refresh-backup"
+        stale.write_bytes(b"not-a-database")
+        _bundle, _manifest, new_sha = self.publish_bytes("backup-slice")
+
+        def boom(dest):
+            raise RuntimeError("backup failed")
+
+        self.app.store.backup_sqlite = boom  # type: ignore[method-assign]
+        result = self.app.refresh_bundle()
+        self.assertFalse(result["changed"], result)
+        self.assertEqual(self.app.zip_sha256, self.original_sha)
+        self.assertNotEqual(new_sha, self.original_sha)
+        row = self.app.store._conn.execute(
+            "SELECT device_id FROM volunteers WHERE device_id = ?", ("dev-keep",)
+        ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertFalse(stale.exists())
 
 
 if __name__ == "__main__":
