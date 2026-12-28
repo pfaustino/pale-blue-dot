@@ -148,12 +148,56 @@ function buildProject() {
   };
 }
 
+const COMPUTE_REVISION = {
+  "lung-cancer": 1,
+  parkinsons: 1,
+  alzheimers: 1,
+  epilepsy: 1,
+  "climate-oceans": 1,
+  "antimicrobial-resistance": 1,
+  "clean-energy": 1,
+};
+
+const CAUSE_COMPUTE_FILES = {
+  "lung-cancer": ["shaders/lung-cancer-docking.wgsl", "workloads/lung-cancer.js"],
+  parkinsons: ["shaders/parkinsons-gait.wgsl", "workloads/parkinsons.js"],
+  alzheimers: ["shaders/alzheimers-spectral.wgsl", "workloads/alzheimers.js"],
+  epilepsy: ["shaders/epilepsy-line-length.wgsl", "lib/line-length.js"],
+  "climate-oceans": ["shaders/climate-oceans.wgsl", "workloads/climate-oceans.js"],
+  "antimicrobial-resistance": ["shaders/amr-kmer.wgsl", "workloads/antimicrobial-resistance.js"],
+  "clean-energy": ["shaders/clean-energy-battery.wgsl", "workloads/clean-energy.js"],
+};
+
+function normalizeNewlines(buf) {
+  return Buffer.from(buf.toString("utf8").replace(/\r\n/g, "\n"));
+}
+
+function computeFingerprints(files, project) {
+  const byName = Object.fromEntries(files.map((file) => [file.name, file.data]));
+  const out = {};
+  for (const cause of project.causes || []) {
+    const hash = crypto.createHash("sha256");
+    hash.update(String(cause.id));
+    hash.update("\n");
+    hash.update(String(COMPUTE_REVISION[cause.id] || 1));
+    for (const name of CAUSE_COMPUTE_FILES[cause.id] || []) {
+      hash.update("\n");
+      hash.update(name);
+      hash.update("\n");
+      hash.update(normalizeNewlines(byName[name] || Buffer.alloc(0)));
+    }
+    out[cause.id] = hash.digest("hex");
+  }
+  return out;
+}
+
 function pack(outDir) {
   const project = buildProject();
   const files = [];
   collectFiles(path.join(ROOT, "workloads"), "workloads", files);
   collectFiles(path.join(ROOT, "lib"), "lib", files);
   collectFiles(path.join(ROOT, "shaders"), "shaders", files);
+  project.computeFingerprints = computeFingerprints(files, project);
   files.push({ name: "project.json", data: Buffer.from(JSON.stringify(project)) });
   const zip = zipStore(files);
   fs.mkdirSync(outDir, { recursive: true });

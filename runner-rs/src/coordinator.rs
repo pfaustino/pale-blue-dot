@@ -57,7 +57,6 @@ struct Inner {
     coordinator_stats: Option<Value>,
     quorum_cursor: usize,
     consecutive_download_failures: u32,
-    source_blocked: bool,
 }
 
 impl Coordinator {
@@ -96,7 +95,6 @@ impl Coordinator {
             coordinator_stats: None,
             quorum_cursor: 0,
             consecutive_download_failures: 0,
-            source_blocked: false,
         };
         inner.load_state();
         inner.remember_configured_coordinator();
@@ -309,8 +307,8 @@ impl Coordinator {
         if inner.paused {
             return Ok(());
         }
-        if inner.source_blocked {
-            inner.coordinator_status = "Dataset download failed repeatedly. This device stopped leasing new units so a broken source cannot burn through the tier.".into();
+        if inner.download_retry_waiting() {
+            inner.coordinator_status = inner.download_retry_message();
             return Ok(());
         }
         if inner.remote.is_some() {
@@ -740,7 +738,7 @@ impl Inner {
         if !self.coordinator_connected {
             return Ok(());
         }
-        if self.source_blocked {
+        if self.download_retry_pending() {
             return Ok(());
         }
         if self.units.iter().any(|u| {
@@ -1064,12 +1062,33 @@ impl Inner {
     }
 
     fn current_coordinator_tier(&self, cause: &str) -> u32 {
-        self.dashboard_units()
+        if let Some(tier) = self
+            .dashboard_units()
             .iter()
             .rev()
             .find(|unit| unit.get("researchCause").and_then(|v| v.as_str()) == Some(cause))
             .and_then(|unit| unit_tier(unit))
-            .unwrap_or(1)
+        {
+            return tier;
+        }
+        self.inferred_tier_from_progress(cause)
+    }
+
+    fn inferred_tier_from_progress(&self, cause: &str) -> u32 {
+        let verified = self.dashboard_verified_count(cause);
+        let mut completed = 0usize;
+        let max = max_tier(cause);
+        for tier in 1..=max {
+            let size = known_tier_size(cause, tier);
+            if size == 0 {
+                return tier;
+            }
+            if verified < completed + size {
+                return tier;
+            }
+            completed += size;
+        }
+        max
     }
 
     fn current_tier_size(&self, cause: &str, tier: u32) -> usize {
@@ -1545,6 +1564,7 @@ impl Inner {
         if let Some(i) = self.units.iter().position(|u| {
             self.coordinator_schedules(u)
                 && u.get("status").and_then(|v| v.as_str()) == Some("queued")
+                && !unit_retry_waiting(u)
         }) {
             return Some((i, "compute".into()));
         }
@@ -1664,7 +1684,8 @@ impl Inner {
                 });
                 if role == "compute" {
                     self.consecutive_download_failures = 0;
-                    self.source_blocked = false;
+                    self.units[index]["downloadFailures"] = json!(0);
+                    self.units[index]["retryAfterMs"] = Value::Null;
                     self.units[index]["compute"] = record;
                     self.units[index]["sha256"] = json!(digest);
                     if let Some(client) = self.remote.clone() {
@@ -1832,19 +1853,68 @@ impl Inner {
             .and_then(|v| v.as_str())
             .unwrap_or("unit")
             .to_string();
+        let failures = self.units[index]
+            .get("downloadFailures")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .saturating_add(1);
+        let delay = download_retry_delay_ms(failures as u32);
+        let retry_after = now_ms().saturating_add(delay);
         self.units[index]["status"] = json!("queued");
         self.units[index]["downloadError"] = json!(error);
+        self.units[index]["downloadFailures"] = json!(failures);
+        self.units[index]["retryAfterMs"] = json!(retry_after);
         self.ledger.append(
             "unit_download_failed",
-            json!({"unitId": unit_id, "error": error, "consecutive": self.consecutive_download_failures}),
+            json!({
+                "unitId": unit_id,
+                "error": error,
+                "consecutive": self.consecutive_download_failures,
+                "retryAfterMs": retry_after,
+                "retryDelayMs": delay
+            }),
         )?;
-        self.push_log(&format!("{unit_id} download failed; requeued: {error}"));
-        if self.consecutive_download_failures >= 3 {
-            self.source_blocked = true;
-            self.coordinator_status = "Dataset download failed repeatedly. This device stopped leasing new units so a broken source cannot burn through the tier.".into();
-            self.push_log("Stopped leasing after repeated dataset download failures");
-        }
+        self.coordinator_status = self.download_retry_message();
+        self.push_log(&format!(
+            "{unit_id} download failed; retrying the same unit in {}s: {error}",
+            delay / 1000
+        ));
         Ok(())
+    }
+
+    fn download_retry_pending(&self) -> bool {
+        self.units.iter().any(|unit| {
+            unit.get("researchCause").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
+                && unit.get("retryAfterMs").and_then(|v| v.as_u64()).is_some()
+                && unit.get("status").and_then(|v| v.as_str()) == Some("queued")
+        })
+    }
+
+    fn download_retry_waiting(&self) -> bool {
+        self.units.iter().any(|unit| {
+            unit.get("researchCause").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
+                && unit.get("status").and_then(|v| v.as_str()) == Some("queued")
+                && unit_retry_waiting(unit)
+        })
+    }
+
+    fn download_retry_message(&self) -> String {
+        let waiting = self.units.iter().find(|unit| {
+            unit.get("researchCause").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
+                && unit.get("status").and_then(|v| v.as_str()) == Some("queued")
+                && unit.get("retryAfterMs").and_then(|v| v.as_u64()).is_some()
+        });
+        let delay_s = waiting
+            .and_then(|unit| unit.get("retryAfterMs").and_then(|v| v.as_u64()))
+            .map(|when| when.saturating_sub(now_ms()).div_ceil(1000))
+            .unwrap_or(0);
+        if self.consecutive_download_failures >= 3 {
+            format!(
+                "Dataset downloads are failing. This device will retry the same unit in {delay_s}s and will not lease a new unit until a download succeeds."
+            )
+        } else {
+            format!("Dataset downloads are failing. This device will retry automatically in {delay_s}s.")
+        }
     }
 
     fn last_quarantine_error(&self, unit_id: &str) -> Option<(String, String)> {
@@ -1928,7 +1998,6 @@ impl Inner {
         }
         self.units = keep;
         if changed {
-            self.source_blocked = false;
             self.consecutive_download_failures = 0;
             self.save()?;
         }
@@ -2038,6 +2107,12 @@ impl Inner {
             "coordinatorConnected": self.coordinator_connected,
             "coordinatorStatus": self.coordinator_status,
             "verificationStatus": self.verification_status,
+            "downloadRetry": {
+                "active": self.download_retry_pending(),
+                "waiting": self.download_retry_waiting(),
+                "message": if self.download_retry_pending() { self.download_retry_message() } else { String::new() },
+                "consecutiveFailures": self.consecutive_download_failures,
+            },
             "deviceId": self.remote.as_ref().map(|c| c.identity.device_id.clone()),
             "contributorId": self.remote.as_ref().map(|c| c.identity.contributor_id.clone()),
             "defaultShader": project::current_project().map(|p| p.default_shader),
@@ -2244,19 +2319,50 @@ fn verified_slice_count(slices: &[Value], units: &[&Value], cause: &str) -> usiz
 
 pub fn is_download_failure(error: &str) -> bool {
     let lower = error.to_ascii_lowercase();
-    lower.contains("http 404")
-        || lower.contains("http 403")
-        || lower.contains("http 401")
-        || lower.contains("http 429")
-        || lower.contains("http 5")
+    let http_fetch = lower.contains("http ")
+        && lower.contains(" for http")
+        && ["404", "403", "401", "429", "500", "502", "503", "504"]
+            .iter()
+            .any(|code| lower.contains(&format!("http {code}")));
+    http_fetch
         || lower.contains("failed to fetch")
         || lower.contains("dataset url missing")
         || lower.contains("error sending request")
-        || lower.contains("timed out")
-        || lower.contains("connection")
         || lower.contains("missing a download url")
-        || (lower.contains("physionet.org/files/chbmit") && (lower.contains("ds00") || lower.contains("nm00") || lower.contains("siena")))
-        || lower.contains("sha-256 mismatch for")
+        || (lower.contains("physionet.org/files/chbmit")
+            && (lower.contains("ds00") || lower.contains("nm00") || lower.contains("siena")))
+}
+
+fn download_retry_delay_ms(failures: u32) -> u64 {
+    if let Ok(raw) = std::env::var("PBD_DOWNLOAD_RETRY_MS") {
+        if let Ok(value) = raw.parse::<u64>() {
+            return value;
+        }
+    }
+    match failures {
+        0 | 1 => 5_000,
+        2 => 15_000,
+        3 => 30_000,
+        _ => 60_000,
+    }
+}
+
+fn unit_retry_waiting(unit: &Value) -> bool {
+    unit.get("retryAfterMs")
+        .and_then(|v| v.as_u64())
+        .map(|when| when > now_ms())
+        .unwrap_or(false)
+}
+
+fn known_tier_size(cause: &str, tier: u32) -> usize {
+    if tier <= 1 {
+        return slices_for(cause).len();
+    }
+    let packed = expansion_slices(cause, tier, "");
+    if !packed.is_empty() {
+        return packed.len();
+    }
+    0
 }
 
 fn display_status(status: &str) -> &'static str {

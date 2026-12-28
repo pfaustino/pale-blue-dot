@@ -46,6 +46,9 @@ class Store:
         self.catalog_error = None
         self._carried_verified: dict[tuple[str, str], str] = {}
         self._load_carried_verified()
+        self._previous_fingerprints: dict[str, str] = {}
+        self._next_fingerprints: dict[str, str] = {}
+        self._load_fingerprints()
         if units:
             self._seed_if_empty(units)
 
@@ -134,6 +137,7 @@ class Store:
             except ValueError:
                 self.generation = 0
             self._load_carried_verified()
+            self._load_fingerprints()
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -278,6 +282,34 @@ class Store:
             """
         ).fetchall()
         return {str(row["bundle_sha256"] or "") for row in rows}
+
+    def set_fingerprint_context(self, previous: dict[str, str] | None, next_fps: dict[str, str] | None) -> None:
+        self._previous_fingerprints = dict(previous or {})
+        self._next_fingerprints = dict(next_fps or {})
+
+    def save_compute_fingerprints(self, fingerprints: dict[str, str]) -> None:
+        with self._lock:
+            self._meta_set("compute_fingerprints", json.dumps(fingerprints, sort_keys=True))
+            self._next_fingerprints = dict(fingerprints)
+            self._conn.commit()
+
+    def _load_fingerprints(self) -> None:
+        raw = self._meta_get("compute_fingerprints")
+        if not raw:
+            return
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+        if isinstance(payload, dict):
+            self._next_fingerprints = {str(k): str(v) for k, v in payload.items() if v}
+            if not self._previous_fingerprints:
+                self._previous_fingerprints = dict(self._next_fingerprints)
+
+    def _computation_unchanged(self, cause_id: str) -> bool:
+        previous = self._previous_fingerprints.get(cause_id) or ""
+        current = self._next_fingerprints.get(cause_id) or ""
+        return bool(previous) and previous == current
 
     def reconcile_bundle(self, loaded_sha256: str, previous_disk_sha256: str = "") -> dict[str, Any]:
         """Align stored work with the bundle loaded at startup.
@@ -463,15 +495,19 @@ class Store:
             slice_obj = payload.get("slice") if isinstance(payload.get("slice"), dict) else {}
             slice_id = str(payload.get("slice_id") or slice_obj.get("id") or "")
             digest = str(row["verified_sha256"] or "")
-            if slice_id and digest:
-                carried[(str(row["cause_id"]), slice_id)] = digest
+            cause_id = str(row["cause_id"])
+            if slice_id and digest and self._computation_unchanged(cause_id):
+                carried[(cause_id, slice_id)] = digest
         return carried
 
     def _insert_unit(self, unit: dict[str, Any], now: float) -> None:
         payload = unit.get("payload") if isinstance(unit.get("payload"), dict) else {}
         slice_obj = payload.get("slice") if isinstance(payload.get("slice"), dict) else {}
         slice_id = str(payload.get("slice_id") or slice_obj.get("id") or "")
-        carried_sha = self._carried_verified.get((str(unit["cause_id"]), slice_id), "")
+        cause_id = str(unit["cause_id"])
+        carried_sha = ""
+        if self._computation_unchanged(cause_id):
+            carried_sha = self._carried_verified.get((cause_id, slice_id), "")
         status = "verified" if carried_sha else "open"
         self._conn.execute(
             """

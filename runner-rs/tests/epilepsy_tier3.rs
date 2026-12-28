@@ -57,6 +57,9 @@ fn download_failures_are_detected_and_mismatches_are_not() {
     assert!(is_download_failure("dataset URL missing for recording.edf"));
     assert!(!is_download_failure("compute/verify SHA-256 mismatch"));
     assert!(!is_download_failure("result hash mismatch"));
+    assert!(!is_download_failure("GPU kernel timed out"));
+    assert!(!is_download_failure("database connection failed"));
+    assert!(!is_download_failure("lease expired"));
 }
 
 #[test]
@@ -162,4 +165,83 @@ fn mission_card_uses_current_tier_catalog_metadata() {
     assert!(status["mission"]["studyTitle"].as_str().unwrap().contains("SeizeIT2"));
     let mission = tier_mission("epilepsy", 3);
     assert_eq!(mission["dataset"], "OpenNeuro ds005873");
+}
+
+#[test]
+fn download_failures_back_off_and_retry_the_same_unit() {
+    let dir = common::temp_data();
+    common::pack_offline_bundle(dir.path());
+    std::env::set_var("PBD_OFFLINE", "1");
+    std::env::set_var("PBD_RESEARCH_CAUSE", "epilepsy");
+    std::env::set_var("PBD_CONTINUOUS", "0");
+    std::env::remove_var("PBD_BOINC_SERVER_URL");
+    let future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        + 60_000;
+    fs::write(
+        dir.path().join("state.json"),
+        serde_json::to_string_pretty(&json!({
+            "units": [{
+                "unitId": "wu-retry",
+                "researchCause": "epilepsy",
+                "status": "queued",
+                "downloadFailures": 3,
+                "retryAfterMs": future,
+                "downloadError": "HTTP 404 Not Found for https://example.test/missing.edf",
+                "slice": {
+                    "id": "chb01/chb01_03.edf",
+                    "file": "chb01/chb01_03.edf",
+                    "caseId": "chb01",
+                    "datasetId": "chbmit",
+                    "tier": 1
+                }
+            }],
+            "researchCause": "epilepsy",
+            "continuous": false
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let coordinator = Coordinator::new(dir.path().to_path_buf()).unwrap();
+    coordinator.tick().unwrap();
+    let status = coordinator.status();
+    let unit = status["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["unitId"] == "wu-retry")
+        .expect("retry unit");
+    assert_eq!(unit["status"], "queued");
+    assert_eq!(status["downloadRetry"]["active"], true);
+    assert_eq!(status["downloadRetry"]["waiting"], true);
+    let message = status["downloadRetry"]["message"].as_str().unwrap_or("");
+    assert!(message.contains("retry"), "{message}");
+    assert!(
+        status["coordinatorStatus"].as_str().unwrap_or("").contains("retry")
+            || message.contains("retry")
+    );
+    drop(coordinator);
+
+    let past = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+        - 1;
+    let mut state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("state.json")).unwrap()).unwrap();
+    state["units"][0]["retryAfterMs"] = json!(past);
+    fs::write(dir.path().join("state.json"), serde_json::to_string_pretty(&state).unwrap()).unwrap();
+    let recovered = Coordinator::new(dir.path().to_path_buf()).unwrap();
+    recovered.tick().unwrap();
+    let status = recovered.status();
+    let unit = status["units"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["unitId"] == "wu-retry")
+        .expect("recovered unit");
+    assert_ne!(unit["status"], "queued", "expired backoff must retry the same unit");
+    assert_eq!(status["downloadRetry"]["waiting"], false);
 }

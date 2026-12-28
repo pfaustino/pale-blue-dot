@@ -25,6 +25,66 @@ CAUSE_IDS = (
     "antimicrobial-resistance",
     "clean-energy",
 )
+COMPUTE_REVISION = {
+    "lung-cancer": 1,
+    "parkinsons": 1,
+    "alzheimers": 1,
+    "epilepsy": 1,
+    "climate-oceans": 1,
+    "antimicrobial-resistance": 1,
+    "clean-energy": 1,
+}
+CAUSE_COMPUTE_FILES = {
+    "lung-cancer": ("shaders/lung-cancer-docking.wgsl", "workloads/lung-cancer.js"),
+    "parkinsons": ("shaders/parkinsons-gait.wgsl", "workloads/parkinsons.js"),
+    "alzheimers": ("shaders/alzheimers-spectral.wgsl", "workloads/alzheimers.js"),
+    "epilepsy": ("shaders/epilepsy-line-length.wgsl", "lib/line-length.js"),
+    "climate-oceans": ("shaders/climate-oceans.wgsl", "workloads/climate-oceans.js"),
+    "antimicrobial-resistance": ("shaders/amr-kmer.wgsl", "workloads/antimicrobial-resistance.js"),
+    "clean-energy": ("shaders/clean-energy-battery.wgsl", "workloads/clean-energy.js"),
+}
+
+
+def _normalize_newlines(data: bytes) -> bytes:
+    return data.replace(b"\r\n", b"\n")
+
+
+def compute_fingerprints_from_zip(bundle_path: Path | str) -> dict[str, str]:
+    """Hash the files that determine each cause's verified result.
+
+    Newlines are normalized so the published live bundle and a freshly packed
+    bundle with the same computation produce the same fingerprint.
+    """
+    path = Path(bundle_path)
+    fingerprints: dict[str, str] = {}
+    with zipfile.ZipFile(path) as archive:
+        names = set(archive.namelist())
+        project = {}
+        if "project.json" in names:
+            try:
+                project = json.loads(archive.read("project.json").decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                project = {}
+        packed = project.get("computeFingerprints") if isinstance(project, dict) else None
+        revisions = project.get("computeRevisions") if isinstance(project, dict) else None
+        for cause_id in CAUSE_IDS:
+            if isinstance(packed, dict) and packed.get(cause_id):
+                fingerprints[cause_id] = str(packed[cause_id])
+                continue
+            digest = hashlib.sha256()
+            digest.update(cause_id.encode("utf-8"))
+            digest.update(b"\n")
+            revision = COMPUTE_REVISION.get(cause_id, 1)
+            if isinstance(revisions, dict) and revisions.get(cause_id):
+                revision = int(revisions[cause_id])
+            digest.update(str(revision).encode("utf-8"))
+            for name in CAUSE_COMPUTE_FILES.get(cause_id, ()):
+                digest.update(b"\n")
+                digest.update(name.encode("utf-8"))
+                digest.update(b"\n")
+                digest.update(_normalize_newlines(archive.read(name) if name in names else b""))
+            fingerprints[cause_id] = digest.hexdigest()
+    return fingerprints
 DEFAULT_RELEASE_MANIFEST_URL = (
     "https://github.com/pfaustino/pale-blue-dot/releases/download/pilot-latest/boinc-manifest.json"
 )
