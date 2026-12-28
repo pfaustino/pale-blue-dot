@@ -1,0 +1,1054 @@
+use crate::canonical::sha256_hex;
+use crate::coordinator::Coordinator;
+use crate::paths::{installed, offline, resolve_data_dir};
+use anyhow::{anyhow, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_MANIFEST_URL: &str =
+    "https://github.com/pfaustino/pale-blue-dot/releases/download/pilot-latest/client-update.json";
+pub const INSTALLER_NAME: &str = "PaleBlueDot-Setup.exe";
+pub const DESKTOP_QUIT_EVENT: &str = "PaleBlueDotDesktopQuit";
+const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
+const DEFAULT_WAIT_SECS: u64 = 2 * 60 * 60;
+const STARTUP_DELAY_MS: u64 = 8_000;
+const CHECK_INTERVAL_MS: u64 = 60 * 60 * 1000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateManifest {
+    #[serde(default = "default_schema")]
+    pub schema: u32,
+    pub version: String,
+    pub commit: String,
+    #[serde(default = "default_installer_name")]
+    pub installer: String,
+    pub url: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+fn default_schema() -> u32 {
+    1
+}
+
+fn default_installer_name() -> String {
+    INSTALLER_NAME.to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LocalIdentity {
+    pub version: String,
+    pub commit: String,
+    #[serde(default)]
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateState {
+    #[serde(default = "default_true")]
+    auto_update: bool,
+    #[serde(default)]
+    applied_sha256: Option<String>,
+    #[serde(default)]
+    applied_commit: Option<String>,
+    #[serde(default)]
+    consecutive_failures: u32,
+    #[serde(default)]
+    backoff_until_ms: u64,
+    #[serde(default)]
+    last_error: Option<String>,
+    #[serde(default)]
+    last_check_at: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for UpdateState {
+    fn default() -> Self {
+        Self {
+            auto_update: true,
+            applied_sha256: None,
+            applied_commit: None,
+            consecutive_failures: 0,
+            backoff_until_ms: 0,
+            last_error: None,
+            last_check_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdatePhase {
+    Idle,
+    Checking,
+    UpToDate,
+    Available,
+    Downloading,
+    WaitingForUnit,
+    Installing,
+    Error,
+    Disabled,
+    Offline,
+    NotInstalled,
+}
+
+impl UpdatePhase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Checking => "checking",
+            Self::UpToDate => "upToDate",
+            Self::Available => "available",
+            Self::Downloading => "downloading",
+            Self::WaitingForUnit => "waitingForUnit",
+            Self::Installing => "installing",
+            Self::Error => "error",
+            Self::Disabled => "disabled",
+            Self::Offline => "offline",
+            Self::NotInstalled => "notInstalled",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Checking => "Checking for updates",
+            Self::UpToDate => "Up to date",
+            Self::Available => "Update available",
+            Self::Downloading => "Downloading",
+            Self::WaitingForUnit => "Waiting for active unit to finish",
+            Self::Installing => "Installing",
+            Self::Error => "Error",
+            Self::Disabled => "Auto-update off",
+            Self::Offline => "Offline",
+            Self::NotInstalled => "Not an installed desktop app",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct UpdateController {
+    inner: Arc<Mutex<UpdateInner>>,
+}
+
+struct UpdateInner {
+    data_dir: PathBuf,
+    coordinator: Coordinator,
+    identity: LocalIdentity,
+    state: UpdateState,
+    phase: UpdatePhase,
+    message: String,
+    remote: Option<UpdateManifest>,
+    cancel_requested: bool,
+    apply_running: bool,
+}
+
+impl UpdateController {
+    pub fn new(data_dir: PathBuf, coordinator: Coordinator) -> Self {
+        let identity = read_local_identity();
+        let state = load_state(&data_dir);
+        let phase = initial_phase(&state);
+        let message = phase.label().to_string();
+        Self {
+            inner: Arc::new(Mutex::new(UpdateInner {
+                data_dir,
+                coordinator,
+                identity,
+                state,
+                phase,
+                message,
+                remote: None,
+                cancel_requested: false,
+                apply_running: false,
+            })),
+        }
+    }
+
+    pub fn from_env(coordinator: Coordinator) -> Self {
+        Self::new(resolve_data_dir(), coordinator)
+    }
+
+    pub fn status(&self) -> Value {
+        let inner = self.inner.lock().unwrap();
+        inner.status_json()
+    }
+
+    pub fn set_auto_update(&self, enabled: bool) -> Value {
+        let mut inner = self.inner.lock().unwrap();
+        inner.state.auto_update = enabled;
+        let _ = save_state(&inner.data_dir, &inner.state);
+        if !enabled && matches!(inner.phase, UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Available) {
+            inner.phase = if auto_update_env_blocked() {
+                blocked_phase()
+            } else {
+                inner.phase
+            };
+        }
+        inner.status_json()
+    }
+
+    pub fn check(&self) -> Value {
+        if let Err(err) = self.check_inner(false) {
+            self.record_failure(&err.to_string());
+        }
+        self.status()
+    }
+
+    pub fn request_apply(&self) -> Value {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.apply_running {
+                return inner.status_json();
+            }
+            if let Some(reason) = apply_block_reason() {
+                inner.phase = blocked_phase();
+                inner.message = reason;
+                return inner.status_json();
+            }
+            inner.cancel_requested = false;
+            inner.apply_running = true;
+        }
+        let controller = self.clone();
+        thread::spawn(move || {
+            if let Err(err) = controller.apply_inner() {
+                controller.record_failure(&err.to_string());
+                controller.coordinator_hold(false);
+            }
+            let mut inner = controller.inner.lock().unwrap();
+            inner.apply_running = false;
+        });
+        self.status()
+    }
+
+    pub fn cancel(&self) -> Value {
+        let mut inner = self.inner.lock().unwrap();
+        inner.cancel_requested = true;
+        if matches!(
+            inner.phase,
+            UpdatePhase::WaitingForUnit | UpdatePhase::Downloading | UpdatePhase::Available
+        ) {
+            inner.coordinator.set_update_hold(false);
+            inner.phase = if inner.remote.is_some() {
+                UpdatePhase::Available
+            } else {
+                UpdatePhase::Idle
+            };
+            inner.message = "Update cancelled. Computing resumed.".into();
+        }
+        inner.status_json()
+    }
+
+    pub fn spawn_background(&self) {
+        let controller = self.clone();
+        thread::spawn(move || controller.run_background());
+    }
+
+    fn run_background(&self) {
+        thread::sleep(Duration::from_millis(startup_delay_ms()));
+        loop {
+            if self.should_auto_apply() {
+                if let Err(err) = self.check_inner(true) {
+                    self.record_failure(&err.to_string());
+                } else {
+                    let available = {
+                        let inner = self.inner.lock().unwrap();
+                        inner.phase == UpdatePhase::Available && !inner.apply_running
+                    };
+                    if available {
+                        {
+                            let mut inner = self.inner.lock().unwrap();
+                            inner.apply_running = true;
+                            inner.cancel_requested = false;
+                        }
+                        if let Err(err) = self.apply_inner() {
+                            self.record_failure(&err.to_string());
+                            self.coordinator_hold(false);
+                        }
+                        self.inner.lock().unwrap().apply_running = false;
+                    }
+                }
+            }
+            thread::sleep(Duration::from_millis(check_interval_ms()));
+        }
+    }
+
+    fn should_auto_apply(&self) -> bool {
+        if auto_update_env_blocked() || !installed() {
+            return false;
+        }
+        let inner = self.inner.lock().unwrap();
+        if !inner.state.auto_update || inner.apply_running {
+            return false;
+        }
+        now_ms() >= inner.state.backoff_until_ms
+    }
+
+    fn check_inner(&self, automatic: bool) -> Result<()> {
+        if offline() {
+            let mut inner = self.inner.lock().unwrap();
+            inner.phase = UpdatePhase::Offline;
+            inner.message = "Offline mode skips update checks.".into();
+            return Ok(());
+        }
+        if automatic && (auto_update_env_blocked() || !installed()) {
+            let mut inner = self.inner.lock().unwrap();
+            inner.phase = blocked_phase();
+            inner.message = apply_block_reason().unwrap_or_else(|| "Auto-update is disabled.".into());
+            return Ok(());
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.phase = UpdatePhase::Checking;
+            inner.message = "Checking for updates.".into();
+        }
+        let manifest = fetch_manifest(&manifest_url())?;
+        let mut inner = self.inner.lock().unwrap();
+        inner.state.last_check_at = Some(chrono::Utc::now().to_rfc3339());
+        inner.remote = Some(manifest.clone());
+        if update_available(&inner.identity, inner.state.applied_sha256.as_deref(), &manifest) {
+            inner.phase = UpdatePhase::Available;
+            inner.message = format!(
+                "Update available: {} ({})",
+                manifest.version,
+                short_commit(&manifest.commit)
+            );
+        } else {
+            inner.state.applied_sha256 = Some(manifest.sha256.clone());
+            inner.state.applied_commit = Some(manifest.commit.clone());
+            inner.phase = UpdatePhase::UpToDate;
+            inner.message = "Up to date.".into();
+            inner.state.consecutive_failures = 0;
+            inner.state.backoff_until_ms = 0;
+            inner.state.last_error = None;
+        }
+        save_state(&inner.data_dir, &inner.state)?;
+        Ok(())
+    }
+
+    fn apply_inner(&self) -> Result<()> {
+        if let Some(reason) = apply_block_reason() {
+            let mut inner = self.inner.lock().unwrap();
+            inner.phase = blocked_phase();
+            inner.message = reason.clone();
+            return Err(anyhow!(reason));
+        }
+        if self.inner.lock().unwrap().remote.is_none()
+            || self.inner.lock().unwrap().phase != UpdatePhase::Available
+        {
+            self.check_inner(false)?;
+        }
+        let manifest = {
+            let inner = self.inner.lock().unwrap();
+            if inner.phase == UpdatePhase::UpToDate {
+                return Ok(());
+            }
+            inner
+                .remote
+                .clone()
+                .ok_or_else(|| anyhow!("no update manifest is available"))?
+        };
+        if self.cancelled() {
+            return Ok(());
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.phase = UpdatePhase::Downloading;
+            inner.message = "Downloading PaleBlueDot-Setup.exe.".into();
+        }
+        let data_dir = self.inner.lock().unwrap().data_dir.clone();
+        let installer_path = download_and_verify(&manifest, &data_dir)?;
+        if self.cancelled() {
+            let _ = fs::remove_file(&installer_path);
+            return Ok(());
+        }
+        self.coordinator_hold(true);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.phase = UpdatePhase::WaitingForUnit;
+            inner.message = "Waiting for the active unit to finish and submit.".into();
+        }
+        if let Err(err) = wait_for_idle(
+            || self.inner.lock().unwrap().coordinator.has_active_unit(),
+            || self.cancelled(),
+            Duration::from_secs(wait_timeout_secs()),
+        ) {
+            self.coordinator_hold(false);
+            if self.cancelled() {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        if self.cancelled() {
+            self.coordinator_hold(false);
+            return Ok(());
+        }
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.phase = UpdatePhase::Installing;
+            inner.message = "Installing the update. Pale Blue Dot will restart.".into();
+        }
+        if dry_run() {
+            let mut inner = self.inner.lock().unwrap();
+            inner.state.applied_sha256 = Some(manifest.sha256.clone());
+            inner.state.applied_commit = Some(manifest.commit.clone());
+            inner.state.consecutive_failures = 0;
+            inner.state.last_error = None;
+            save_state(&inner.data_dir, &inner.state)?;
+            inner.coordinator.set_update_hold(false);
+            inner.phase = UpdatePhase::Installing;
+            inner.message = "Dry-run install ready.".into();
+            return Ok(());
+        }
+        spawn_detached_updater(&installer_path, &manifest)?;
+        signal_desktop_quit();
+        thread::sleep(Duration::from_millis(400));
+        std::process::exit(0);
+    }
+
+    fn cancelled(&self) -> bool {
+        self.inner.lock().unwrap().cancel_requested
+    }
+
+    fn coordinator_hold(&self, hold: bool) {
+        self.inner.lock().unwrap().coordinator.set_update_hold(hold);
+    }
+
+    fn record_failure(&self, error: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.coordinator.set_update_hold(false);
+        inner.state.consecutive_failures = inner.state.consecutive_failures.saturating_add(1);
+        let delay = backoff_delay(inner.state.consecutive_failures);
+        inner.state.backoff_until_ms = now_ms().saturating_add(delay.as_millis() as u64);
+        inner.state.last_error = Some(error.to_string());
+        inner.phase = UpdatePhase::Error;
+        inner.message = format!("Update failed: {error}");
+        let _ = save_state(&inner.data_dir, &inner.state);
+        eprintln!("client update error: {error}");
+    }
+}
+
+impl UpdateInner {
+    fn status_json(&self) -> Value {
+        json!({
+            "phase": self.phase.as_str(),
+            "label": self.phase.label(),
+            "message": self.message,
+            "currentVersion": self.identity.version,
+            "currentCommit": self.identity.commit,
+            "currentSha256": self.state.applied_sha256,
+            "availableVersion": self.remote.as_ref().map(|m| m.version.clone()),
+            "availableCommit": self.remote.as_ref().map(|m| m.commit.clone()),
+            "availableSha256": self.remote.as_ref().map(|m| m.sha256.clone()),
+            "autoUpdate": self.state.auto_update && !auto_update_env_blocked(),
+            "autoUpdateConfigured": self.state.auto_update,
+            "installed": installed(),
+            "offline": offline(),
+            "error": self.state.last_error,
+            "lastCheckAt": self.state.last_check_at,
+            "backoffUntilMs": self.state.backoff_until_ms,
+            "consecutiveFailures": self.state.consecutive_failures,
+        })
+    }
+}
+
+pub fn parse_manifest(bytes: &[u8]) -> Result<UpdateManifest> {
+    let manifest: UpdateManifest = serde_json::from_slice(bytes)?;
+    if manifest.version.trim().is_empty() {
+        return Err(anyhow!("update manifest is missing version"));
+    }
+    if manifest.commit.trim().is_empty() {
+        return Err(anyhow!("update manifest is missing commit"));
+    }
+    if manifest.url.trim().is_empty() {
+        return Err(anyhow!("update manifest is missing url"));
+    }
+    if manifest.sha256.len() != 64 || !manifest.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(anyhow!("update manifest sha256 is invalid"));
+    }
+    if manifest.size == 0 || manifest.size > MAX_INSTALLER_BYTES {
+        return Err(anyhow!("update manifest size is invalid"));
+    }
+    if !is_allowed_update_url(&manifest.url) {
+        return Err(anyhow!("update manifest url is not an allowed HTTPS GitHub release URL"));
+    }
+    Ok(manifest)
+}
+
+pub fn is_allowed_update_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+    let local = host == "127.0.0.1" || host == "localhost";
+    if local {
+        return parsed.scheme() == "http" || parsed.scheme() == "https";
+    }
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    if host == "github.com" {
+        return parsed
+            .path()
+            .to_ascii_lowercase()
+            .starts_with("/pfaustino/pale-blue-dot/releases/");
+    }
+    allowed_github_asset_host(&host)
+}
+
+fn allowed_github_asset_host(host: &str) -> bool {
+    host == "objects.githubusercontent.com"
+        || host == "release-assets.githubusercontent.com"
+        || host.ends_with(".githubusercontent.com")
+}
+
+pub fn verify_sha256(bytes: &[u8], expected: &str) -> Result<()> {
+    let actual = sha256_hex(bytes);
+    if actual.eq_ignore_ascii_case(expected.trim()) {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "SHA-256 mismatch: expected {expected}, got {actual}"
+        ))
+    }
+}
+
+pub fn update_available(
+    local: &LocalIdentity,
+    applied_sha256: Option<&str>,
+    remote: &UpdateManifest,
+) -> bool {
+    if applied_sha256
+        .map(|applied| applied.eq_ignore_ascii_case(&remote.sha256))
+        .unwrap_or(false)
+        && (commits_match(&local.commit, &remote.commit) || !local_commit_known(&local.commit))
+    {
+        return false;
+    }
+    if local_commit_known(&local.commit) && local_commit_known(&remote.commit) {
+        if !commits_match(&local.commit, &remote.commit) {
+            return true;
+        }
+        // Same commit: a rebuilt installer is newer only when we already recorded a different SHA.
+        return applied_sha256
+            .map(|applied| !applied.eq_ignore_ascii_case(&remote.sha256))
+            .unwrap_or(false);
+    }
+    applied_sha256
+        .map(|applied| !applied.eq_ignore_ascii_case(&remote.sha256))
+        .unwrap_or(true)
+}
+
+pub fn backoff_delay(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(6);
+    let secs = 60u64.saturating_mul(1u64 << shift).min(60 * 60);
+    Duration::from_secs(secs.max(60))
+}
+
+pub fn wait_for_idle<F, C>(mut is_busy: F, mut cancelled: C, timeout: Duration) -> Result<()>
+where
+    F: FnMut() -> bool,
+    C: FnMut() -> bool,
+{
+    let started = SystemTime::now();
+    loop {
+        if cancelled() {
+            return Err(anyhow!("update cancelled"));
+        }
+        if !is_busy() {
+            return Ok(());
+        }
+        if started.elapsed().unwrap_or(timeout) >= timeout {
+            return Err(anyhow!(
+                "timed out waiting for the active unit to finish before updating"
+            ));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+pub fn auto_update_allowed() -> bool {
+    installed() && !offline() && !no_auto_update_env()
+}
+
+pub fn apply_block_reason() -> Option<String> {
+    if !installed() {
+        Some("Updates apply only to the installed desktop app.".into())
+    } else if offline() {
+        Some("Offline mode skips client updates.".into())
+    } else {
+        None
+    }
+}
+
+fn auto_update_env_blocked() -> bool {
+    !installed() || offline() || no_auto_update_env()
+}
+
+fn blocked_phase() -> UpdatePhase {
+    if !installed() {
+        UpdatePhase::NotInstalled
+    } else if offline() {
+        UpdatePhase::Offline
+    } else {
+        UpdatePhase::Disabled
+    }
+}
+
+fn initial_phase(state: &UpdateState) -> UpdatePhase {
+    if !installed() {
+        UpdatePhase::NotInstalled
+    } else if offline() {
+        UpdatePhase::Offline
+    } else if !state.auto_update || no_auto_update_env() {
+        UpdatePhase::Disabled
+    } else {
+        UpdatePhase::Idle
+    }
+}
+
+fn no_auto_update_env() -> bool {
+    env_flag("PBD_NO_AUTO_UPDATE")
+}
+
+fn env_flag(name: &str) -> bool {
+    std::env::var(name).ok().as_deref() == Some("1")
+}
+
+fn dry_run() -> bool {
+    env_flag("PBD_UPDATE_DRY_RUN")
+}
+
+fn manifest_url() -> String {
+    std::env::var("PBD_UPDATE_MANIFEST_URL").unwrap_or_else(|_| DEFAULT_MANIFEST_URL.to_string())
+}
+
+fn startup_delay_ms() -> u64 {
+    std::env::var("PBD_UPDATE_STARTUP_DELAY_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(STARTUP_DELAY_MS)
+}
+
+fn check_interval_ms() -> u64 {
+    std::env::var("PBD_UPDATE_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(CHECK_INTERVAL_MS)
+}
+
+fn wait_timeout_secs() -> u64 {
+    std::env::var("PBD_UPDATE_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_WAIT_SECS)
+}
+
+pub fn fetch_manifest(url: &str) -> Result<UpdateManifest> {
+    if !is_allowed_update_url(url) {
+        return Err(anyhow!("refusing to fetch update manifest from {url}"));
+    }
+    let (bytes, final_url) = http_get(url)?;
+    if !is_allowed_update_url(&final_url) {
+        return Err(anyhow!(
+            "update manifest redirected to a disallowed URL: {final_url}"
+        ));
+    }
+    parse_manifest(&bytes)
+}
+
+pub fn download_and_verify(manifest: &UpdateManifest, data_dir: &Path) -> Result<PathBuf> {
+    if !is_allowed_update_url(&manifest.url) {
+        return Err(anyhow!(
+            "refusing to download installer from {}",
+            manifest.url
+        ));
+    }
+    let (bytes, final_url) = http_get(&manifest.url)?;
+    if !is_allowed_update_url(&final_url) {
+        return Err(anyhow!(
+            "installer download redirected to a disallowed URL: {final_url}"
+        ));
+    }
+    if bytes.len() as u64 != manifest.size {
+        return Err(anyhow!(
+            "installer size mismatch: expected {}, got {}",
+            manifest.size,
+            bytes.len()
+        ));
+    }
+    verify_sha256(&bytes, &manifest.sha256)?;
+    let dir = data_dir.join("updates");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(INSTALLER_NAME);
+    fs::write(&path, &bytes)?;
+    verify_sha256(&fs::read(&path)?, &manifest.sha256)?;
+    Ok(path)
+}
+
+fn http_get(url: &str) -> Result<(Vec<u8>, String)> {
+    let client = reqwest::blocking::Client::builder()
+        .user_agent("PaleBlueDotRunner/0.1")
+        .timeout(Duration::from_secs(120))
+        .redirect(reqwest::redirect::Policy::limited(8))
+        .build()?;
+    let response = client.get(url).send()?;
+    let final_url = response.url().to_string();
+    if !response.status().is_success() {
+        return Err(anyhow!("HTTP {} for {url}", response.status()));
+    }
+    let bytes = response.bytes()?.to_vec();
+    if bytes.len() as u64 > MAX_INSTALLER_BYTES {
+        return Err(anyhow!("download exceeded the maximum installer size"));
+    }
+    Ok((bytes, final_url))
+}
+
+pub fn read_local_identity() -> LocalIdentity {
+    if let Ok(commit) = std::env::var("PBD_CLIENT_COMMIT") {
+        if !commit.trim().is_empty() {
+            return LocalIdentity {
+                version: env!("CARGO_PKG_VERSION").into(),
+                commit,
+                sha256: std::env::var("PBD_CLIENT_SHA256").ok(),
+            };
+        }
+    }
+    if let Some(identity) = read_identity_file() {
+        return identity;
+    }
+    LocalIdentity {
+        version: env!("CARGO_PKG_VERSION").into(),
+        commit: option_env!("PBD_GIT_SHA").unwrap_or("unknown").to_string(),
+        sha256: None,
+    }
+}
+
+fn read_identity_file() -> Option<LocalIdentity> {
+    for dir in identity_dirs() {
+        let path = dir.join("client-identity.json");
+        if let Ok(text) = fs::read_to_string(path) {
+            if let Ok(identity) = serde_json::from_str::<LocalIdentity>(&text) {
+                if !identity.commit.trim().is_empty() {
+                    return Some(identity);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn identity_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(dir) = std::env::var("PBD_INSTALL_DIR") {
+        dirs.push(PathBuf::from(dir));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            dirs.push(dir.to_path_buf());
+        }
+    }
+    dirs
+}
+
+fn load_state(data_dir: &Path) -> UpdateState {
+    let path = data_dir.join("client-update-state.json");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_state(data_dir: &Path, state: &UpdateState) -> Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let path = data_dir.join("client-update-state.json");
+    let tmp = data_dir.join("client-update-state.json.tmp");
+    fs::write(&tmp, serde_json::to_string_pretty(state)?)?;
+    fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub fn record_applied_update(data_dir: &Path, sha256: &str, commit: &str) -> Result<()> {
+    let mut state = load_state(data_dir);
+    state.applied_sha256 = Some(sha256.to_ascii_lowercase());
+    state.applied_commit = Some(commit.to_string());
+    state.consecutive_failures = 0;
+    state.backoff_until_ms = 0;
+    state.last_error = None;
+    save_state(data_dir, &state)
+}
+
+fn commits_match(local: &str, remote: &str) -> bool {
+    let local = local.trim();
+    let remote = remote.trim();
+    if local.is_empty() || remote.is_empty() {
+        return false;
+    }
+    local.eq_ignore_ascii_case(remote)
+        || local.starts_with(remote)
+        || remote.starts_with(local)
+}
+
+fn local_commit_known(commit: &str) -> bool {
+    let commit = commit.trim();
+    !commit.is_empty() && commit != "unknown"
+}
+
+fn short_commit(commit: &str) -> String {
+    commit.chars().take(12).collect()
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn spawn_detached_updater(installer: &Path, manifest: &UpdateManifest) -> Result<()> {
+    let current = std::env::current_exe()?;
+    let helper_dir = installer
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(std::env::temp_dir);
+    let helper_name = if cfg!(windows) {
+        "pale-blue-dot-updater.exe"
+    } else {
+        "pale-blue-dot-updater"
+    };
+    let helper = helper_dir.join(helper_name);
+    fs::copy(&current, &helper)?;
+    let install_dir = detect_install_dir();
+    let relaunch = install_dir.join("PaleBlueDot.exe");
+    let mut cmd = Command::new(&helper);
+    cmd.arg("apply-update")
+        .arg("--installer")
+        .arg(installer)
+        .arg("--sha256")
+        .arg(&manifest.sha256)
+        .arg("--commit")
+        .arg(&manifest.commit)
+        .arg("--install-dir")
+        .arg(&install_dir)
+        .arg("--relaunch")
+        .arg(&relaunch)
+        .arg("--runner-pid")
+        .arg(std::process::id().to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+    }
+    cmd.spawn()?;
+    Ok(())
+}
+
+pub fn detect_install_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("PBD_INSTALL_DIR") {
+        return PathBuf::from(dir);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if dir.join("PaleBlueDot.exe").is_file() || dir.join("client-identity.json").is_file() {
+                return dir.to_path_buf();
+            }
+        }
+    }
+    if let Ok(base) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(base).join("Programs").join("PaleBlueDot");
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub fn apply_update(
+    installer: &Path,
+    sha256: &str,
+    commit: &str,
+    install_dir: &Path,
+    relaunch: &Path,
+    runner_pid: Option<u32>,
+) -> Result<()> {
+    let bytes = fs::read(installer)?;
+    verify_sha256(&bytes, sha256)?;
+    wait_for_pid_exit(runner_pid, Duration::from_secs(20));
+    stop_install_dir_processes(install_dir);
+    wait_until_install_dir_unlocked(install_dir, Duration::from_secs(20));
+    let status = run_installer(installer)?;
+    if !status.success() {
+        let _ = relaunch_app(relaunch);
+        return Err(anyhow!(
+            "installer exited with status {}",
+            status.code().unwrap_or(-1)
+        ));
+    }
+    record_applied_update(&resolve_data_dir(), sha256, commit)?;
+    relaunch_app(relaunch)?;
+    Ok(())
+}
+
+fn run_installer(installer: &Path) -> Result<std::process::ExitStatus> {
+    let ext = installer
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("");
+    let mut cmd = if cfg!(windows)
+        && (ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").arg(installer);
+        cmd
+    } else {
+        Command::new(installer)
+    };
+    if ext.eq_ignore_ascii_case("exe") {
+        cmd.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]);
+    }
+    Ok(cmd.status()?)
+}
+
+fn relaunch_app(relaunch: &Path) -> Result<()> {
+    if !relaunch.is_file() {
+        return Ok(());
+    }
+    let mut cmd = Command::new(relaunch);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    cmd.spawn()?;
+    Ok(())
+}
+
+fn wait_for_pid_exit(pid: Option<u32>, timeout: Duration) {
+    let Some(pid) = pid else {
+        return;
+    };
+    let started = SystemTime::now();
+    while crate::lock::process_is_runner(pid) {
+        if started.elapsed().unwrap_or(timeout) >= timeout {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn wait_until_install_dir_unlocked(install_dir: &Path, timeout: Duration) {
+    let started = SystemTime::now();
+    while install_dir_busy(install_dir) {
+        if started.elapsed().unwrap_or(timeout) >= timeout {
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn install_dir_busy(install_dir: &Path) -> bool {
+    !processes_in_install_dir(install_dir).is_empty()
+}
+
+fn processes_in_install_dir(install_dir: &Path) -> Vec<u32> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        ProcessRefreshKind::new().with_exe(UpdateKind::Always),
+    );
+    let install = normalize_path(install_dir);
+    sys.processes()
+        .iter()
+        .filter_map(|(pid, process)| {
+            let exe = process.exe()?;
+            let path = normalize_path(exe);
+            if path.starts_with(&install) {
+                Some(pid.as_u32())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn stop_install_dir_processes(install_dir: &Path) {
+    for pid in processes_in_install_dir(install_dir) {
+        if pid == std::process::id() {
+            continue;
+        }
+        let _ = Command::new(if cfg!(windows) { "taskkill" } else { "kill" })
+            .args(if cfg!(windows) {
+                vec!["/PID".into(), pid.to_string(), "/F".into()]
+            } else {
+                vec!["-TERM".into(), pid.to_string()]
+            })
+            .status();
+    }
+    let lock_path = resolve_data_dir().join("runner.lock");
+    if lock_path.is_file() {
+        if let Ok(text) = fs::read_to_string(&lock_path) {
+            if let Ok(value) = serde_json::from_str::<Value>(&text) {
+                if let Some(pid) = value.get("pid").and_then(|v| v.as_u64()) {
+                    if !crate::lock::process_is_runner(pid as u32) {
+                        let _ = fs::remove_file(&lock_path);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn normalize_path(path: &Path) -> String {
+    path.to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase()
+}
+
+pub fn signal_desktop_quit() {
+    #[cfg(windows)]
+    {
+        windows_set_event(DESKTOP_QUIT_EVENT);
+    }
+}
+
+#[cfg(windows)]
+fn windows_set_event(name: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    type Handle = *mut std::ffi::c_void;
+    extern "system" {
+        fn CreateEventW(
+            attrs: *mut std::ffi::c_void,
+            manual_reset: i32,
+            initial: i32,
+            name: *const u16,
+        ) -> Handle;
+        fn SetEvent(handle: Handle) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+    let wide: Vec<u16> = OsStr::new(name).encode_wide().chain(Some(0)).collect();
+    unsafe {
+        let handle = CreateEventW(std::ptr::null_mut(), 0, 0, wide.as_ptr());
+        if !handle.is_null() {
+            SetEvent(handle);
+            CloseHandle(handle);
+        }
+    }
+}

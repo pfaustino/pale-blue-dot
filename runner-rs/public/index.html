@@ -132,6 +132,17 @@
         <h2>This machine</h2>
         <dl id="hardware" class="kv"></dl>
       </article>
+      <article class="card" id="updateCard">
+        <h2>Client updates</h2>
+        <dl id="updateStatus" class="kv"></dl>
+        <div class="limits">
+          <button id="checkUpdateBtn" class="btn ghost" type="button">Check for updates</button>
+          <button id="applyUpdateBtn" class="btn" type="button">Update now</button>
+          <button id="cancelUpdateBtn" class="btn ghost hidden" type="button">Cancel update</button>
+          <label class="update-toggle"><input id="autoUpdateToggle" type="checkbox" checked /> Auto-update</label>
+        </div>
+        <p class="hint" id="updateHint">Installed desktop builds check GitHub for a newer PaleBlueDot-Setup.exe, verify its SHA-256, and wait for the active unit to finish before installing.</p>
+      </article>
       <article class="card">
         <h2>GPU compute lane</h2>
         <dl id="gpu" class="kv"></dl>

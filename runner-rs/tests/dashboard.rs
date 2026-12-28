@@ -66,6 +66,8 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(html.contains("Waiting for confirmation"));
     assert!(html.contains("Recent compute times"));
     assert!(html.contains("id=\"sliceLegend\""));
+    assert!(html.contains("id=\"updateCard\""));
+    assert!(html.contains("Check for updates"));
 
     let css = client
         .get(format!("{base}/styles.css"))
@@ -132,9 +134,11 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         "catalogProgress",
         "units",
         "ledger",
+        "update",
     ] {
         assert!(status.get(key).is_some(), "missing status.{key}");
     }
+    assert!(status["update"]["phase"].as_str().unwrap().len() > 0);
     assert_eq!(status["balances"]["realUsd"], 0);
     assert_eq!(status["balances"]["simulated"], true);
     assert!(status["researchCauses"].as_array().unwrap().len() >= 7);

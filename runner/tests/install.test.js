@@ -40,5 +40,10 @@ describe("installed runner paths and process launch", () => {
     assert.equal(fs.existsSync(path.join(__dirname, "..", "src", "catalog.js")) && fs.readFileSync(path.join(__dirname, "..", "src", "catalog.js"), "utf8").includes("chb01_03.edf"), false);
     assert.equal(fs.existsSync(path.join(__dirname, "..", "src", "public", "heat-diffusion.wgsl")), false);
     assert.match(build, /\.wgsl/);
+    assert.match(build, /client-identity\.json/);
+    const workflow = fs.readFileSync(path.join(__dirname, "..", "..", ".github", "workflows", "build-windows-installer.yml"), "utf8");
+    assert.match(workflow, /client-update\.json/);
+    assert.match(workflow, /PaleBlueDot-Setup\.exe/);
+    assert.match(workflow, /sha256/);
   });
 });

@@ -5,6 +5,8 @@ use pale_blue_dot_rs::gpu::{ensure_gpu, gpu_summary_line};
 use pale_blue_dot_rs::http;
 use pale_blue_dot_rs::lock::{LockError, RunnerLock};
 use pale_blue_dot_rs::paths::resolve_data_dir;
+use pale_blue_dot_rs::update::{apply_update, UpdateController};
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[derive(Parser)]
@@ -25,6 +27,21 @@ enum Commands {
     },
     /// Head-to-head multi-threaded CPU vs persistent wgpu GPU benchmark.
     Bench,
+    /// Verify a downloaded installer and apply it after the desktop app exits.
+    ApplyUpdate {
+        #[arg(long)]
+        installer: PathBuf,
+        #[arg(long)]
+        sha256: String,
+        #[arg(long, default_value = "")]
+        commit: String,
+        #[arg(long)]
+        install_dir: PathBuf,
+        #[arg(long)]
+        relaunch: PathBuf,
+        #[arg(long)]
+        runner_pid: Option<u32>,
+    },
 }
 
 #[tokio::main]
@@ -35,6 +52,23 @@ async fn main() -> anyhow::Result<()> {
             let data_dir = resolve_data_dir();
             std::fs::create_dir_all(&data_dir)?;
             run_bench(&data_dir)?;
+        }
+        Commands::ApplyUpdate {
+            installer,
+            sha256,
+            commit,
+            install_dir,
+            relaunch,
+            runner_pid,
+        } => {
+            apply_update(
+                &installer,
+                &sha256,
+                &commit,
+                &install_dir,
+                &relaunch,
+                runner_pid,
+            )?;
         }
         Commands::Run { port, host } => {
             let data_dir = resolve_data_dir();
@@ -63,11 +97,13 @@ async fn main() -> anyhow::Result<()> {
                 }
                 std::thread::sleep(Duration::from_millis(1500));
             });
+            let updater = UpdateController::new(data_dir.clone(), coordinator.clone());
+            updater.spawn_background();
             println!("Pale Blue Dot Runner (Rust)");
             println!("{}", gpu_summary_line());
             println!("Dashboard: http://localhost:{port}");
             println!("Data:      {}", data_dir.display());
-            let result = http::serve(coordinator, &host, port).await;
+            let result = http::serve_with_updater(coordinator, updater, &host, port).await;
             drop(lock);
             result?;
         }

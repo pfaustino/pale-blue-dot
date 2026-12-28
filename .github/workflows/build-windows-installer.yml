@@ -51,13 +51,37 @@ jobs:
           $hits = Get-ChildItem -Path $stage -Recurse -File | Where-Object { $_.FullName -match '[\\/](workload|src[\\/]workloads|fixtures)[\\/]' -or $_.Extension -eq ".wgsl" }
           if ($hits) { throw "PaleBlueDot-Setup.exe stage contains research workload, dataset, or shader files." }
           if (-not (Test-Path "dist/PaleBlueDot-Setup.exe")) { throw "PaleBlueDot-Setup.exe was not built." }
+          if (-not (Test-Path "$stage/client-identity.json")) { throw "PaleBlueDot-Setup.exe stage is missing client-identity.json" }
           if (-not (Test-Path "dist/boinc/boinc-manifest.json")) { throw "boinc-manifest.json was not packed." }
           if (-not (Test-Path "dist/boinc/pale-blue-dot-workloads.zip")) { throw "workload bundle was not packed." }
+      - name: Write client-update.json
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'EOF'
+          const fs = require("fs");
+          const crypto = require("crypto");
+          const exe = fs.readFileSync("dist/PaleBlueDot-Setup.exe");
+          const manifest = {
+            schema: 1,
+            version: "0.1.0",
+            commit: process.env.GITHUB_SHA || "",
+            installer: "PaleBlueDot-Setup.exe",
+            url: "https://github.com/pfaustino/pale-blue-dot/releases/download/pilot-latest/PaleBlueDot-Setup.exe",
+            size: exe.length,
+            sha256: crypto.createHash("sha256").update(exe).digest("hex"),
+          };
+          if (!manifest.commit) throw new Error("GITHUB_SHA is required to publish client-update.json");
+          fs.writeFileSync("dist/client-update.json", JSON.stringify(manifest) + "\n");
+          EOF
+          test -f dist/client-update.json
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
           name: PaleBlueDot-Setup
-          path: dist/PaleBlueDot-Setup.exe
+          path: |
+            dist/PaleBlueDot-Setup.exe
+            dist/client-update.json
           if-no-files-found: error
       - name: Publish pilot-latest release
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
@@ -69,14 +93,15 @@ jobs:
           EXE="dist/PaleBlueDot-Setup.exe"
           BUNDLE="dist/boinc/pale-blue-dot-workloads.zip"
           MANIFEST="dist/boinc/boinc-manifest.json"
+          UPDATE="dist/client-update.json"
           NOTES="Standalone single-window Windows installer powered by the native pale-blue-dot-rs runner and WebView2 desktop host. Workloads and WGSL shaders download separately from the BOINC bundle."
           if gh release view pilot-latest >/dev/null 2>&1; then
-            gh release upload pilot-latest "$EXE" "$BUNDLE" "$MANIFEST" --clobber
+            gh release upload pilot-latest "$EXE" "$BUNDLE" "$MANIFEST" "$UPDATE" --clobber
             gh release edit pilot-latest \
               --title "Pale Blue Dot Windows Pilot (Latest)" \
               --notes "$NOTES"
           else
-            gh release create pilot-latest "$EXE" "$BUNDLE" "$MANIFEST" \
+            gh release create pilot-latest "$EXE" "$BUNDLE" "$MANIFEST" "$UPDATE" \
               --prerelease \
               --title "Pale Blue Dot Windows Pilot (Latest)" \
               --notes "$NOTES" \

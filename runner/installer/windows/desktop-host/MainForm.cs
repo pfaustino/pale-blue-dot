@@ -10,6 +10,7 @@ internal sealed class MainForm : Form
     private const string DashboardUrl = "http://127.0.0.1:4180";
     private static readonly HttpClient DashboardClient = new() { Timeout = TimeSpan.FromSeconds(3) };
     private readonly EventWaitHandle showEvent;
+    private readonly EventWaitHandle quitEvent;
     private readonly Label loadingLabel;
     private readonly WebView2 webView;
     private readonly NotifyIcon tray;
@@ -18,9 +19,10 @@ internal sealed class MainForm : Form
     private bool hideNoticeShown;
     private readonly CancellationTokenSource lifetime = new();
 
-    public MainForm(EventWaitHandle showEvent)
+    public MainForm(EventWaitHandle showEvent, EventWaitHandle quitEvent)
     {
         this.showEvent = showEvent;
+        this.quitEvent = quitEvent;
         Text = "Pale Blue Dot";
         Width = 1280;
         Height = 860;
@@ -64,6 +66,10 @@ internal sealed class MainForm : Form
 
         var waiter = new Thread(WaitForShowSignal) { IsBackground = true };
         waiter.Start();
+        var quitWaiter = new Thread(WaitForQuitSignal) { IsBackground = true };
+        quitWaiter.Start();
+        var updatePoller = new Thread(PollForUpdateHandoff) { IsBackground = true };
+        updatePoller.Start();
     }
 
     private async Task StartAsync()
@@ -229,6 +235,50 @@ internal sealed class MainForm : Form
                     return;
                 }
             }
+        }
+    }
+
+    private void WaitForQuitSignal()
+    {
+        while (!lifetime.IsCancellationRequested)
+        {
+            if (quitEvent.WaitOne(500))
+            {
+                try
+                {
+                    BeginInvoke(QuitAndStop);
+                }
+                catch
+                {
+                    return;
+                }
+            }
+        }
+    }
+
+    private void PollForUpdateHandoff()
+    {
+        while (!lifetime.IsCancellationRequested)
+        {
+            try
+            {
+                using var response = DashboardClient.GetAsync(DashboardUrl + "/api/update").GetAwaiter().GetResult();
+                if (response.IsSuccessStatusCode)
+                {
+                    var json = response.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                    if (json.Contains("\"phase\":\"installing\"", StringComparison.Ordinal) ||
+                        json.Contains("\"phase\": \"installing\"", StringComparison.Ordinal))
+                    {
+                        BeginInvoke(QuitAndStop);
+                        return;
+                    }
+                }
+            }
+            catch
+            {
+                /* dashboard may be restarting */
+            }
+            Thread.Sleep(1000);
         }
     }
 

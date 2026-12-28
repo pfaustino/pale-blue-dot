@@ -59,6 +59,7 @@ struct Inner {
     coordinator_stats: Option<Value>,
     quorum_cursor: usize,
     consecutive_download_failures: u32,
+    update_hold: bool,
 }
 
 impl Coordinator {
@@ -97,6 +98,7 @@ impl Coordinator {
             coordinator_stats: None,
             quorum_cursor: 0,
             consecutive_download_failures: 0,
+            update_hold: false,
         };
         inner.load_state();
         inner.remember_configured_coordinator();
@@ -181,6 +183,32 @@ impl Coordinator {
         Ok(inner.status_now())
     }
 
+    pub fn data_dir(&self) -> PathBuf {
+        self.inner.lock().unwrap().data_dir.clone()
+    }
+
+    pub fn has_active_unit(&self) -> bool {
+        self.inner.lock().unwrap().active.is_some()
+    }
+
+    #[doc(hidden)]
+    pub fn debug_set_active_unit(&self, active: bool) {
+        let mut inner = self.inner.lock().unwrap();
+        inner.active = if active {
+            Some(json!({"unitId": "update-wait-test"}))
+        } else {
+            None
+        };
+    }
+
+    pub fn set_update_hold(&self, hold: bool) {
+        self.inner.lock().unwrap().update_hold = hold;
+    }
+
+    pub fn update_hold(&self) -> bool {
+        self.inner.lock().unwrap().update_hold
+    }
+
     pub fn pause(&self) -> Value {
         let mut inner = self.inner.lock().unwrap();
         inner.paused = true;
@@ -248,17 +276,17 @@ impl Coordinator {
     }
 
     pub fn tick(&self) -> Result<()> {
-        let (paused, data_dir) = {
+        let (paused, update_hold, data_dir) = {
             let inner = self.inner.lock().unwrap();
-            (inner.paused, inner.data_dir.clone())
+            (inner.paused, inner.update_hold, inner.data_dir.clone())
         };
-        if paused {
+        if paused || update_hold {
             return Ok(());
         }
         let bundle = ensure_workload_bundle(&data_dir);
         {
             let mut inner = self.inner.lock().unwrap();
-            if inner.paused {
+            if inner.paused || inner.update_hold {
                 return Ok(());
             }
             match bundle {
@@ -306,7 +334,7 @@ impl Coordinator {
         }
         self.refresh_quorum_batch(8)?;
         let mut inner = self.inner.lock().unwrap();
-        if inner.paused {
+        if inner.paused || inner.update_hold {
             return Ok(());
         }
         if inner.download_retry_waiting() {

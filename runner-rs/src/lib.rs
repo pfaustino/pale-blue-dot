@@ -18,6 +18,7 @@ pub mod paths;
 pub mod project;
 pub mod remote;
 pub mod resident;
+pub mod update;
 pub mod zip;
 
 pub use coordinator::Coordinator;

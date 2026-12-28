@@ -20,7 +20,8 @@ WizardStyle=modern
 UninstallDisplayIcon={app}\PaleBlueDot.exe
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-CloseApplications=no
+CloseApplications=yes
+CloseApplicationsFilter=PaleBlueDot.exe,pale-blue-dot-rs.exe
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

@@ -1,5 +1,6 @@
 use crate::coordinator::Coordinator;
 use crate::paths::dashboard_dir;
+use crate::update::UpdateController;
 use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -14,10 +15,24 @@ use std::sync::Arc;
 #[derive(Clone)]
 struct AppState {
     coordinator: Coordinator,
+    updater: UpdateController,
 }
 
 pub async fn serve(coordinator: Coordinator, host: &str, port: u16) -> anyhow::Result<()> {
-    let state = AppState { coordinator };
+    let updater = UpdateController::new(coordinator.data_dir(), coordinator.clone());
+    serve_with_updater(coordinator, updater, host, port).await
+}
+
+pub async fn serve_with_updater(
+    coordinator: Coordinator,
+    updater: UpdateController,
+    host: &str,
+    port: u16,
+) -> anyhow::Result<()> {
+    let state = AppState {
+        coordinator,
+        updater,
+    };
     let app = Router::new()
         .route("/api/status", get(status).options(preflight))
         .route("/api/research-cause", post(research_cause).options(preflight))
@@ -27,6 +42,11 @@ pub async fn serve(coordinator: Coordinator, host: &str, port: u16) -> anyhow::R
         .route("/api/continuous", post(continuous).options(preflight))
         .route("/api/compute-lane", post(compute_lane).options(preflight))
         .route("/api/limits", post(limits).options(preflight))
+        .route("/api/update", get(update_status).options(preflight))
+        .route("/api/update/check", post(update_check).options(preflight))
+        .route("/api/update/apply", post(update_apply).options(preflight))
+        .route("/api/update/cancel", post(update_cancel).options(preflight))
+        .route("/api/update/auto", post(update_auto).options(preflight))
         .route("/api/ledger", get(ledger).options(preflight))
         .route("/api/export.json", get(export_json))
         .route("/api/export.csv", get(export_csv))
@@ -77,10 +97,50 @@ fn json_ok(headers: &HeaderMap, body: Value) -> Response {
 
 async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let coordinator = state.coordinator.clone();
-    let body = tokio::task::spawn_blocking(move || coordinator.status())
-        .await
-        .unwrap_or_else(|_| json!({"error": "status unavailable"}));
+    let updater = state.updater.clone();
+    let body = tokio::task::spawn_blocking(move || {
+        let mut body = coordinator.status();
+        if let Some(map) = body.as_object_mut() {
+            map.insert("update".into(), updater.status());
+        }
+        body
+    })
+    .await
+    .unwrap_or_else(|_| json!({"error": "status unavailable"}));
     json_ok(&headers, body)
+}
+
+async fn update_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    json_ok(&headers, state.updater.status())
+}
+
+async fn update_check(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let updater = state.updater.clone();
+    let body = tokio::task::spawn_blocking(move || updater.check())
+        .await
+        .unwrap_or_else(|_| json!({"error": "update check unavailable"}));
+    json_ok(&headers, body)
+}
+
+async fn update_apply(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    json_ok(&headers, state.updater.request_apply())
+}
+
+async fn update_cancel(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    json_ok(&headers, state.updater.cancel())
+}
+
+async fn update_auto(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let enabled = body
+        .get("enabled")
+        .or_else(|| body.get("autoUpdate"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    json_ok(&headers, state.updater.set_auto_update(enabled))
 }
 
 async fn research_cause(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {

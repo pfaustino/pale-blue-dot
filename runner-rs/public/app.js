@@ -119,6 +119,41 @@ document.getElementById("laneForm").addEventListener("submit", async (ev) => {
   await refresh();
 });
 
+document.getElementById("checkUpdateBtn").addEventListener("click", async () => {
+  await post("/api/update/check");
+  await refresh();
+});
+document.getElementById("applyUpdateBtn").addEventListener("click", async () => {
+  await post("/api/update/apply");
+  await refresh();
+});
+document.getElementById("cancelUpdateBtn").addEventListener("click", async () => {
+  await post("/api/update/cancel");
+  await refresh();
+});
+document.getElementById("autoUpdateToggle").addEventListener("change", async (ev) => {
+  await post("/api/update/auto", { enabled: ev.target.checked });
+  await refresh();
+});
+
+function renderUpdate(status) {
+  const update = status.update || {};
+  kv(document.getElementById("updateStatus"), [
+    ["Current version", (update.currentVersion || "—") + (update.currentCommit ? " · " + String(update.currentCommit).slice(0, 12) : "")],
+    ["Status", update.label || update.phase || "Idle"],
+    ["Detail", update.message || "—"],
+    ["Available", update.availableVersion ? update.availableVersion + (update.availableCommit ? " · " + String(update.availableCommit).slice(0, 12) : "") : "—"],
+    ["Error", update.error || "—"],
+  ]);
+  const toggle = document.getElementById("autoUpdateToggle");
+  if (document.activeElement !== toggle) toggle.checked = update.autoUpdateConfigured !== false && update.autoUpdate !== false;
+  const busy = ["checking", "downloading", "waitingForUnit", "installing"].includes(update.phase);
+  document.getElementById("checkUpdateBtn").disabled = busy;
+  document.getElementById("applyUpdateBtn").disabled = busy || update.phase === "upToDate" || update.installed === false || update.offline === true;
+  document.getElementById("cancelUpdateBtn").classList.toggle("hidden", !["downloading", "waitingForUnit"].includes(update.phase));
+  document.getElementById("updateHint").textContent = update.message || "Installed desktop builds check GitHub for a newer PaleBlueDot-Setup.exe, verify its SHA-256, and wait for the active unit to finish before installing.";
+}
+
 function causeColor(status, causeId) {
   const cause = (status.researchCauses || []).find((item) => item.id === causeId);
   return (cause && cause.accent) || "#4f9cc7";
@@ -322,6 +357,7 @@ function renderGpuReadout(status) {
 function render(status) {
   renderGpuReadout(status);
   renderProgress(status);
+  renderUpdate(status);
   kv(document.getElementById("coordinator"), [
     ["Connection", status.coordinatorConnected ? "Connected" : (status.coordinatorUrl ? "Not connected" : "Not configured")],
     ["Coordinator", status.coordinatorUrl || "pilot-latest GitHub release"],

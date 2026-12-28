@@ -56,6 +56,12 @@ Useful environment variables match the Node runner: `PBD_DATA_DIR`,
 `PBD_OFFLINE`, `PBD_BOINC_SERVER_URL`, `PBD_BOINC_MANIFEST_URL`,
 `PBD_RESEARCH_CAUSE`, `PBD_COMPUTE_LANE`, `PBD_FIXTURE_DIR`.
 
+Installed Windows desktop builds (`PBD_INSTALLED=1`) read
+`client-update.json` from the `pilot-latest` GitHub release, compare the
+published commit and installer SHA-256 with the local client, and can apply
+`PaleBlueDot-Setup.exe` after the active work unit finishes. Auto-update stays
+off when `PBD_OFFLINE=1` or `PBD_NO_AUTO_UPDATE=1`.
+
 To cross-verify with other devices, point the runner at a coordinator:
 
 ```bash
