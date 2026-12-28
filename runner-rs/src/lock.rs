@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,7 +42,7 @@ impl RunnerLock {
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                     if let Some(existing) = read_lock(&path) {
-                        if pid_alive(existing.pid) && existing.pid != std::process::id() {
+                        if existing.pid != std::process::id() && lock_holder_running(&existing) {
                             return Err(LockError::Locked {
                                 pid: existing.pid,
                                 port: existing.port,
@@ -94,24 +95,82 @@ fn read_lock(path: &Path) -> Option<LockInfo> {
     })
 }
 
-fn pid_alive(pid: u32) -> bool {
-    if pid == 0 {
+fn lock_holder_running(lock: &LockInfo) -> bool {
+    process_is_runner(lock.pid)
+}
+
+pub fn process_is_runner(pid: u32) -> bool {
+    if pid == 0 || !pid_exists(pid) {
         return false;
     }
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+        ProcessRefreshKind::new()
+            .with_cmd(UpdateKind::Always)
+            .with_exe(UpdateKind::Always),
+    );
+    let Some(process) = sys.process(Pid::from_u32(pid)) else {
+        return false;
+    };
+    let name = process.name().to_string_lossy().to_ascii_lowercase();
+    let exe = process
+        .exe()
+        .map(|path| path.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if is_runner_binary(&name) || is_runner_binary(&exe) {
+        return true;
+    }
+    if is_node_binary(&name) || is_node_binary(&exe) {
+        let cmd = process
+            .cmd()
+            .iter()
+            .map(|part| part.to_string_lossy().to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ");
+        return cmd.contains("pale-blue-dot") || cmd.contains("runner");
+    }
+    false
+}
+
+fn is_runner_binary(value: &str) -> bool {
+    value.contains("pale-blue-dot-rs")
+}
+
+fn is_node_binary(value: &str) -> bool {
+    let trimmed = value.rsplit(['/', '\\']).next().unwrap_or(value);
+    trimmed == "node" || trimmed == "node.exe"
+}
+
+fn pid_exists(pid: u32) -> bool {
     #[cfg(unix)]
     {
-        unsafe { libc_kill(pid as i32, 0) == 0 }
+        let result = unsafe { libc_kill(pid as i32, 0) };
+        if result == 0 {
+            return true;
+        }
+        std::io::Error::last_os_error().raw_os_error() == Some(1)
     }
     #[cfg(windows)]
     {
-        std::path::Path::new(&format!("\\\\.\\pipe\\")).exists() || {
-            use std::process::Command;
-            Command::new("tasklist")
-                .args(["/FI", &format!("PID eq {pid}")])
-                .output()
-                .ok()
-                .map(|out| String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()))
-                .unwrap_or(false)
+        use std::os::windows::io::RawHandle;
+        type Handle = RawHandle;
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+            fn CloseHandle(handle: Handle) -> i32;
+            fn GetExitCodeProcess(handle: Handle, code: *mut u32) -> i32;
+        }
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const STILL_ACTIVE: u32 = 259;
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            ok != 0 && code == STILL_ACTIVE
         }
     }
     #[cfg(not(any(unix, windows)))]

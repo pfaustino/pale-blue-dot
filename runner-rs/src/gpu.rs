@@ -262,11 +262,51 @@ pub fn i32_from_bytes(bytes: &[u8]) -> Vec<i32> {
 }
 
 static GPU: Mutex<Option<GpuCompute>> = Mutex::new(None);
+static GPU_SNAPSHOT: Mutex<(bool, Option<String>)> = Mutex::new((false, None));
 
 pub fn global_gpu() -> std::sync::MutexGuard<'static, Option<GpuCompute>> {
     let mut guard = GPU.lock().unwrap();
     if guard.is_none() {
         *guard = Some(GpuCompute::new());
+        if let Some(gpu) = guard.as_ref() {
+            if let Ok(mut snapshot) = GPU_SNAPSHOT.lock() {
+                *snapshot = (
+                    gpu.available,
+                    if gpu.available {
+                        Some(gpu.adapter_name.clone())
+                    } else {
+                        None
+                    },
+                );
+            }
+        }
     }
     guard
+}
+
+pub fn ensure_gpu() {
+    let _guard = global_gpu();
+}
+
+pub fn gpu_snapshot() -> (bool, Option<String>) {
+    if let Ok(guard) = GPU.try_lock() {
+        if let Some(gpu) = guard.as_ref() {
+            let snapshot = (
+                gpu.available,
+                if gpu.available {
+                    Some(gpu.adapter_name.clone())
+                } else {
+                    None
+                },
+            );
+            if let Ok(mut cached) = GPU_SNAPSHOT.lock() {
+                *cached = snapshot.clone();
+            }
+            return snapshot;
+        }
+    }
+    GPU_SNAPSHOT
+        .lock()
+        .map(|cached| cached.clone())
+        .unwrap_or((false, None))
 }

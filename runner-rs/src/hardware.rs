@@ -46,7 +46,7 @@ pub fn detect_gpus(adapter_name: Option<&str>) -> (Option<Value>, Vec<Value>) {
     let cache = GPU_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
         if let Some(cached) = guard.as_ref() {
-            if cached.at.elapsed() < Duration::from_secs(2)
+            if cached.at.elapsed() < Duration::from_secs(8)
                 && cached.adapter.as_deref() == adapter_name
             {
                 return (cached.gpu.clone(), cached.gpus.clone());

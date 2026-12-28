@@ -1,7 +1,7 @@
 use crate::boinc::{ensure_workload_bundle, read_shader, WAITING};
 use crate::canonical::hash_result;
 use crate::catalog::{expansion_slices, max_tier, records_spec, slice_at, slices_for, tier_label};
-use crate::gpu::{bytes_from_i32, global_gpu, i32_from_bytes};
+use crate::gpu::{bytes_from_i32, global_gpu, gpu_snapshot, i32_from_bytes};
 use crate::hardware::{detect_gpus, hardware_profile};
 use crate::jobs::{finish_job, prepare_job};
 use crate::kernels;
@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const POSTED_USD_PER_HOUR: f64 = 0.2;
@@ -24,6 +24,7 @@ const CREDIT_USD: f64 = 0.001;
 #[derive(Clone)]
 pub struct Coordinator {
     inner: Arc<Mutex<Inner>>,
+    status_cache: Arc<RwLock<Value>>,
 }
 
 struct Inner {
@@ -54,6 +55,7 @@ struct Inner {
     bundle_sha256: String,
     bundle_generation: u64,
     coordinator_stats: Option<Value>,
+    quorum_cursor: usize,
 }
 
 impl Coordinator {
@@ -90,6 +92,7 @@ impl Coordinator {
             bundle_sha256: String::new(),
             bundle_generation: 0,
             coordinator_stats: None,
+            quorum_cursor: 0,
         };
         inner.load_state();
         inner.remember_configured_coordinator();
@@ -99,9 +102,12 @@ impl Coordinator {
                 json!({"coordinator": "local-pilot-rs", "experimentId": "heat-diffusion-sweep"}),
             )?;
         }
-        Ok(Self {
+        let coordinator = Self {
             inner: Arc::new(Mutex::new(inner)),
-        })
+            status_cache: Arc::new(RwLock::new(json!({}))),
+        };
+        let _ = coordinator.status();
+        Ok(coordinator)
     }
 
     pub fn from_env() -> Result<Self> {
@@ -109,7 +115,43 @@ impl Coordinator {
     }
 
     pub fn status(&self) -> Value {
-        self.inner.lock().unwrap().status()
+        let (wgpu_ready, adapter) = gpu_snapshot();
+        let (gpu, gpus) = detect_gpus(adapter.as_deref());
+        if let Ok(inner) = self.inner.try_lock() {
+            let value = inner.status(wgpu_ready, gpu, gpus);
+            if let Ok(mut cache) = self.status_cache.write() {
+                *cache = value.clone();
+            }
+            return value;
+        }
+        self.status_cache
+            .read()
+            .map(|cached| cached.clone())
+            .unwrap_or_else(|_| json!({}))
+    }
+
+    pub fn refresh_quorum(&self) -> Result<()> {
+        self.refresh_quorum_batch(24)
+    }
+
+    pub fn refresh_quorum_batch(&self, limit: usize) -> Result<()> {
+        let snapshot = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.quorum_snapshot(limit)
+        };
+        let Some((client, pending)) = snapshot else {
+            return Ok(());
+        };
+        let mut updates = Vec::new();
+        for (index, unit_id, sha, generation) in pending {
+            match client.unit_status(&unit_id) {
+                Ok(status) => updates.push((index, unit_id, sha, generation, Ok(status))),
+                Err(err) => updates.push((index, unit_id, sha, generation, Err(err.to_string()))),
+            }
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.apply_quorum_updates(updates)?;
+        Ok(())
     }
 
     pub fn set_research_cause(&self, cause_id: &str) -> Result<Value> {
@@ -132,19 +174,19 @@ impl Coordinator {
             "Research cause set to {}",
             cause.map(|c| c.cause).unwrap_or(research_cause)
         ));
-        Ok(inner.status())
+        Ok(inner.status_now())
     }
 
     pub fn pause(&self) -> Value {
         let mut inner = self.inner.lock().unwrap();
         inner.paused = true;
-        inner.status()
+        inner.status_now()
     }
 
     pub fn resume(&self) -> Value {
         let mut inner = self.inner.lock().unwrap();
         inner.paused = false;
-        inner.status()
+        inner.status_now()
     }
 
     pub fn set_continuous(&self, enabled: bool) -> Result<Value> {
@@ -154,7 +196,7 @@ impl Coordinator {
         inner
             .ledger
             .append("continuous_updated", json!({"continuous": enabled}))?;
-        Ok(inner.status())
+        Ok(inner.status_now())
     }
 
     pub fn set_preference(&self, preference: &str) -> Result<Value> {
@@ -165,13 +207,13 @@ impl Coordinator {
             _ => "auto".into(),
         };
         inner.save()?;
-        Ok(inner.status())
+        Ok(inner.status_now())
     }
 
     pub fn queue_units(&self, count: usize) -> Result<Value> {
         let mut inner = self.inner.lock().unwrap();
         let queued = inner.queue_units(count)?;
-        Ok(json!({"queued": queued, "status": inner.status()}))
+        Ok(json!({"queued": queued, "status": inner.status_now()}))
     }
 
     pub fn ledger_json(&self) -> Value {
@@ -202,53 +244,67 @@ impl Coordinator {
     }
 
     pub fn tick(&self) -> Result<()> {
+        let (paused, data_dir) = {
+            let inner = self.inner.lock().unwrap();
+            (inner.paused, inner.data_dir.clone())
+        };
+        if paused {
+            return Ok(());
+        }
+        let bundle = ensure_workload_bundle(&data_dir);
+        {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.paused {
+                return Ok(());
+            }
+            match bundle {
+                Ok(ready) => {
+                    inner.project_dir = Some(ready.project_dir.clone());
+                    inner.boinc_waiting = false;
+                    inner.boinc_error = None;
+                    inner.adopt_bundle_if_changed(&ready)?;
+                    inner.recover_interrupted_units();
+                    if ready.source.contains("coordinator-unavailable") {
+                        inner.coordinator_status =
+                            "The coordinator is temporarily unavailable, possibly during a deploy. Cached workloads are still loaded.".into();
+                    }
+                    if inner.research_cause.is_empty() {
+                        inner.research_cause = normalize_cause(&default_cause_id());
+                    } else {
+                        inner.research_cause = normalize_cause(&inner.research_cause);
+                    }
+                    inner.sync_remote()?;
+                    inner.sync_generation_from_coordinator();
+                    inner.drop_stale_remote_units();
+                    if inner.remote.is_none() && inner.units.is_empty() {
+                        let count = std::env::var("PBD_QUEUE")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(3);
+                        inner.queue_units(count)?;
+                    }
+                }
+                Err(err) => {
+                    inner.boinc_waiting = true;
+                    inner.boinc_error = Some(err.to_string());
+                    inner.coordinator_connected = false;
+                    if coordinator_base().is_some() {
+                        inner.coordinator_status =
+                            "The coordinator is temporarily unavailable, possibly during a deploy. The runner will keep retrying.".into();
+                        inner.verification_status =
+                            "Cross-checking is paused until the coordinator is reachable again.".into();
+                    }
+                    inner.push_log(&format!("{WAITING}: {err}"));
+                    return Ok(());
+                }
+            }
+        }
+        self.refresh_quorum_batch(8)?;
         let mut inner = self.inner.lock().unwrap();
         if inner.paused {
             return Ok(());
         }
-        match ensure_workload_bundle(&inner.data_dir) {
-            Ok(ready) => {
-                inner.project_dir = Some(ready.project_dir.clone());
-                inner.boinc_waiting = false;
-                inner.boinc_error = None;
-                inner.adopt_bundle_if_changed(&ready)?;
-                inner.recover_interrupted_units();
-                if ready.source.contains("coordinator-unavailable") {
-                    inner.coordinator_status =
-                        "The coordinator is temporarily unavailable, possibly during a deploy. Cached workloads are still loaded.".into();
-                }
-                if inner.research_cause.is_empty() {
-                    inner.research_cause = normalize_cause(&default_cause_id());
-                } else {
-                    inner.research_cause = normalize_cause(&inner.research_cause);
-                }
-                inner.sync_remote()?;
-                inner.sync_generation_from_coordinator();
-                inner.drop_stale_remote_units();
-                if inner.remote.is_none() && inner.units.is_empty() {
-                    let count = std::env::var("PBD_QUEUE")
-                        .ok()
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(3);
-                    inner.queue_units(count)?;
-                }
-            }
-            Err(err) => {
-                inner.boinc_waiting = true;
-                inner.boinc_error = Some(err.to_string());
-                inner.coordinator_connected = false;
-                if coordinator_base().is_some() {
-                    inner.coordinator_status =
-                        "The coordinator is temporarily unavailable, possibly during a deploy. The runner will keep retrying.".into();
-                    inner.verification_status =
-                        "Cross-checking is paused until the coordinator is reachable again.".into();
-                }
-                inner.push_log(&format!("{WAITING}: {err}"));
-                return Ok(());
-            }
-        }
         if inner.remote.is_some() {
-            inner.poll_remote_quorum()?;
             if inner.next_assignment().is_none() {
                 inner.lease_remote_unit()?;
             }
@@ -499,7 +555,9 @@ impl Inner {
                 }),
             )?;
         }
-        self.save()?;
+        if changed || previous.is_empty() || previous_generation == 0 {
+            self.save()?;
+        }
         Ok(())
     }
 
@@ -571,10 +629,11 @@ impl Inner {
         Ok(())
     }
 
-    fn poll_remote_quorum(&mut self) -> Result<()> {
-        let Some(client) = self.remote.clone() else {
-            return Ok(());
-        };
+    fn quorum_snapshot(
+        &mut self,
+        limit: usize,
+    ) -> Option<(RemoteClient, Vec<(usize, String, String, u64)>)> {
+        let client = self.remote.clone()?;
         let pending: Vec<(usize, String, String, u64)> = self
             .units
             .iter()
@@ -594,8 +653,35 @@ impl Inner {
                 })
             })
             .collect();
-        for (index, unit_id, sha, generation) in pending {
-            match client.unit_status(&unit_id) {
+        if pending.is_empty() {
+            self.quorum_cursor = 0;
+            return Some((client, pending));
+        }
+        let start = self.quorum_cursor % pending.len();
+        let take = limit.max(1).min(pending.len());
+        let mut batch = Vec::with_capacity(take);
+        for offset in 0..take {
+            batch.push(pending[(start + offset) % pending.len()].clone());
+        }
+        self.quorum_cursor = (start + take) % pending.len();
+        Some((client, batch))
+    }
+
+    fn apply_quorum_updates(
+        &mut self,
+        updates: Vec<(usize, String, String, u64, Result<Value, String>)>,
+    ) -> Result<()> {
+        for (index, unit_id, sha, generation, result) in updates {
+            let Some(unit) = self.units.get(index) else {
+                continue;
+            };
+            if unit.get("unitId").and_then(|v| v.as_str()) != Some(unit_id.as_str()) {
+                continue;
+            }
+            if unit.get("status").and_then(|v| v.as_str()) != Some("awaiting_quorum") {
+                continue;
+            }
+            match result {
                 Ok(status) => {
                     let remote_sha = status
                         .get("bundle_sha256")
@@ -1717,15 +1803,13 @@ impl Inner {
         Ok(())
     }
 
-    fn status(&self) -> Value {
-        let gpu_guard = global_gpu();
-        let adapter = gpu_guard
-            .as_ref()
-            .filter(|g| g.available)
-            .map(|g| g.adapter_name.clone());
-        let wgpu_ready = adapter.is_some();
-        drop(gpu_guard);
+    fn status_now(&self) -> Value {
+        let (wgpu_ready, adapter) = gpu_snapshot();
         let (gpu, gpus) = detect_gpus(adapter.as_deref());
+        self.status(wgpu_ready, gpu, gpus)
+    }
+
+    fn status(&self, wgpu_ready: bool, gpu: Option<Value>, gpus: Vec<Value>) -> Value {
         let cause = cause_by_id(&self.research_cause);
         let catalogs: Vec<Value> = project::causes()
             .iter()

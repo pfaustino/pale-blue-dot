@@ -84,19 +84,20 @@
       <div id="causeBars" class="cause-bars"></div>
       <div class="tile-head">
         <h2 id="sliceMapTitle">Slice map</h2>
-        <div class="legend">
-          <span><i class="swatch verified"></i>Verified</span>
-          <span><i class="swatch running"></i>Running</span>
-          <span><i class="swatch pending"></i>Waiting for confirmation</span>
-          <span><i class="swatch queued"></i>Queued</span>
-          <span><i class="swatch idle"></i>Not started</span>
-          <span><i class="swatch failed"></i>Quarantined</span>
+        <div class="legend" id="sliceLegend">
+          <span><i class="swatch verified"></i>Verified <b data-count="verified">0</b></span>
+          <span><i class="swatch running"></i>Running <b data-count="running">0</b></span>
+          <span><i class="swatch pending"></i>Waiting for confirmation <b data-count="pending">0</b></span>
+          <span><i class="swatch queued"></i>Queued <b data-count="queued">0</b></span>
+          <span><i class="swatch idle"></i>Not started <b data-count="idle">0</b></span>
+          <span><i class="swatch failed"></i>Quarantined <b data-count="failed">0</b></span>
         </div>
       </div>
       <div id="sliceMap" class="slice-map"></div>
       <div id="sliceTip" class="slice-tip hidden"></div>
-      <h2 class="spark-title">Recent throughput</h2>
-      <svg id="sparkline" class="sparkline" viewBox="0 0 640 120" role="img" aria-label="Recent unit durations"></svg>
+      <h2 class="spark-title">Recent compute times</h2>
+      <p class="hint" id="sparkHint">Each bar is how long one recent unit took to compute. Taller bars took longer. This is not units finished per minute.</p>
+      <svg id="sparkline" class="sparkline" viewBox="0 0 640 120" role="img" aria-label="Recent unit compute times"></svg>
       <div id="recentCards" class="recent-cards"></div>
       <details id="historyDrawer" class="history-drawer">
         <summary>Detailed Unit History</summary>

@@ -76,7 +76,11 @@ fn json_ok(headers: &HeaderMap, body: Value) -> Response {
 }
 
 async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    json_ok(&headers, state.coordinator.status())
+    let coordinator = state.coordinator.clone();
+    let body = tokio::task::spawn_blocking(move || coordinator.status())
+        .await
+        .unwrap_or_else(|_| json!({"error": "status unavailable"}));
+    json_ok(&headers, body)
 }
 
 async fn research_cause(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
