@@ -13,15 +13,22 @@ from urllib.parse import quote
 SWEEP_WINDOWS = (2, 4, 8, 16)
 SWEEP_STEP_RATIOS = (0.5, 1.0)
 SWEEP_THRESHOLDS = (2.0, 2.5, 3.0, 3.5)
+_FETCH_CACHE: dict[str, bytes] = {}
+_CHEMBL_CACHE: dict[str, list[dict[str, Any]]] = {}
 
 
-def fetch_text(url: str, timeout: int = 60, attempts: int = 5) -> str:
+def fetch_bytes(url: str, timeout: int = 120, attempts: int = 5) -> bytes:
+    cached = _FETCH_CACHE.get(url)
+    if cached is not None:
+        return cached
     last_error: Exception | None = None
     for attempt in range(attempts):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "PaleBlueDotCoordinator/1"})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return resp.read().decode("utf-8", errors="replace")
+                payload = resp.read()
+                _FETCH_CACHE[url] = payload
+                return payload
         except Exception as exc:  # noqa: BLE001 - retry flaky catalog upstreams
             last_error = exc
             if attempt == attempts - 1:
@@ -30,12 +37,21 @@ def fetch_text(url: str, timeout: int = 60, attempts: int = 5) -> str:
     raise RuntimeError(f"failed to fetch catalog {url}: {last_error}")
 
 
-def _excluded(path: str) -> bool:
+def fetch_text(url: str, timeout: int = 60, attempts: int = 5) -> str:
+    return fetch_bytes(url, timeout=timeout, attempts=attempts).decode("utf-8", errors="replace")
+
+
+def _excluded(path: str, spec: dict[str, Any] | None = None) -> bool:
+    spec = spec or {}
+    if spec.get("derivativesOnly"):
+        return (not re.search(r"(^|/)derivatives/", path, re.I)) or bool(re.search(r"(^|/)sourcedata/", path, re.I))
+    if spec.get("allowDerivatives"):
+        return bool(re.search(r"(^|/)sourcedata/", path, re.I))
     return bool(re.search(r"(^|/)derivatives/", path, re.I) or re.search(r"(^|/)sourcedata/", path, re.I))
 
 
 def _matches(path: str, spec: dict[str, Any]) -> bool:
-    if _excluded(path):
+    if _excluded(path, spec):
         return False
     suffix = spec.get("filterSuffix")
     if suffix and not path.lower().endswith(str(suffix).lower()):
@@ -75,12 +91,20 @@ def _list_records(records: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _physionet_file(line: str, spec: dict[str, Any]) -> str:
+    file = str(line or "").strip()
+    suffix = spec.get("recordSuffix")
+    if suffix and file and not file.lower().endswith(str(suffix).lower()):
+        file += str(suffix)
+    return file
+
+
 def _parse_physionet(text: str, spec: dict[str, Any]) -> list[dict[str, Any]]:
-    files = [
-        line.strip()
-        for line in str(text or "").splitlines()
-        if line.strip() and _matches(line.strip(), {"filterSuffix": spec.get("filterSuffix") or ".edf"})
-    ]
+    files = []
+    for line in str(text or "").splitlines():
+        file = _physionet_file(line, spec)
+        if file and _matches(file, {"filterSuffix": spec.get("filterSuffix") or spec.get("recordSuffix") or ".edf", "filterRegex": spec.get("filterRegex")}):
+            files.append(file)
     base = str(spec.get("baseUrl") or "").rstrip("/")
     return [
         _slice_record(index, spec, file, f"{base}/{file.lstrip('/')}" if base else file)
@@ -112,11 +136,29 @@ def _openneuro_keys(spec: dict[str, Any]) -> list[str]:
     return keys
 
 
+def _expand_windows(slices: list[dict[str, Any]], spec: dict[str, Any]) -> list[dict[str, Any]]:
+    starts = spec.get("windowStarts")
+    if not isinstance(starts, list) or not starts:
+        return slices
+    window_sec = int(spec.get("windowSec") or 60)
+    out: list[dict[str, Any]] = []
+    for slice_obj in slices:
+        for window_start in starts:
+            item = dict(slice_obj)
+            item["id"] = f"{slice_obj.get('id')}:w{window_start}"
+            item["label"] = f"{slice_obj.get('label')} · {window_start}s"
+            item["windowStart"] = int(window_start)
+            item["windowSec"] = window_sec
+            out.append(item)
+    return out
+
+
 def _parse_openneuro(keys: list[str], spec: dict[str, Any]) -> list[dict[str, Any]]:
     prefix = spec.get("prefix") or ((spec.get("datasetId") or "") + "/")
     files = [key for key in keys if key.startswith(prefix) and _matches(key, spec)]
     base = str(spec.get("baseUrl") or "https://s3.amazonaws.com/openneuro.org").rstrip("/")
-    return [_slice_record(index, spec, file, f"{base}/{file}") for index, file in enumerate(files)]
+    slices = [_slice_record(index, spec, file, f"{base}/{file}") for index, file in enumerate(files)]
+    return _expand_windows(slices, spec)
 
 
 def _parse_nemar(payload: Any, spec: dict[str, Any]) -> list[dict[str, Any]]:
@@ -168,6 +210,254 @@ def _build_sweep(base_slices: list[dict[str, Any]], spec: dict[str, Any]) -> lis
             )
             slices.append(item)
     return slices
+
+
+def _ligand_passes(row: dict[str, Any]) -> bool:
+    if row.get("standard_relation") and row.get("standard_relation") != "=":
+        return False
+    if row.get("pchembl_value") is None or row.get("data_validity_comment"):
+        return False
+    smiles = str(row.get("canonical_smiles") or "")
+    return bool(row.get("molecule_chembl_id") and smiles and "." not in smiles)
+
+
+def _chembl_url(spec: dict[str, Any], offset: int, limit: int) -> str:
+    params = []
+    if spec.get("targetChemblId"):
+        params.append("target_chembl_id=" + quote(str(spec["targetChemblId"])))
+    if spec.get("assayChemblId"):
+        params.append("assay_chembl_id=" + quote(str(spec["assayChemblId"])))
+    if spec.get("standardType"):
+        params.append("standard_type=" + quote(str(spec["standardType"])))
+    params.append(f"limit={limit}")
+    params.append(f"offset={offset}")
+    return "https://www.ebi.ac.uk/chembl/api/data/activity.json?" + "&".join(params)
+
+
+def _collect_chembl(spec: dict[str, Any]) -> list[dict[str, Any]]:
+    cache_key = "|".join(
+        [
+            str(spec.get("targetChemblId") or ""),
+            str(spec.get("assayChemblId") or ""),
+            str(spec.get("standardType") or ""),
+        ]
+    )
+    if cache_key in _CHEMBL_CACHE:
+        return _CHEMBL_CACHE[cache_key]
+    limit = int(spec.get("pageSize") or 1000)
+    activities: list[dict[str, Any]] = []
+    offset = 0
+    total = None
+    while total is None or offset < total:
+        payload = json.loads(fetch_text(_chembl_url(spec, offset, limit)))
+        page = payload.get("activities") or []
+        total = int((payload.get("page_meta") or {}).get("total_count") or len(page))
+        activities.extend(item for item in page if isinstance(item, dict))
+        if not page:
+            break
+        offset += limit
+    _CHEMBL_CACHE[cache_key] = activities
+    return activities
+
+
+def _unique_ligands(activities: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    ligands = []
+    for row in activities:
+        mol = str(row.get("molecule_chembl_id") or "")
+        if not _ligand_passes(row) or mol in seen:
+            continue
+        seen.add(mol)
+        ligands.append(row)
+    ligands.sort(key=lambda row: str(row.get("molecule_chembl_id") or ""))
+    return ligands
+
+
+def _activity_score(row: dict[str, Any]) -> float | None:
+    try:
+        value = float(row.get("standard_value"))
+    except (TypeError, ValueError):
+        return None
+    kind = str(row.get("standard_type") or "")
+    units = str(row.get("standard_units") or "")
+    if re.search(r"inhibition", kind, re.I):
+        return value
+    if re.search(r"^mic$", kind, re.I):
+        ug = value / 1000.0 if re.search(r"nm", units, re.I) else value
+        return 100.0 if ug <= 32 else 0.0
+    return value
+
+
+def _unique_assay_molecules(activities: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    by_mol: dict[str, dict[str, Any]] = {}
+    for row in activities:
+        score = _activity_score(row)
+        mol = str(row.get("molecule_chembl_id") or "")
+        smiles = str(row.get("canonical_smiles") or "")
+        if not mol or not smiles or score is None:
+            continue
+        by_mol.setdefault(mol, {"id": mol, "smiles": smiles, "vals": []})
+        by_mol[mol]["vals"].append(score)
+    return [by_mol[key] for key in sorted(by_mol)]
+
+
+def _batch_slices(count_items: int, spec: dict[str, Any], extra_for) -> list[dict[str, Any]]:
+    size = int(spec.get("batchSize") or 32)
+    total = (count_items + size - 1) // size if count_items else 0
+    slices = []
+    for index in range(total):
+        start = index * size
+        n = min(size, count_items - start)
+        extra = extra_for(start, n)
+        item = {
+            "index": index,
+            "id": extra.get("id"),
+            "label": extra.get("label"),
+            "tier": spec.get("tier"),
+            "datasetId": spec.get("datasetId"),
+            "license": spec.get("license"),
+            "source": spec.get("source"),
+        }
+        item.update(extra)
+        slices.append(item)
+    return slices
+
+
+def _chembl_total(spec: dict[str, Any]) -> int:
+    payload = json.loads(fetch_text(_chembl_url(spec, 0, 1)))
+    return int((payload.get("page_meta") or {}).get("total_count") or len(payload.get("activities") or []))
+
+
+def _load_chembl_ligand_batches(spec: dict[str, Any]) -> list[dict[str, Any]]:
+    total = _chembl_total(spec)
+    pdb_id = spec.get("pdbId") or "1M17"
+    target = spec.get("targetChemblId") or "CHEMBL203"
+    return _batch_slices(
+        total,
+        spec,
+        lambda start, count: {
+            "id": f"{pdb_id}-acts-{start}",
+            "label": f"{target} activities {start + 1}–{start + count}",
+            "ligandIndex": start,
+            "ligandStart": start,
+            "ligandCount": count,
+            "activityStart": start,
+            "activityCount": count,
+            "pdbId": pdb_id,
+            "ligandResidue": spec.get("ligandResidue"),
+            "targetChemblId": target,
+            "url": spec.get("pdbUrl") or f"https://files.rcsb.org/download/{pdb_id}.pdb",
+        },
+    )
+
+
+def _load_chembl_assay_batches(spec: dict[str, Any]) -> list[dict[str, Any]]:
+    total = _chembl_total(spec)
+    assay = spec.get("assayChemblId") or "assay"
+    return _batch_slices(
+        total,
+        spec,
+        lambda start, count: {
+            "id": f"{assay}-acts-{start}-{start + count}",
+            "label": f"{assay} activities {start}–{start + count}",
+            "start": start,
+            "end": start + count,
+            "size": count,
+            "activityStart": start,
+            "activityCount": count,
+            "assayChemblId": assay,
+            "radius": spec.get("radius") or 2,
+        },
+    )
+
+
+def _parse_ndbc_index(html: str, spec: dict[str, Any]) -> list[dict[str, Any]]:
+    year = str(spec.get("year") or "2023")
+    names = re.findall(r'href="([^"]+)"', html or "", flags=re.I)
+    files = []
+    for name in names:
+        file = name.split("/")[-1]
+        if re.fullmatch(rf"[0-9A-Za-z]+h{year}\.txt\.gz", file, flags=re.I):
+            files.append(file)
+    unique = sorted(set(files))
+    base = str(spec.get("baseUrl") or "https://www.ndbc.noaa.gov/data/historical/stdmet").rstrip("/")
+    out = []
+    for index, file in enumerate(unique):
+        station = re.sub(rf"h{year}\.txt\.gz$", "", file, flags=re.I)
+        out.append(
+            {
+                "index": index,
+                "id": station,
+                "label": f"NOAA buoy {station}",
+                "station": station,
+                "year": int(year),
+                "file": file,
+                "url": f"{base}/{file}",
+                "tier": spec.get("tier"),
+                "datasetId": spec.get("datasetId") or "ndbc",
+                "license": spec.get("license") or "US Government work, public domain",
+                "source": spec.get("source") or "NOAA NDBC",
+            }
+        )
+    return out
+
+
+def _parse_static_slices(spec: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = spec.get("slices") if isinstance(spec.get("slices"), list) else []
+    out = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        item = {
+            "index": index,
+            "tier": spec.get("tier") or row.get("tier"),
+            "datasetId": spec.get("datasetId") or row.get("datasetId"),
+            "license": spec.get("license") or row.get("license"),
+            "source": spec.get("source") or row.get("source"),
+        }
+        item.update(row)
+        out.append(item)
+    return out
+
+
+def _json_array_count(spec: dict[str, Any]) -> int | None:
+    expected = spec.get("expectedCount")
+    return int(expected) if expected else None
+
+
+def _load_json_array_batches(spec: dict[str, Any]) -> list[dict[str, Any]]:
+    raw = fetch_bytes(str(spec.get("url")))
+    if spec.get("zipEntry"):
+        import io
+        import zipfile
+
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            names = [name for name in archive.namelist() if name.endswith(str(spec["zipEntry"])) or name == spec["zipEntry"]]
+            if not names:
+                raise RuntimeError("JARVIS zip is missing " + str(spec["zipEntry"]))
+            text = archive.read(names[0]).decode("utf-8", errors="replace")
+    else:
+        text = raw.decode("utf-8", errors="replace")
+    payload = json.loads(text.replace("NaN", "null"))
+    rows = payload if isinstance(payload, list) else []
+    prefix = spec.get("idPrefix") or "batch"
+    label_prefix = spec.get("labelPrefix") or "batch"
+    size = int(spec.get("batchSize") or 2000)
+    return _batch_slices(
+        len(rows),
+        spec,
+        lambda start, count: {
+            "id": f"{prefix}-{start}-{start + count}",
+            "label": f"{label_prefix} #{(start // size) + 1}",
+            "start": start,
+            "end": start + count,
+            "size": count,
+            "pass": spec.get("pass") or "screen",
+            "snapshot": spec.get("snapshot"),
+            "url": spec.get("url"),
+            "zipEntry": spec.get("zipEntry"),
+        },
+    )
 
 
 def records_are_sweep(records: Any) -> bool:
@@ -236,6 +526,13 @@ def count_remote_catalog(records: Any, tier: int) -> int:
             for source in spec.get("sources") or []:
                 base += count_remote_catalog(source, tier)
             total += base * len(_sweep_configs(spec))
+        elif kind == "json-array-batches" and spec.get("expectedCount"):
+            size = int(spec.get("batchSize") or 2000)
+            total += (int(spec["expectedCount"]) + size - 1) // size
+        elif kind == "chembl-ligand-batches" or kind == "chembl-assay-batches":
+            size = int(spec.get("batchSize") or 32)
+            count = _chembl_total(spec)
+            total += (count + size - 1) // size if count else 0
         else:
             total += len(load_remote_catalog(spec, tier))
     return total
@@ -253,6 +550,16 @@ def load_remote_catalog(records: Any, tier: int) -> list[dict[str, Any]]:
             slices.extend(_parse_openneuro(_openneuro_keys(spec), tier_spec))
         elif kind == "nemar-manifest":
             slices.extend(_parse_nemar(json.loads(fetch_text(str(spec.get("url")))), tier_spec))
+        elif kind == "chembl-ligand-batches":
+            slices.extend(_load_chembl_ligand_batches(tier_spec))
+        elif kind == "chembl-assay-batches":
+            slices.extend(_load_chembl_assay_batches(tier_spec))
+        elif kind == "ndbc-stdmet-index":
+            slices.extend(_parse_ndbc_index(fetch_text(str(spec.get("url"))), tier_spec))
+        elif kind == "json-array-batches":
+            slices.extend(_load_json_array_batches(tier_spec))
+        elif kind == "static-slices":
+            slices.extend(_parse_static_slices(tier_spec))
         elif kind == "parameter-sweep":
             base: list[dict[str, Any]] = []
             for source in spec.get("sources") or []:

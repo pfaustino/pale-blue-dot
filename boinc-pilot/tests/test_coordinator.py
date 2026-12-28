@@ -559,7 +559,7 @@ class OnlineCoordinatorTests(unittest.TestCase):
             stats = app.store.stats()
             materialized = stats["total_work_units"]
             self.assertLess(materialized, 1000, materialized)
-            self.assertTrue(app.wait_for_catalog(180), app.store.catalog_error)
+            self.assertTrue(app.wait_for_catalog(300), app.store.catalog_error)
             overlay = app.planner.stats_overlay(app.store.stats().get("causes") or [])
             by_cause = {row["cause_id"]: row["total"] for row in overlay}
             materialized_by_cause = {row["cause_id"]: row["materialized"] for row in overlay}
@@ -571,7 +571,13 @@ class OnlineCoordinatorTests(unittest.TestCase):
             self.assertFalse(app.store.catalog_expanding)
             self.assertTrue(app.store.catalog_ready)
             self.assertGreaterEqual(by_cause["lung-cancer"], 20)
+            self.assertGreater(by_cause["lung-cancer"], 20)
             self.assertGreaterEqual(by_cause["parkinsons"], 471)
+            self.assertGreater(by_cause["parkinsons"], 471)
+            self.assertGreater(by_cause["alzheimers"], 176)
+            self.assertGreater(by_cause["climate-oceans"], 44)
+            self.assertGreater(by_cause["antimicrobial-resistance"], 44)
+            self.assertGreater(by_cause["clean-energy"], 76)
             print("online catalog units:", json.dumps(by_cause, sort_keys=True))
             print("online materialized units:", json.dumps(materialized_by_cause, sort_keys=True))
         finally:
