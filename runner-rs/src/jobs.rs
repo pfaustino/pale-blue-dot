@@ -66,9 +66,12 @@ fn elem_code(elem: &str) -> i32 {
     }
 }
 
-fn parse_pdb(text: &str) -> (Vec<(String, f64, f64, f64)>, Vec<(String, f64, f64, f64)>) {
+fn parse_pdb_residue(text: &str, ligand_residue: Option<&str>) -> (Vec<(String, f64, f64, f64)>, Vec<(String, f64, f64, f64)>) {
     let mut protein = Vec::new();
     let mut ligand = Vec::new();
+    let mut fallback: Vec<(String, String, f64, f64, f64)> = Vec::new();
+    let skip = ["HOH", "WAT", "SO4", "PO4", "GOL", "EDO", "NA", "CL", "MG", "ZN", "CA", "K"];
+    let wanted = ligand_residue.unwrap_or("").trim();
     for line in text.lines() {
         if line.starts_with("ATOM") && line.len() >= 54 {
             let alt = line.chars().nth(16).unwrap_or(' ');
@@ -90,7 +93,8 @@ fn parse_pdb(text: &str) -> (Vec<(String, f64, f64, f64)>, Vec<(String, f64, f64
                 line[38..46].trim().parse().unwrap_or(0.0),
                 line[46..54].trim().parse().unwrap_or(0.0),
             ));
-        } else if line.starts_with("HETATM") && line.get(17..20).map(|s| s.trim()) == Some("AQ4") {
+        } else if line.starts_with("HETATM") && line.len() >= 54 {
+            let res = line.get(17..20).unwrap_or("").trim().to_string();
             let elem = line
                 .get(76..78)
                 .map(|s| s.trim())
@@ -100,12 +104,30 @@ fn parse_pdb(text: &str) -> (Vec<(String, f64, f64, f64)>, Vec<(String, f64, f64
             if elem == "H" {
                 continue;
             }
-            ligand.push((
+            let atom = (
                 elem,
                 line[30..38].trim().parse().unwrap_or(0.0),
                 line[38..46].trim().parse().unwrap_or(0.0),
                 line[46..54].trim().parse().unwrap_or(0.0),
-            ));
+            );
+            if (!wanted.is_empty() && res == wanted) || (wanted.is_empty() && res == "AQ4") {
+                ligand.push(atom);
+            } else if !skip.contains(&res.as_str()) {
+                fallback.push((res, atom.0, atom.1, atom.2, atom.3));
+            }
+        }
+    }
+    if ligand.is_empty() && !fallback.is_empty() {
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for item in &fallback {
+            *counts.entry(item.0.clone()).or_insert(0) += 1;
+        }
+        if let Some((best, _)) = counts.into_iter().max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0))) {
+            for item in fallback {
+                if item.0 == best {
+                    ligand.push((item.1, item.2, item.3, item.4));
+                }
+            }
         }
     }
     (protein, ligand)
@@ -159,25 +181,55 @@ fn write_atom(buf: &mut [i32], offset: usize, atom: &(String, f64, f64, f64)) {
 
 fn prepare_lung(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
     let off = offline();
+    let slice = unit.get("slice").cloned().unwrap_or(Value::Null);
+    let pdb_id = slice.get("pdbId").and_then(|v| v.as_str()).unwrap_or("1M17");
+    let target = slice.get("targetChemblId").and_then(|v| v.as_str()).unwrap_or("CHEMBL203");
+    let ligand_residue = slice.get("ligandResidue").and_then(|v| v.as_str());
+    let pdb_url = format!("https://files.rcsb.org/download/{pdb_id}.pdb");
+    let pdb_file = format!("{pdb_id}.pdb");
     let pdb = get_dataset(
         data_dir,
         "lung-cancer",
-        "1M17.pdb",
-        Some("https://files.rcsb.org/download/1M17.pdb"),
-        Some("5b020cd186307d657de80611793554b074f6936a3443d33f81d9b1a58004962e"),
+        &pdb_file,
+        Some(&pdb_url),
+        if pdb_id == "1M17" {
+            Some("5b020cd186307d657de80611793554b074f6936a3443d33f81d9b1a58004962e")
+        } else {
+            None
+        },
         off,
-        fixture_path("lung-cancer", "1M17.pdb").as_deref(),
+        fixture_path("lung-cancer", &pdb_file)
+            .or_else(|| fixture_path("lung-cancer", "1M17.pdb"))
+            .as_deref(),
     )?;
+    let activity_start = slice.get("activityStart").and_then(|v| v.as_u64());
+    let activity_count = slice.get("activityCount").and_then(|v| v.as_u64()).unwrap_or(32);
+    let page_limit = if activity_start.is_some() {
+        activity_count.max(1)
+    } else if slice.get("tier").and_then(|v| v.as_u64()).unwrap_or(1) >= 3 {
+        1000
+    } else {
+        100
+    };
+    let chembl_offset = activity_start.unwrap_or(0);
+    let chembl_url = format!(
+        "https://www.ebi.ac.uk/chembl/api/data/activity.json?target_chembl_id={target}&standard_type=IC50&limit={page_limit}&offset={chembl_offset}"
+    );
+    let chembl_file = if target == "CHEMBL203" && page_limit == 100 {
+        "chembl-egfr-ic50.json".to_string()
+    } else {
+        format!("chembl-{target}-ic50.json")
+    };
     let chembl = get_dataset(
         data_dir,
         "lung-cancer",
-        "chembl-egfr-ic50.json",
-        Some("https://www.ebi.ac.uk/chembl/api/data/activity.json?target_chembl_id=CHEMBL203&standard_type=IC50&limit=100&offset=0"),
+        &chembl_file,
+        Some(&chembl_url),
         None,
         off,
         fixture_path("lung-cancer", "chembl-egfr-ic50.json").as_deref(),
     )?;
-    let parsed = parse_pdb(&fs::read_to_string(&pdb.path)?);
+    let parsed = parse_pdb_residue(&fs::read_to_string(&pdb.path)?, ligand_residue);
     let crystal_c = centroid(&parsed.1);
     let pocket: Vec<_> = parsed
         .0
@@ -197,15 +249,16 @@ fn prepare_lung(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
         .or_else(|| slice_preview.get("ligandIndex").and_then(|v| v.as_u64()))
         .unwrap_or(0)
         + slice_preview.get("ligandCount").and_then(|v| v.as_u64()).unwrap_or(1);
-    if !off {
-        let mut offset = 100u64;
-        while (activities.len() as u64) < needed.saturating_mul(4) && offset < 2000 {
+    if !off && activity_start.is_none() {
+        let mut offset = page_limit as u64;
+        let max_offset = if page_limit == 1000 { 40000 } else { 2000 };
+        while offset < max_offset && (page_limit == 1000 || (activities.len() as u64) < needed.saturating_mul(4)) {
             let page = get_dataset(
                 data_dir,
                 "lung-cancer",
-                &format!("chembl-egfr-ic50-{offset}.json"),
+                &format!("chembl-{target}-ic50-{offset}.json"),
                 Some(&format!(
-                    "https://www.ebi.ac.uk/chembl/api/data/activity.json?target_chembl_id=CHEMBL203&standard_type=IC50&limit=100&offset={offset}"
+                    "https://www.ebi.ac.uk/chembl/api/data/activity.json?target_chembl_id={target}&standard_type=IC50&limit={page_limit}&offset={offset}"
                 )),
                 None,
                 false,
@@ -220,7 +273,7 @@ fn prepare_lung(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
                 break;
             }
             activities.extend(more);
-            offset += 100;
+            offset += page_limit as u64;
         }
     }
     let mut ligands_meta = Vec::new();
@@ -252,13 +305,24 @@ fn prepare_lung(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
             .cmp(b.get("molecule_chembl_id").and_then(|v| v.as_str()).unwrap_or(""))
     });
     let slice = unit.get("slice").cloned().unwrap_or(Value::Null);
-    let start = slice
-        .get("ligandStart")
-        .and_then(|v| v.as_u64())
-        .or_else(|| slice.get("ligandIndex").and_then(|v| v.as_u64()))
-        .unwrap_or_else(|| unit.get("unitIndex").and_then(|v| v.as_u64()).unwrap_or(1).saturating_sub(1))
-        as usize;
-    let count = slice.get("ligandCount").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+    let activity_slice = slice.get("activityStart").is_some();
+    let start = if activity_slice {
+        0
+    } else {
+        slice
+            .get("ligandStart")
+            .and_then(|v| v.as_u64())
+            .or_else(|| slice.get("ligandIndex").and_then(|v| v.as_u64()))
+            .unwrap_or_else(|| unit.get("unitIndex").and_then(|v| v.as_u64()).unwrap_or(1).saturating_sub(1)) as usize
+    };
+    let count = if activity_slice {
+        ligands_meta.len()
+    } else {
+        slice.get("ligandCount").and_then(|v| v.as_u64()).unwrap_or(1) as usize
+    };
+    if ligands_meta.is_empty() {
+        return Err(anyhow!("lung-cancer catalog slice has no usable ChEMBL ligands"));
+    }
     if start >= ligands_meta.len() {
         return Err(anyhow!("lung-cancer catalog slice {start} is past the available ligands"));
     }
@@ -783,6 +847,29 @@ fn parse_gait(text: &str) -> Vec<(f64, f64, f64)> {
     rows
 }
 
+fn parse_stride_series(text: &str) -> Vec<f64> {
+    let mut strides = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let p: Vec<f64> = line.split_whitespace().filter_map(|s| s.parse().ok()).collect();
+        if p.len() == 1 && (0.5..=2.5).contains(&p[0]) {
+            strides.push(p[0]);
+        } else if p.len() == 2 && (0.5..=2.5).contains(&p[1]) {
+            strides.push(p[1]);
+        } else if p.len() >= 3 {
+            if (0.5..=2.5).contains(&p[1]) {
+                strides.push(p[1]);
+            }
+            if (0.5..=2.5).contains(&p[2]) {
+                strides.push(p[2]);
+            }
+        }
+    }
+    strides
+}
+
 fn stride_intervals(rows: &[(f64, f64, f64)], left: bool) -> Vec<f64> {
     if rows.len() < 50 {
         return Vec::new();
@@ -822,11 +909,18 @@ fn prepare_parkinsons(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
         fixture_path("parkinsons", "parkinsons.data").as_deref(),
     )?;
     let gait_name = unit.get("slice").and_then(|s| s.get("file")).and_then(|v| v.as_str()).unwrap_or("GaCo01_01.txt");
+    let gait_url = unit
+        .get("slice")
+        .and_then(|s| s.get("url"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("https://physionet.org/files/gaitpdb/1.0.0/{gait_name}"));
+    let cache_name = gait_name.replace(['/', '\\'], "_");
     let gait = get_dataset(
         data_dir,
         "parkinsons",
-        gait_name,
-        Some(&format!("https://physionet.org/files/gaitpdb/1.0.0/{gait_name}")),
+        &cache_name,
+        Some(&gait_url),
         if gait_name == "GaCo01_01.txt" {
             Some("81bcedc0f72c1c6804d7830627431a6c1b76e9ddb42de0cf1ae2f418848c13a4")
         } else {
@@ -834,12 +928,19 @@ fn prepare_parkinsons(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
         },
         off,
         fixture_path("parkinsons", gait_name)
+            .or_else(|| fixture_path("parkinsons", Path::new(gait_name).file_name().and_then(|s| s.to_str()).unwrap_or(gait_name)))
             .or_else(|| fixture_path("parkinsons", "GaCo01_01.txt"))
             .as_deref(),
     )?;
-    let rows = parse_gait(&fs::read_to_string(&gait.path)?);
-    let mut strides = stride_intervals(&rows, true);
-    strides.extend(stride_intervals(&rows, false));
+    let gait_text = fs::read_to_string(&gait.path)?;
+    let rows = parse_gait(&gait_text);
+    let strides = if rows.is_empty() {
+        parse_stride_series(&gait_text)
+    } else {
+        let mut values = stride_intervals(&rows, true);
+        values.extend(stride_intervals(&rows, false));
+        values
+    };
     let input: Vec<i32> = strides.iter().map(|s| (s * 1_000_000.0).round() as i32).collect();
     let voice_text = fs::read_to_string(&voice.path)?;
     Ok(PreparedJob {
@@ -1060,13 +1161,17 @@ fn prepare_alzheimers(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
         for s in 0..pnts {
             channel.push(*data.get(c + nbchan * s).unwrap_or(&0.0));
         }
-        let use_len = if off {
-            channel.len()
+        let windowed = slice.and_then(|s| s.get("windowStart")).is_some();
+        let window_start = slice.and_then(|s| s.get("windowStart")).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let window_sec = slice.and_then(|s| s.get("windowSec")).and_then(|v| v.as_f64()).unwrap_or(60.0);
+        let start = if windowed { ((window_start * srate) as usize).min(channel.len()) } else { 0 };
+        let use_len = if off && !windowed {
+            channel.len().saturating_sub(start)
         } else {
-            channel.len().min((srate * 60.0) as usize)
+            channel.len().saturating_sub(start).min((srate * window_sec) as usize)
         };
         pnts_use = use_len;
-        for value in channel.into_iter().take(use_len) {
+        for value in channel.into_iter().skip(start).take(use_len) {
             samples.push((value * 1000.0).round());
         }
     }
@@ -1456,21 +1561,54 @@ fn pack_fp(fp: &[u8]) -> Vec<i32> {
 
 fn prepare_amr(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
     let off = offline();
-    let got = get_dataset(
-        data_dir,
-        "antimicrobial-resistance",
-        "coadd.json",
-        Some("https://www.ebi.ac.uk/chembl/api/data/activity.json?assay_chembl_id=CHEMBL4296188&limit=1000&offset=0"),
-        None,
-        off,
-        fixture_path("antimicrobial-resistance", "coadd.json").as_deref(),
-    )?;
-    let json: Value = serde_json::from_str(&fs::read_to_string(&got.path)?)?;
+    let slice = unit.get("slice").cloned().unwrap_or(Value::Null);
+    let assay = slice.get("assayChemblId").and_then(|v| v.as_str()).unwrap_or("CHEMBL4296188");
+    let tier = slice.get("tier").and_then(|v| v.as_u64()).unwrap_or(1);
+    let mut activities = Vec::new();
+    let mut got_sha = None;
+    let mut got_url = None;
+    let mut offset = slice.get("activityStart").and_then(|v| v.as_u64()).unwrap_or(0);
+    loop {
+        let file_name = if off {
+            "coadd.json".to_string()
+        } else {
+            format!("{}-{offset}.json", assay.to_ascii_lowercase())
+        };
+        let url = format!("https://www.ebi.ac.uk/chembl/api/data/activity.json?assay_chembl_id={assay}&limit=1000&offset={offset}");
+        let got = get_dataset(
+            data_dir,
+            "antimicrobial-resistance",
+            &file_name,
+            Some(&url),
+            None,
+            off,
+            fixture_path("antimicrobial-resistance", "coadd.json").as_deref(),
+        )?;
+        got_sha = Some(got.sha256.clone());
+        got_url = got.url.clone();
+        let json: Value = serde_json::from_str(&fs::read_to_string(&got.path)?)?;
+        let page = json.get("activities").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let empty = page.is_empty();
+        activities.extend(page);
+        if off || slice.get("activityStart").is_some() || tier < 3 || empty || offset >= 50000 {
+            break;
+        }
+        offset += 1000;
+    }
     let mut by_mol: HashMap<String, (String, Vec<f64>)> = HashMap::new();
-    for a in json.get("activities").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
+    for a in activities {
         let id = a.get("molecule_chembl_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let smiles = a.get("canonical_smiles").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let val = a.get("standard_value").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+        let mut val = a.get("standard_value").and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+        if a.get("standard_type").and_then(|v| v.as_str()).map(|s| s.eq_ignore_ascii_case("MIC")).unwrap_or(false) {
+            if let Some(raw) = val {
+                let units = a.get("standard_units").and_then(|v| v.as_str()).unwrap_or("");
+                let ug = if units.to_ascii_lowercase().contains("nm") { raw / 1000.0 } else { raw };
+                val = Some(if ug <= 32.0 { 100.0 } else { 0.0 });
+            }
+        } else if a.get("standard_type").and_then(|v| v.as_str()).map(|s| !s.to_ascii_lowercase().contains("inhibition")).unwrap_or(false) {
+            continue;
+        }
         if id.is_empty() || smiles.is_empty() || val.is_none() {
             continue;
         }
@@ -1504,8 +1642,9 @@ fn prepare_amr(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
         prepared: json!({
             "mols": mols.iter().map(|m| json!({"id": m.0, "smiles": m.1, "inhibition": m.2})).collect::<Vec<_>>(),
             "activeCount": active_index.len(),
-            "sha": got.sha256,
-            "url": got.url,
+            "sha": got_sha,
+            "url": got_url,
+            "assay": assay,
             "slice": unit.get("slice").cloned().unwrap_or(Value::Null),
         }),
         input,
@@ -1541,7 +1680,7 @@ fn finish_amr(prepared: &Value, out: &[i32]) -> Result<Value> {
     Ok(finalize(json!({
         "workload": "abaumannii-similarity-screen-v1",
         "researchCause": "antimicrobial-resistance",
-        "dataset": {"source": "ChEMBL_37", "assay": "CHEMBL4296188", "activeThresholdPct": 20, "note": "Active threshold ≥ 20% inhibition"},
+        "dataset": {"source": "ChEMBL_37", "assay": prepared.get("assay").cloned().unwrap_or(json!("CHEMBL4296188")), "activeThresholdPct": 20, "note": "Active threshold ≥ 20% inhibition"},
         "fingerprint": {"type": "morgan-like", "radius": 2, "bits": 2048, "hash": "fnv1a"},
         "inputs": [{"file": "coadd-0.json", "url": prepared.get("url"), "sha256": prepared.get("sha"), "license": "CC BY-SA 3.0"}],
         "referenceActives": {"count": prepared.get("activeCount")},
@@ -1550,7 +1689,7 @@ fn finish_amr(prepared: &Value, out: &[i32]) -> Result<Value> {
         "slice": slice.get("progress").cloned().unwrap_or(Value::Null),
         "batch": {"start": slice.get("start").cloned().unwrap_or(json!(0)), "end": slice.get("end").cloned().unwrap_or(json!(mols.len())), "molecules": mols.len()},
         "summary": format!("batch {}–{}", slice.get("start").and_then(|v| v.as_u64()).unwrap_or(0), slice.get("end").and_then(|v| v.as_u64()).unwrap_or(mols.len() as u64)),
-        "inputLabel": format!("{}ChEMBL CHEMBL4296188", slice.get("progress").and_then(|v| v.as_str()).map(|s| format!("{s} · ")).unwrap_or_default()),
+        "inputLabel": format!("{}ChEMBL {}", slice.get("progress").and_then(|v| v.as_str()).map(|s| format!("{s} · ")).unwrap_or_default(), prepared.get("assay").and_then(|v| v.as_str()).unwrap_or("CHEMBL4296188")),
     })))
 }
 
@@ -1564,18 +1703,49 @@ fn num(v: &Value) -> Option<f64> {
     v.as_str().and_then(|s| if s == "na" || s == "NaN" { None } else { s.parse().ok() })
 }
 
+fn jarvis_json_text(path: &Path, zip_entry: &str) -> Result<String> {
+    let bytes = fs::read(path)?;
+    if bytes.starts_with(b"PK") {
+        let entries = crate::zip::read_zip_entries(&bytes)?;
+        let entry = entries
+            .iter()
+            .find(|item| item.name.ends_with(zip_entry) || item.name == zip_entry)
+            .ok_or_else(|| anyhow!("JARVIS zip is missing {zip_entry}"))?;
+        let payload = crate::zip::extract_entry(&bytes, entry)?;
+        return Ok(String::from_utf8_lossy(&payload).replace("NaN", "null"));
+    }
+    Ok(String::from_utf8_lossy(&bytes).replace("NaN", "null"))
+}
+
 fn prepare_clean(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
     let off = offline();
+    let slice = unit.get("slice").cloned().unwrap_or(Value::Null);
+    let snapshot = slice.get("snapshot").and_then(|v| v.as_str()).unwrap_or("jdft_3d-12-12-2022");
+    let zip_entry = slice
+        .get("zipEntry")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("{snapshot}.json"));
+    let url = slice.get("url").and_then(|v| v.as_str()).unwrap_or(if snapshot.contains("2025") {
+        "https://ndownloader.figshare.com/files/64391379"
+    } else {
+        "https://ndownloader.figshare.com/files/38521619"
+    });
+    let file_name = if off {
+        "jarvis-sample.json".to_string()
+    } else {
+        format!("{snapshot}.json.zip")
+    };
     let got = get_dataset(
         data_dir,
         "clean-energy",
-        "jarvis-sample.json",
-        Some("https://ndownloader.figshare.com/files/38521619"),
+        &file_name,
+        Some(url),
         None,
         off,
         fixture_path("clean-energy", "jarvis-sample.json").as_deref(),
     )?;
-    let text = fs::read_to_string(&got.path)?.replace("NaN", "null");
+    let text = jarvis_json_text(&got.path, &zip_entry)?;
     let mut materials: Vec<Value> = serde_json::from_str(&text)?;
     materials.sort_by(|a, b| a.get("jid").and_then(|v| v.as_str()).unwrap_or("").cmp(b.get("jid").and_then(|v| v.as_str()).unwrap_or("")));
     let start = unit.get("slice").and_then(|s| s.get("start")).and_then(|v| v.as_u64()).unwrap_or(0) as usize;

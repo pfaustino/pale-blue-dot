@@ -233,7 +233,10 @@ class CatalogPlanner:
 
     def _count_remaining_tiers(self, generation: int, stop: threading.Event) -> None:
         errors: list[str] = []
-        for cause_id in self._cause_ids():
+        cause_ids = self._cause_ids()
+        if "epilepsy" in cause_ids:
+            cause_ids = ["epilepsy"] + [cause_id for cause_id in cause_ids if cause_id != "epilepsy"]
+        for cause_id in cause_ids:
             for tier in range(2, self._max_tier(cause_id) + 1):
                 if not self._generation_active(generation, stop):
                     return
