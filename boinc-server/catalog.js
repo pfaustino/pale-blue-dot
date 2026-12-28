@@ -843,4 +843,82 @@ function recordsSpec(causeId, tier) {
   return null;
 }
 
-module.exports = { slicesFor, catalogSize, sliceAt, expansionSlices, tierLabel, maxTier, recordsSpec, EPILEPSY_FILES };
+const EPILEPSY_TIER_MISSIONS = {
+  1: {
+    studyTitle: "CHB-MIT scalp EEG seizure detection",
+    dataset: "PhysioNet CHB-MIT",
+    license: "ODC-BY 1.0",
+  },
+  2: {
+    studyTitle: "Full CHB-MIT scalp EEG seizure detection",
+    dataset: "PhysioNet CHB-MIT",
+    license: "ODC-BY 1.0",
+  },
+  3: {
+    studyTitle: "SeizeIT2 wearable behind-the-ear EEG seizure detection",
+    dataset: "OpenNeuro ds005873",
+    license: "CC0",
+  },
+  4: {
+    studyTitle: "RNS System implantable iEEG seizure recordings",
+    dataset: "OpenNeuro ds007095",
+    license: "CC0",
+  },
+  5: {
+    studyTitle: "Penn 3T-7T epilepsy iEEG recordings",
+    dataset: "NEMAR nm000454",
+    license: "CC BY 4.0",
+  },
+  6: {
+    studyTitle: "Helsinki neonatal seizures and Siena scalp EEG",
+    dataset: "NEMAR nm001121 · PhysioNet Siena Scalp EEG",
+    license: "CC BY 4.0",
+  },
+  7: {
+    studyTitle: "Additional CC0/CC-BY OpenNeuro and NEMAR epilepsy corpora",
+    dataset: "OpenNeuro and NEMAR epilepsy EEG/iEEG",
+    license: "CC0 / CC BY 4.0",
+  },
+  8: {
+    studyTitle: "32-configuration line-length parameter sweep",
+    dataset: "CHB-MIT + SeizeIT2 + RNS + Penn + Helsinki + Siena",
+    license: "mixed",
+  },
+};
+
+function firstRecord(records) {
+  if (!records) return null;
+  return Array.isArray(records) ? records[0] || null : records;
+}
+
+function tierMission(causeId, tier, cause) {
+  const n = Number(tier) || 1;
+  if (causeId === "epilepsy") {
+    return EPILEPSY_TIER_MISSIONS[n] || EPILEPSY_TIER_MISSIONS[1];
+  }
+  if (causeId === "alzheimers" && n >= 2) {
+    return {
+      studyTitle: "Raw OpenNeuro ds004504 resting EEG",
+      dataset: "OpenNeuro ds004504 raw",
+      license: "CC0",
+    };
+  }
+  const rec = firstRecord(recordsSpec(causeId, n));
+  return {
+    studyTitle: (cause && cause.studyTitle) || tierLabel(causeId, n),
+    dataset: (rec && rec.source) || (cause && cause.dataset) || "",
+    license: (rec && rec.license) || (cause && cause.license) || "",
+  };
+}
+
+module.exports = {
+  slicesFor,
+  catalogSize,
+  sliceAt,
+  expansionSlices,
+  tierLabel,
+  tierMission,
+  maxTier,
+  recordsSpec,
+  EPILEPSY_FILES,
+};

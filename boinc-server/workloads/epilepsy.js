@@ -192,7 +192,22 @@ function cacheName(slice, file) {
 
 function sliceUrl(slice, file, caseId) {
   if (slice && slice.url) return slice.url;
-  return "https://physionet.org/files/chbmit/1.0.0/" + caseId + "/" + file;
+  const datasetId = String((slice && slice.datasetId) || "").toLowerCase();
+  const rel = String((slice && (slice.file || slice.id)) || file || "");
+  if (datasetId === "siena" || /^PN\d+\//i.test(rel) || /siena/i.test(String((slice && slice.source) || ""))) {
+    return "https://physionet.org/files/siena-scalp-eeg/1.0.0/" + rel.replace(/^siena\//, "");
+  }
+  if (/^ds\d+\//i.test(rel) || /^ds\d+$/i.test(datasetId)) {
+    const key = /^ds\d+\//i.test(rel) ? rel : datasetId + "/" + rel.replace(/^\//, "");
+    return "https://s3.amazonaws.com/openneuro.org/" + key;
+  }
+  if (/^nm\d+/i.test(datasetId) || /^nm\d+/i.test(rel)) {
+    throw new Error("NEMAR slice is missing a download URL for " + (rel || file));
+  }
+  if (isChbmitSlice(slice) || /^chb\d+\//i.test(rel) || !datasetId) {
+    return "https://physionet.org/files/chbmit/1.0.0/" + caseId + "/" + file;
+  }
+  throw new Error("epilepsy slice is missing a download URL for dataset " + datasetId + " file " + rel);
 }
 
 function readEdfFile(filePath) {
@@ -425,4 +440,5 @@ module.exports = {
   prepareWebgpuJob,
   finishWebgpuJob,
   isChbmitSlice,
+  sliceUrl,
 };

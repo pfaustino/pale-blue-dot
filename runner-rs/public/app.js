@@ -372,9 +372,10 @@ function render(status) {
   document.getElementById("researchCauseName").textContent = missionName;
   document.getElementById("researchContext").textContent = currentCause.missionContext || "";
   document.title = missionLead + " " + missionName + " · Pale Blue Dot";
-  document.getElementById("researchStudy").textContent = currentCause.studyTitle || "";
-  document.getElementById("researchDataset").textContent = currentCause.dataset || "";
-  document.getElementById("researchLicense").textContent = currentCause.license || "";
+  const mission = status.mission || {};
+  document.getElementById("researchStudy").textContent = mission.studyTitle || currentCause.studyTitle || "";
+  document.getElementById("researchDataset").textContent = mission.dataset || currentCause.dataset || "";
+  document.getElementById("researchLicense").textContent = mission.license || currentCause.license || "";
   const sliceLine = document.getElementById("researchSlice");
   if (sliceLine) sliceLine.textContent = status.catalogProgress || "";
 

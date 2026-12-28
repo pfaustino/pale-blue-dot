@@ -1,7 +1,7 @@
 use crate::canonical::{finalize, sha256_hex};
 use crate::datasets::{get_dataset, gunzip_file};
 use crate::kernels;
-use crate::line_length::{self, pack_eeg, parse_summary, read_edf, select_channels, window_plan};
+use crate::line_length::{self, pack_eeg, parse_summary, read_edf_file, select_channels, window_plan};
 use crate::paths::{fixture_path, offline};
 use crate::resident::lung_resident_key;
 use anyhow::{anyhow, Result};
@@ -472,6 +472,79 @@ fn finish_lung(prepared: &Value, scores: &[i32]) -> Result<Value> {
     })))
 }
 
+pub fn is_chbmit_slice(slice: &Value) -> bool {
+    let dataset_id = slice
+        .get("datasetId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let source = slice.get("source").and_then(|v| v.as_str()).unwrap_or("");
+    let file = slice
+        .get("file")
+        .or_else(|| slice.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    dataset_id == "chbmit"
+        || source.to_ascii_uppercase().contains("CHB-MIT")
+        || file.to_ascii_lowercase().starts_with("chb") && file.contains('/')
+}
+
+pub fn epilepsy_cache_name(slice: &Value, rel: &str) -> String {
+    let dataset_id = slice
+        .get("datasetId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if is_chbmit_slice(slice) { "chbmit" } else { "epilepsy" });
+    format!("{dataset_id}__{}", rel.replace(['/', '\\'], "__"))
+}
+
+pub fn epilepsy_edf_url(slice: &Value) -> Result<String> {
+    if let Some(url) = slice.get("url").and_then(|v| v.as_str()) {
+        if !url.trim().is_empty() {
+            return Ok(url.to_string());
+        }
+    }
+    let rel = slice
+        .get("file")
+        .or_else(|| slice.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("chb01/chb01_03.edf");
+    let file = rel.rsplit('/').next().unwrap_or(rel);
+    let case_id = slice
+        .get("caseId")
+        .and_then(|v| v.as_str())
+        .unwrap_or(rel.split('/').next().unwrap_or("chb01"));
+    let dataset_id = slice
+        .get("datasetId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let source = slice.get("source").and_then(|v| v.as_str()).unwrap_or("");
+    if dataset_id == "siena" || rel.starts_with("PN") || source.to_ascii_lowercase().contains("siena") {
+        let path = rel.strip_prefix("siena/").unwrap_or(rel);
+        return Ok(format!(
+            "https://physionet.org/files/siena-scalp-eeg/1.0.0/{path}"
+        ));
+    }
+    if rel.starts_with("ds") || dataset_id.starts_with("ds") {
+        let key = if rel.starts_with("ds") {
+            rel.to_string()
+        } else {
+            format!("{dataset_id}/{rel}")
+        };
+        return Ok(format!("https://s3.amazonaws.com/openneuro.org/{key}"));
+    }
+    if dataset_id.starts_with("nm") || rel.starts_with("nm") {
+        anyhow::bail!("NEMAR slice is missing a download URL for {rel}");
+    }
+    if is_chbmit_slice(slice) || rel.starts_with("chb") || dataset_id.is_empty() {
+        return Ok(format!(
+            "https://physionet.org/files/chbmit/1.0.0/{case_id}/{file}"
+        ));
+    }
+    anyhow::bail!("epilepsy slice is missing a download URL for dataset {dataset_id} file {rel}")
+}
+
 fn prepare_epilepsy(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
     let slice = unit.get("slice").cloned().unwrap_or(json!({
         "file": "chb01/chb01_03.edf",
@@ -483,29 +556,40 @@ fn prepare_epilepsy(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
     let case_id = slice.get("caseId").and_then(|v| v.as_str()).unwrap_or(rel.split('/').next().unwrap_or("chb01"));
     let file = rel.split('/').next_back().unwrap_or(rel);
     let off = offline();
-    let summary = get_dataset(
-        data_dir,
-        "epilepsy",
-        &format!("chbmit__{case_id}-summary.txt"),
-        Some(&format!("https://physionet.org/files/chbmit/1.0.0/{case_id}/{case_id}-summary.txt")),
-        None,
-        off,
-        fixture_path("epilepsy", &format!("{case_id}-summary.txt"))
-            .or_else(|| fixture_path("epilepsy", "chb01-summary.txt"))
-            .as_deref(),
-    )
-    .ok();
+    let chbmit = is_chbmit_slice(&slice);
+    let summary = if chbmit {
+        get_dataset(
+            data_dir,
+            "epilepsy",
+            &format!("chbmit__{case_id}-summary.txt"),
+            Some(&format!("https://physionet.org/files/chbmit/1.0.0/{case_id}/{case_id}-summary.txt")),
+            None,
+            off,
+            fixture_path("epilepsy", &format!("{case_id}-summary.txt"))
+                .or_else(|| fixture_path("epilepsy", "chb01-summary.txt"))
+                .as_deref(),
+        )
+        .ok()
+    } else {
+        None
+    };
     let seizures = summary
         .as_ref()
         .and_then(|s| fs::read_to_string(&s.path).ok())
         .map(|text| parse_summary(&text, &file.replace(".edf", "")))
         .unwrap_or_default();
+    let edf_url = epilepsy_edf_url(&slice)?;
+    let cache_name = if chbmit {
+        format!("chbmit__{}", rel.replace('/', "__"))
+    } else {
+        epilepsy_cache_name(&slice, rel)
+    };
     let edf = get_dataset(
         data_dir,
         "epilepsy",
-        &format!("chbmit__{}", rel.replace('/', "__")),
-        Some(&format!("https://physionet.org/files/chbmit/1.0.0/{case_id}/{file}")),
-        if file == "chb01_03.edf" {
+        &cache_name,
+        Some(&edf_url),
+        if file == "chb01_03.edf" && chbmit {
             Some("4c4a95a9b4331aeaadadd538763eb2e735950d9aa615b85ee6246c784be8ae90")
         } else {
             None
@@ -515,8 +599,11 @@ fn prepare_epilepsy(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
             .or_else(|| fixture_path("epilepsy", "chb01_03.edf"))
             .as_deref(),
     )?;
-    let parsed = read_edf(&fs::read(&edf.path)?, Some(1800.0))?;
+    let parsed = read_edf_file(&edf.path, Some(1800.0))?;
     let used = select_channels(&parsed);
+    if used.is_empty() {
+        anyhow::bail!("no EEG channels found in {}", file);
+    }
     let sweep = slice.get("sweepConfig");
     let plan = window_plan(&parsed, &used, sweep);
     let packed = pack_eeg(&used);
@@ -551,7 +638,7 @@ fn prepare_epilepsy(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
             "summarySha": summary.as_ref().map(|s| s.sha256.clone()),
             "summaryUrl": summary.as_ref().and_then(|s| s.url.clone()),
             "summaryName": format!("{case_id}-summary.txt"),
-            "annotated": summary.is_some(),
+            "annotated": summary.is_some() && chbmit,
             "seizures": seizures.iter().map(|(s,e)| json!({"startSec": s, "endSec": e})).collect::<Vec<_>>(),
             "durationSec": parsed.duration_sec,
             "truncateReason": parsed.truncate_reason,
@@ -915,11 +1002,33 @@ fn prepare_alzheimers(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
         fixture_path("alzheimers", "participants.tsv").as_deref(),
     )?;
     let set_name = format!("{sub}_task-eyesclosed_eeg.set");
+    let slice = unit.get("slice");
+    let raw = slice
+        .and_then(|s| s.get("subset"))
+        .and_then(|v| v.as_str())
+        == Some("raw")
+        || slice.and_then(|s| s.get("tier")).and_then(|v| v.as_u64()) == Some(2);
+    let set_url = slice
+        .and_then(|s| s.get("url"))
+        .and_then(|v| v.as_str())
+        .filter(|url| !url.is_empty())
+        .map(|url| url.to_string())
+        .unwrap_or_else(|| {
+            format!(
+                "https://s3.amazonaws.com/openneuro.org/ds004504/{}{sub}/eeg/{set_name}",
+                if raw { "" } else { "derivatives/" }
+            )
+        });
+    let cache_name = if raw {
+        format!("raw-{set_name}")
+    } else {
+        set_name.clone()
+    };
     let set_file = get_dataset(
         data_dir,
         "alzheimers",
-        &set_name,
-        Some(&format!("https://s3.amazonaws.com/openneuro.org/ds004504/derivatives/{sub}/eeg/{set_name}")),
+        &cache_name,
+        Some(&set_url),
         None,
         off,
         fixture_path("alzheimers", &set_name)

@@ -104,6 +104,7 @@ function buildProject() {
     const tiers = {
       1: {
         label: withOffline(false, () => catalog.tierLabel(cause.id, 1)),
+        mission: catalog.tierMission(cause.id, 1, cause),
         slices: withOffline(false, () => catalog.slicesFor(cause.id)),
         offlineSlices: withOffline(true, () => catalog.slicesFor(cause.id)),
       },
@@ -112,6 +113,7 @@ function buildProject() {
       const records = catalog.recordsSpec(cause.id, tier) || (tier === 2 ? cause.records || null : null);
       tiers[tier] = {
         label: withOffline(false, () => catalog.tierLabel(cause.id, tier)),
+        mission: catalog.tierMission(cause.id, tier, cause),
         slices: withOffline(false, () => catalog.expansionSlices(cause.id, tier, liveRecords)),
         offlineSlices: withOffline(true, () => catalog.expansionSlices(cause.id, tier, "")),
         records,

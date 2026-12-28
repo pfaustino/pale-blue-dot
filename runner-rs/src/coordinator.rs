@@ -1,6 +1,6 @@
 use crate::boinc::{ensure_workload_bundle, read_shader, WAITING};
 use crate::canonical::hash_result;
-use crate::catalog::{expansion_slices, max_tier, records_spec, slice_at, slices_for, tier_label};
+use crate::catalog::{expansion_slices, max_tier, records_spec, slice_at, slices_for, tier_label, tier_mission};
 use crate::gpu::{bytes_from_i32, global_gpu, gpu_snapshot, i32_from_bytes};
 use crate::hardware::{detect_gpus, hardware_profile};
 use crate::jobs::{finish_job, prepare_job};
@@ -56,6 +56,8 @@ struct Inner {
     bundle_generation: u64,
     coordinator_stats: Option<Value>,
     quorum_cursor: usize,
+    consecutive_download_failures: u32,
+    source_blocked: bool,
 }
 
 impl Coordinator {
@@ -93,6 +95,8 @@ impl Coordinator {
             bundle_generation: 0,
             coordinator_stats: None,
             quorum_cursor: 0,
+            consecutive_download_failures: 0,
+            source_blocked: false,
         };
         inner.load_state();
         inner.remember_configured_coordinator();
@@ -264,6 +268,7 @@ impl Coordinator {
                     inner.boinc_error = None;
                     inner.adopt_bundle_if_changed(&ready)?;
                     inner.recover_interrupted_units();
+                    inner.requeue_download_failures()?;
                     if ready.source.contains("coordinator-unavailable") {
                         inner.coordinator_status =
                             "The coordinator is temporarily unavailable, possibly during a deploy. Cached workloads are still loaded.".into();
@@ -302,6 +307,10 @@ impl Coordinator {
         self.refresh_quorum_batch(8)?;
         let mut inner = self.inner.lock().unwrap();
         if inner.paused {
+            return Ok(());
+        }
+        if inner.source_blocked {
+            inner.coordinator_status = "Dataset download failed repeatedly. This device stopped leasing new units so a broken source cannot burn through the tier.".into();
             return Ok(());
         }
         if inner.remote.is_some() {
@@ -731,6 +740,9 @@ impl Inner {
         if !self.coordinator_connected {
             return Ok(());
         }
+        if self.source_blocked {
+            return Ok(());
+        }
         if self.units.iter().any(|u| {
             Self::is_remote(u)
                 && self.current_generation_unit(u)
@@ -995,6 +1007,7 @@ impl Inner {
             }
         }
         self.recover_interrupted_units();
+        let _ = self.requeue_download_failures();
     }
 
     fn save(&self) -> Result<()> {
@@ -1650,6 +1663,8 @@ impl Inner {
                     "hashOk": true,
                 });
                 if role == "compute" {
+                    self.consecutive_download_failures = 0;
+                    self.source_blocked = false;
                     self.units[index]["compute"] = record;
                     self.units[index]["sha256"] = json!(digest);
                     if let Some(client) = self.remote.clone() {
@@ -1778,7 +1793,12 @@ impl Inner {
                 }
             }
             Err(err) => {
-                self.quarantine(index, "execution_error", &err.to_string())?;
+                let message = err.to_string();
+                if is_download_failure(&message) {
+                    self.handle_download_failure(index, &message)?;
+                } else {
+                    self.quarantine(index, "execution_error", &message)?;
+                }
             }
         }
         self.active = None;
@@ -1788,6 +1808,8 @@ impl Inner {
 
     fn quarantine(&mut self, index: usize, reason: &str, error: &str) -> Result<()> {
         self.units[index]["status"] = json!("quarantined");
+        self.units[index]["quarantineReason"] = json!(reason);
+        self.units[index]["quarantineError"] = json!(error);
         let unit_id = self.units[index]
             .get("unitId")
             .cloned()
@@ -1800,6 +1822,116 @@ impl Inner {
             "{} quarantined: {error}",
             unit_id.as_str().unwrap_or("unit")
         ));
+        Ok(())
+    }
+
+    fn handle_download_failure(&mut self, index: usize, error: &str) -> Result<()> {
+        self.consecutive_download_failures = self.consecutive_download_failures.saturating_add(1);
+        let unit_id = self.units[index]
+            .get("unitId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unit")
+            .to_string();
+        self.units[index]["status"] = json!("queued");
+        self.units[index]["downloadError"] = json!(error);
+        self.ledger.append(
+            "unit_download_failed",
+            json!({"unitId": unit_id, "error": error, "consecutive": self.consecutive_download_failures}),
+        )?;
+        self.push_log(&format!("{unit_id} download failed; requeued: {error}"));
+        if self.consecutive_download_failures >= 3 {
+            self.source_blocked = true;
+            self.coordinator_status = "Dataset download failed repeatedly. This device stopped leasing new units so a broken source cannot burn through the tier.".into();
+            self.push_log("Stopped leasing after repeated dataset download failures");
+        }
+        Ok(())
+    }
+
+    fn last_quarantine_error(&self, unit_id: &str) -> Option<(String, String)> {
+        self.ledger.entries.iter().rev().find_map(|entry| {
+            if entry.kind != "unit_quarantined" {
+                return None;
+            }
+            if entry.payload.get("unitId").and_then(|v| v.as_str()) != Some(unit_id) {
+                return None;
+            }
+            Some((
+                entry
+                    .payload
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                entry
+                    .payload
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ))
+        })
+    }
+
+    fn requeue_download_failures(&mut self) -> Result<()> {
+        let mut changed = false;
+        let mut keep = Vec::new();
+        let units = std::mem::take(&mut self.units);
+        for unit in units {
+            let status = unit.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if status != "quarantined" {
+                keep.push(unit);
+                continue;
+            }
+            let unit_id = unit.get("unitId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let stored_reason = unit
+                .get("quarantineReason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let stored_error = unit
+                .get("quarantineError")
+                .and_then(|v| v.as_str())
+                .or_else(|| unit.get("downloadError").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string();
+            let (reason, error) = if !stored_error.is_empty() || !stored_reason.is_empty() {
+                (stored_reason, stored_error)
+            } else {
+                self.last_quarantine_error(&unit_id).unwrap_or_default()
+            };
+            let mismatch = matches!(
+                reason.as_str(),
+                "hash_or_exit_failure" | "duplicate_mismatch" | "quorum_mismatch"
+            );
+            if mismatch || !is_download_failure(&error) {
+                keep.push(unit);
+                continue;
+            }
+            self.ledger.append(
+                "unit_requeued",
+                json!({
+                    "unitId": unit_id,
+                    "reason": "download_failure",
+                    "error": error,
+                    "researchCause": unit.get("researchCause"),
+                }),
+            )?;
+            self.push_log(&format!("{unit_id} requeued after download failure"));
+            changed = true;
+            if Self::is_remote(&unit) {
+                // Drop the local copy so the coordinator can lease the same unit again.
+                continue;
+            }
+            let mut restored = unit;
+            restored["status"] = json!("queued");
+            keep.push(restored);
+        }
+        self.units = keep;
+        if changed {
+            self.source_blocked = false;
+            self.consecutive_download_failures = 0;
+            self.save()?;
+        }
         Ok(())
     }
 
@@ -1843,6 +1975,10 @@ impl Inner {
             .unwrap_or("Tier 1")
             .to_string();
         let catalog_progress = catalog_progress_text(active_catalog, self.coordinator_configured());
+        let current_tier = active_catalog
+            .and_then(|catalog| catalog.get("tier").and_then(|v| v.as_u64()))
+            .unwrap_or(1) as u32;
+        let mission = tier_mission(&self.research_cause, current_tier);
         json!({
             "experiment": {
                 "id": "heat-diffusion-sweep",
@@ -1924,6 +2060,12 @@ impl Inner {
             "ledgerTip": self.ledger.last_hash(),
             "coordinatorLogs": self.logs.iter().rev().take(40).cloned().collect::<Vec<_>>(),
             "researchLabel": cause.as_ref().map(|c| c.cause.clone()),
+            "mission": {
+                "studyTitle": mission.get("studyTitle").cloned().unwrap_or(Value::Null),
+                "dataset": mission.get("dataset").cloned().unwrap_or(Value::Null),
+                "license": mission.get("license").cloned().unwrap_or(Value::Null),
+                "tier": current_tier,
+            },
         })
     }
 
@@ -2098,6 +2240,23 @@ fn verified_slice_count(slices: &[Value], units: &[&Value], cause: &str) -> usiz
                 .unwrap_or(false)
         })
         .count()
+}
+
+pub fn is_download_failure(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("http 404")
+        || lower.contains("http 403")
+        || lower.contains("http 401")
+        || lower.contains("http 429")
+        || lower.contains("http 5")
+        || lower.contains("failed to fetch")
+        || lower.contains("dataset url missing")
+        || lower.contains("error sending request")
+        || lower.contains("timed out")
+        || lower.contains("connection")
+        || lower.contains("missing a download url")
+        || (lower.contains("physionet.org/files/chbmit") && (lower.contains("ds00") || lower.contains("nm00") || lower.contains("siena")))
+        || lower.contains("sha-256 mismatch for")
 }
 
 fn display_status(status: &str) -> &'static str {

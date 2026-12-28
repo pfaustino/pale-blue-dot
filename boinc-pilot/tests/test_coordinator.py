@@ -843,10 +843,16 @@ class BundleRefreshTests(unittest.TestCase):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["work_unit_id"], old_record["work_unit_id"])
         self.assertEqual(records[0]["result_sha256"], DUMMY_A)
+        self.app.planner.seed_startup()
         status, stats = self.client.request("GET", "/api/boinc/stats")
         self.assertEqual(stats["historical_verified_work_units"], 1)
-        self.assertEqual(stats["verified_work_units"], 0)
+        self.assertEqual(stats["verified_work_units"], 1)
+        alz = next(row for row in stats["causes"] if row["cause_id"] == "alzheimers")
+        self.assertGreaterEqual(alz["verified"], 1)
         self.assertEqual(stats["recent_verified"][0]["work_unit_id"], old_record["work_unit_id"])
+        status, lease_after = self.lease("dev-a", "alzheimers")
+        self.assertEqual(status, 200, lease_after)
+        self.assertNotEqual(lease_after["work_unit_id"], old_record["work_unit_id"])
 
 
 class ReviewFixTests(unittest.TestCase):

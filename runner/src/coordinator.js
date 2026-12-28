@@ -1404,6 +1404,14 @@ class Coordinator {
         workunits.RESEARCH_CAUSES.map((cause) => [cause.id, this.catalogFinished(cause.id)])
       ),
       catalogTier: tierLabel(this.researchCause, this.causeTiers[this.researchCause] || 1),
+      mission: (() => {
+        const catalog = require("./project").catalogFor(this.researchCause);
+        const tier = Number(this.causeTiers[this.researchCause] || 1);
+        const spec = catalog && catalog.tiers && (catalog.tiers[String(tier)] || catalog.tiers[tier]);
+        if (spec && spec.mission) return spec.mission;
+        const cause = causeById(this.researchCause);
+        return { studyTitle: cause.studyTitle, dataset: cause.dataset, license: cause.license, tier };
+      })(),
       catalogProgress: this.catalogFinished(this.researchCause)
         ? "Catalog complete: " + this.verifiedCount(this.researchCause) + "/" + this.activeSlices(this.researchCause).length + " slices processed"
         : tierLabel(this.researchCause, this.causeTiers[this.researchCause] || 1) + " · " +
