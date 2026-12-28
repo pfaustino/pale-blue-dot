@@ -236,6 +236,13 @@ describe("CORS and private network access", () => {
     });
     assert.equal(local.headers.get("access-control-allow-origin"), "http://localhost:4173");
 
+    const pages = await fetch("http://127.0.0.1:" + port + "/api/status", {
+      headers: { Origin: "https://pfaustino.github.io" },
+    });
+    assert.equal(pages.status, 200);
+    assert.equal(pages.headers.get("access-control-allow-origin"), "https://pfaustino.github.io");
+    assert.equal(pages.headers.get("access-control-allow-private-network"), "true");
+
     const denied = await fetch("http://127.0.0.1:" + port + "/api/status", {
       headers: { Origin: "https://evil.example" },
     });

@@ -1,4 +1,4 @@
-# Pale Blue Dot — Cruncher & Researcher Portal
+# Pale Blue Dot — Lend My Device & Post a Research Job
 
 A lightweight, clickable prototype of the Pale Blue Dot web app: choose research, watch a sandboxed runner, read an append-only ledger, post an experiment, fund escrow, and inspect provenance.
 
@@ -21,19 +21,24 @@ npm run build
 npm run lint
 ```
 
+Local builds default to `/`. GitHub Pages is published at
+`https://pfaustino.github.io/pale-blue-dot/` by `.github/workflows/deploy-pages.yml`,
+which sets `VITE_BASE_PATH=/pale-blue-dot/`. Windows visitors can download
+`PaleBlueDot-Setup.exe` from the public `pilot-latest` release with no GitHub sign-in.
+
 ## What you can try
 
 1. **How it works** — the two-sided marketplace, the verification loop, and the electricity floor.
-2. **Cruncher Portal (“Contribute Compute”)** — toggle experiments by cause, pause or resume the runner, change CPU/GPU/memory ceilings, export the ledger as CSV or JSON, and donate earnings to the research.
-3. **Researcher Portal (“Post an Experiment”)** — fill the form, read the upfront escrow calculator (compute hours × rate, 2× duplicate verification tax, visible 10–20% platform cut), fund simulated escrow, and submit. The new experiment appears on the researcher dashboard and in the cruncher catalog. Open a provenance record and export it.
+2. **Lend My Device & Earn** — toggle experiments by cause, pause or resume the runner, change CPU/GPU/memory ceilings, export the ledger as CSV or JSON, and donate earnings to the research.
+3. **Post a Research Job** — fill the form, read the upfront escrow calculator (compute hours × rate, 2× duplicate verification tax, visible 10–20% platform cut), fund simulated escrow, and submit. The new experiment appears on the job dashboard and in the Lend My Device catalog. Open a provenance record and export it.
 
-Use the role switcher in the top nav to move between Cruncher and Researcher. Interactions persist in `localStorage`. **Reset demo data** in the footer restores the seed pilot.
+Use the role switcher in the top nav to move between Lend My Device & Earn and Post a Research Job. Interactions persist in `localStorage`. **Reset demo data** in the footer restores the seed pilot.
 
 ## Honest numbers used here
 
 - Posted rates sit in the researcher window of about **$0.10–$0.30 per compute-hour**.
 - Verification for v1 is **100% duplication** (2× tax).
-- The platform cut is **visible and adjustable from 10–20%** (pilot default 15%). Crunchers receive the rest, split between the computing machine and the verifying machine.
+- The platform cut is **visible and adjustable from 10–20%** (pilot default 15%). People lending a device receive the rest, split between the computing machine and the verifying machine.
 - Electricity floor examples use **$0.17/kWh**: gaming desktop ~$0.06/hour, mid-range desktop ~$0.043/hour, laptop ~$0.005/hour.
 - Payouts are **batched** (prototype threshold **$5.00**). Donation-to-research stays available.
 

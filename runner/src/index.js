@@ -42,6 +42,7 @@ try {
 function allowedOrigin(origin) {
   if (!origin) return false;
   if (origin === "https://pale-blue-dot.apps.grok.bot") return true;
+  if (origin === "https://pfaustino.github.io") return true;
   if (/^https:\/\/[a-z0-9-]+\.apps\.grok\.bot$/i.test(origin)) return true;
   if (/^http:\/\/localhost(?::\d+)?$/i.test(origin)) return true;
   if (/^http:\/\/127\.0\.0\.1(?::\d+)?$/i.test(origin)) return true;
