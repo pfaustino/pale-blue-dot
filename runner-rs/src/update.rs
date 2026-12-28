@@ -495,12 +495,17 @@ pub fn is_allowed_update_url(url: &str) -> bool {
     if parsed.scheme() != "https" {
         return false;
     }
-    allowed_github_host(&host)
+    if host == "github.com" {
+        return parsed
+            .path()
+            .to_ascii_lowercase()
+            .starts_with("/pfaustino/pale-blue-dot/releases/");
+    }
+    allowed_github_asset_host(&host)
 }
 
-fn allowed_github_host(host: &str) -> bool {
-    host == "github.com"
-        || host == "objects.githubusercontent.com"
+fn allowed_github_asset_host(host: &str) -> bool {
+    host == "objects.githubusercontent.com"
         || host == "release-assets.githubusercontent.com"
         || host.ends_with(".githubusercontent.com")
 }
@@ -896,13 +901,20 @@ pub fn apply_update(
 }
 
 fn run_installer(installer: &Path) -> Result<std::process::ExitStatus> {
-    let mut cmd = Command::new(installer);
-    let is_exe = installer
+    let ext = installer
         .extension()
         .and_then(|ext| ext.to_str())
-        .map(|ext| ext.eq_ignore_ascii_case("exe"))
-        .unwrap_or(false);
-    if is_exe {
+        .unwrap_or("");
+    let mut cmd = if cfg!(windows)
+        && (ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").arg(installer);
+        cmd
+    } else {
+        Command::new(installer)
+    };
+    if ext.eq_ignore_ascii_case("exe") {
         cmd.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]);
     }
     Ok(cmd.status()?)

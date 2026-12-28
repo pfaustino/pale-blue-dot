@@ -32,6 +32,38 @@ fn manifest_json(url: &str, bytes: &[u8], commit: &str) -> Vec<u8> {
     .unwrap()
 }
 
+fn write_fake_installer(dir: &std::path::Path, marker: Option<&std::path::Path>) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let path = dir.join("fake-setup.cmd");
+        let body = if let Some(marker) = marker {
+            format!("@echo off\r\necho ran> \"{}\"\r\n", marker.display())
+        } else {
+            "@echo off\r\necho ran> \"%~dp0ran.txt\"\r\n".to_string()
+        };
+        fs::write(&path, body).unwrap();
+        path
+    }
+    #[cfg(not(windows))]
+    {
+        let path = dir.join("fake-setup.sh");
+        let body = if let Some(marker) = marker {
+            format!("#!/bin/sh\necho ran > \"{}\"\n", marker.display())
+        } else {
+            "#!/bin/sh\necho ran > \"$(dirname \"$0\")/ran.txt\"\n".to_string()
+        };
+        fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+        }
+        path
+    }
+}
+
 fn spawn_update_server(manifest: Vec<u8>, installer: Vec<u8>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -114,10 +146,29 @@ fn update_urls_must_be_https_github_or_local_mock() {
         "https://objects.githubusercontent.com/github-production-release-asset/setup.exe"
     ));
     assert!(is_allowed_update_url("http://127.0.0.1:9/client-update.json"));
+    assert!(is_allowed_update_url(
+        "https://github.com/PFaustino/Pale-Blue-Dot/releases/download/pilot-latest/client-update.json"
+    ));
     assert!(!is_allowed_update_url(
         "http://github.com/pfaustino/pale-blue-dot/releases/download/pilot-latest/PaleBlueDot-Setup.exe"
     ));
+    assert!(!is_allowed_update_url(
+        "https://github.com/other/repo/releases/download/pilot-latest/PaleBlueDot-Setup.exe"
+    ));
+    assert!(!is_allowed_update_url(
+        "https://github.com/pfaustino/pale-blue-dot/archive/refs/heads/main.zip"
+    ));
     assert!(!is_allowed_update_url("https://evil.example/PaleBlueDot-Setup.exe"));
+}
+
+#[test]
+fn github_com_urls_must_stay_under_this_repository_releases() {
+    assert!(is_allowed_update_url(
+        "https://github.com/pfaustino/pale-blue-dot/releases/download/pilot-latest/PaleBlueDot-Setup.exe"
+    ));
+    assert!(!is_allowed_update_url(
+        "https://github.com/other/repo/releases/download/pilot-latest/PaleBlueDot-Setup.exe"
+    ));
 }
 
 #[test]
@@ -343,15 +394,7 @@ fn checksum_mismatch_records_error_and_releases_update_hold() {
 fn apply_update_rejects_checksum_mismatch_before_running_installer() {
     let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
     let dir = common::temp_data();
-    let installer = dir.path().join("fake-setup.sh");
-    fs::write(&installer, "#!/bin/sh\necho ran > \"$(dirname \"$0\")/ran.txt\"\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&installer).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&installer, perms).unwrap();
-    }
+    let installer = write_fake_installer(dir.path(), None);
     let err = apply_update(
         &installer,
         &"00".repeat(32),
@@ -371,23 +414,8 @@ fn apply_update_runs_verified_installer() {
     let dir = common::temp_data();
     std::env::set_var("PBD_DATA_DIR", dir.path());
     std::env::set_var("PBD_OFFLINE", "1");
-    let installer = dir.path().join("fake-setup.sh");
     let marker = dir.path().join("ran.txt");
-    fs::write(
-        &installer,
-        format!(
-            "#!/bin/sh\necho ran > \"{}\"\n",
-            marker.display()
-        ),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&installer).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&installer, perms).unwrap();
-    }
+    let installer = write_fake_installer(dir.path(), Some(&marker));
     let bytes = fs::read(&installer).unwrap();
     apply_update(
         &installer,
