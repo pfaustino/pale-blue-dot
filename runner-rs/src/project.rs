@@ -132,6 +132,10 @@ pub fn current_project() -> Option<Project> {
     slot().lock().unwrap().clone()
 }
 
+pub fn with_project<R>(f: impl FnOnce(&Project) -> R) -> Option<R> {
+    slot().lock().unwrap().as_ref().map(f)
+}
+
 pub fn causes() -> Vec<Cause> {
     current_project().map(|p| p.causes).unwrap_or_default()
 }

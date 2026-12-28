@@ -19,7 +19,7 @@ const {
   causeById,
 } = workunits;
 const { detectGpus, primaryGpu } = require("./gpu");
-const { sliceAt, catalogSize, slicesFor, expansionSlices, tierLabel, maxTier, recordsSpec } = require("./catalog");
+const { sliceAt, catalogSize, slicesFor, expansionSlices, tierLabel, maxTier, recordsSpec, unitMission } = require("./catalog");
 const { loadProjectFile } = require("./project");
 const { getDataset } = require("./datasets");
 const { normalizePreference, selectComputeLane, isGpuLane, cpuLane } = require("./lanes");
@@ -633,6 +633,12 @@ class Coordinator {
       const unit = makeFreshUnits(this.units.concat(fresh), 1, this.researchCause)[0];
       unit.slice = slice;
       unit.inputLabel = slice.progress;
+      const labels = unitMission(this.researchCause, unit, causeById(this.researchCause));
+      unit.dataset = labels.dataset;
+      unit.license = labels.license;
+      unit.studyTitle = labels.studyTitle;
+      unit.experimentName = labels.studyTitle;
+      unit.workload = labels.studyTitle;
       fresh.push(unit);
     }
     if (!fresh.length) {
@@ -1371,8 +1377,16 @@ class Coordinator {
             workload:
               (this.unitById(this.active.unitId) || {}).workload ||
               causeById(workunits.DEFAULT_CAUSE_ID).studyTitle,
-            dataset: (this.unitById(this.active.unitId) || {}).dataset || causeById(this.researchCause).dataset,
-            license: (this.unitById(this.active.unitId) || {}).license || causeById(this.researchCause).license,
+            dataset: unitMission(
+              (this.unitById(this.active.unitId) || {}).researchCause || this.researchCause,
+              this.unitById(this.active.unitId) || {},
+              causeById(this.researchCause)
+            ).dataset,
+            license: unitMission(
+              (this.unitById(this.active.unitId) || {}).researchCause || this.researchCause,
+              this.unitById(this.active.unitId) || {},
+              causeById(this.researchCause)
+            ).license,
             inputLabel: (this.unitById(this.active.unitId) || {}).inputLabel || null,
             sliceProgress: ((this.unitById(this.active.unitId) || {}).slice || {}).progress || null,
             resultSummary: (this.unitById(this.active.unitId) || {}).resultSummary || null,
@@ -1434,14 +1448,15 @@ class Coordinator {
       }),
       units: this.units.map((u) => {
         const decorated = decorateUnit(u);
+        const labels = unitMission(decorated.researchCause, decorated, causeById(decorated.researchCause));
         return {
           unitId: decorated.unitId,
-          experimentName: decorated.experimentName,
+          experimentName: labels.studyTitle || decorated.experimentName,
           researchCause: decorated.researchCause,
           researchLabel: decorated.researchLabel,
-          studyTitle: decorated.studyTitle,
-          dataset: decorated.dataset || causeById(decorated.researchCause).dataset,
-          license: decorated.license || causeById(decorated.researchCause).license,
+          studyTitle: labels.studyTitle || decorated.studyTitle,
+          dataset: labels.dataset,
+          license: labels.license,
           inputLabel: decorated.inputLabel || null,
           slice: decorated.slice || null,
           sliceProgress: decorated.slice ? decorated.slice.progress : null,

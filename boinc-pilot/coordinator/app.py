@@ -28,6 +28,8 @@ from coordinator.workloads import (
     release_bundle_url,
     release_manifest_url,
     sha256_file,
+    enrich_lease,
+    unit_labels,
 )
 
 
@@ -388,6 +390,20 @@ def make_handler(app: CoordinatorApp):
                     work_unit_id = path[len("/api/boinc/unit/") :]
                     with app._bundle_lock:
                         status = app.store.unit_status(work_unit_id)
+                        payload = status.get("payload") if isinstance(status.get("payload"), dict) else {}
+                        labels = unit_labels(
+                            app.project,
+                            str(status.get("cause_id") or ""),
+                            {
+                                "work_unit_id": status.get("work_unit_id"),
+                                "slice": payload.get("slice"),
+                                "tier": payload.get("tier"),
+                                "dataset": payload.get("dataset"),
+                                "license": payload.get("license"),
+                                "studyTitle": payload.get("studyTitle"),
+                            },
+                        )
+                        status.update(labels)
                     self._json(200, status)
                     return
                 self._json(404, {"error": "not found"})
@@ -409,7 +425,7 @@ def make_handler(app: CoordinatorApp):
                     with app._bundle_lock:
                         if cause_id and device_id:
                             app.planner.ensure_cause_work(str(cause_id), str(device_id))
-                        leased = app.store.lease(body)
+                        leased = enrich_lease(app.project, app.store.lease(body))
                     self._json(200, leased)
                     return
                 if path == "/api/boinc/renew":

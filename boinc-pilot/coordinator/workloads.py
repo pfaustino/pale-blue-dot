@@ -377,6 +377,110 @@ def tier_slices(project: dict[str, Any], cause_id: str, tier: int, offline: bool
     return _tier_slices(spec, offline)
 
 
+def _cause_meta(project: dict[str, Any], cause_id: str) -> dict[str, Any]:
+    for cause in project.get("causes") or []:
+        if isinstance(cause, dict) and cause.get("id") == cause_id:
+            return cause
+    return {}
+
+
+def _tier_spec(project: dict[str, Any], cause_id: str, tier: int) -> dict[str, Any]:
+    catalog = (project.get("catalogs") or {}).get(cause_id) or {}
+    spec = (catalog.get("tiers") or {}).get(str(tier)) or (catalog.get("tiers") or {}).get(tier) or {}
+    return spec if isinstance(spec, dict) else {}
+
+
+def _dataset_id_label(dataset_id: Any) -> str:
+    ident = str(dataset_id or "")
+    if not ident:
+        return ""
+    if ident == "chbmit":
+        return "PhysioNet CHB-MIT"
+    if ident == "siena":
+        return "PhysioNet Siena Scalp EEG"
+    if ident.startswith("ds"):
+        return "OpenNeuro " + ident
+    if ident.startswith("nm"):
+        return "NEMAR " + ident
+    return ""
+
+
+def record_tier(unit: dict[str, Any] | None) -> int:
+    payload = unit or {}
+    slice_obj = payload.get("slice") if isinstance(payload.get("slice"), dict) else payload
+    if not isinstance(slice_obj, dict):
+        slice_obj = {}
+    for candidate in (slice_obj.get("tier"), payload.get("tier")):
+        try:
+            if candidate is not None and str(candidate) != "":
+                return int(candidate)
+        except (TypeError, ValueError):
+            pass
+    unit_id = str(payload.get("unitId") or payload.get("work_unit_id") or "")
+    if "-t" in unit_id:
+        rest = unit_id.rsplit("-t", 1)[-1]
+        head = rest.split("-", 1)[0]
+        if head.isdigit():
+            return int(head)
+    return 1
+
+
+def unit_labels(project: dict[str, Any], cause_id: str, unit: dict[str, Any] | None) -> dict[str, Any]:
+    payload = unit or {}
+    slice_obj = payload.get("slice") if isinstance(payload.get("slice"), dict) else {}
+    tier = record_tier(payload)
+    spec = _tier_spec(project, cause_id, tier)
+    mission = spec.get("mission") if isinstance(spec.get("mission"), dict) else {}
+    cause = _cause_meta(project, cause_id)
+    dataset = (
+        str(slice_obj.get("source") or "").strip()
+        or str(mission.get("dataset") or "").strip()
+        or _dataset_id_label(slice_obj.get("datasetId"))
+        or str(payload.get("dataset") or "").strip()
+        or str(cause.get("dataset") or "").strip()
+    )
+    license_name = (
+        str(slice_obj.get("license") or "").strip()
+        or str(mission.get("license") or "").strip()
+        or str(payload.get("license") or "").strip()
+        or str(cause.get("license") or "").strip()
+    )
+    study_title = (
+        str(mission.get("studyTitle") or "").strip()
+        or str(payload.get("studyTitle") or "").strip()
+        or str(cause.get("studyTitle") or "").strip()
+    )
+    return {
+        "dataset": dataset,
+        "license": license_name,
+        "studyTitle": study_title,
+        "tier": tier,
+    }
+
+
+def enrich_payload(project: dict[str, Any], cause_id: str, payload: dict[str, Any] | None) -> dict[str, Any]:
+    next_payload = dict(payload or {})
+    labels = unit_labels(project, cause_id, next_payload)
+    next_payload["dataset"] = labels["dataset"]
+    next_payload["license"] = labels["license"]
+    next_payload["studyTitle"] = labels["studyTitle"]
+    if next_payload.get("tier") in (None, ""):
+        next_payload["tier"] = labels["tier"]
+    return next_payload
+
+
+def enrich_lease(project: dict[str, Any], leased: dict[str, Any]) -> dict[str, Any]:
+    next_lease = dict(leased)
+    cause_id = str(next_lease.get("cause_id") or "")
+    payload = next_lease.get("payload") if isinstance(next_lease.get("payload"), dict) else {}
+    enriched = enrich_payload(project, cause_id, payload)
+    next_lease["payload"] = enriched
+    next_lease["dataset"] = enriched.get("dataset")
+    next_lease["license"] = enriched.get("license")
+    next_lease["studyTitle"] = enriched.get("studyTitle")
+    return next_lease
+
+
 def units_for_tier(
     project: dict[str, Any],
     cause_id: str,
@@ -391,18 +495,23 @@ def units_for_tier(
         slice_index = start_index + offset
         unit_index = prior_count + slice_index + 1
         slice_id = str(slice_obj.get("id") or f"slice-{slice_index}")
+        payload = enrich_payload(
+            project,
+            cause_id,
+            {
+                "cause_id": cause_id,
+                "tier": tier,
+                "slice_index": slice_index,
+                "slice_id": slice_id,
+                "seed": 1000 + unit_index * 17 + seed_offset,
+                "slice": slice_obj,
+            },
+        )
         units.append(
             {
                 "work_unit_id": f"{cause_id}-t{tier}-{slice_index:04d}",
                 "cause_id": cause_id,
-                "payload": {
-                    "cause_id": cause_id,
-                    "tier": tier,
-                    "slice_index": slice_index,
-                    "slice_id": slice_id,
-                    "seed": 1000 + unit_index * 17 + seed_offset,
-                    "slice": slice_obj,
-                },
+                "payload": payload,
             }
         )
     return units

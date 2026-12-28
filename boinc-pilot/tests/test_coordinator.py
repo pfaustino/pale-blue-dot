@@ -25,7 +25,7 @@ from coordinator.app import CoordinatorApp, serve  # noqa: E402
 from coordinator.catalog import sweep_chunk  # noqa: E402
 from coordinator.planner import CatalogPlanner  # noqa: E402
 from coordinator.store import Store  # noqa: E402
-from coordinator.workloads import CAUSE_IDS, sha256_file  # noqa: E402
+from coordinator.workloads import CAUSE_IDS, sha256_file, unit_labels, units_for_tier  # noqa: E402
 
 DUMMY_A = "aa" * 32
 DUMMY_B = "bb" * 32
@@ -172,6 +172,49 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(lease_a["work_unit_id"], lease_b["work_unit_id"])
         self.assertEqual(lease_a["payload"], lease_b["payload"])
         self.assertNotEqual(lease_a["replica_slot"], lease_b["replica_slot"])
+
+    def test_leased_units_carry_tier_dataset_labels(self) -> None:
+        self.register("dev-epi", "contrib-epi", "epilepsy")
+        status, lease = self.lease("dev-epi", "epilepsy")
+        self.assertEqual(status, 200, lease)
+        self.assertEqual(lease["payload"]["dataset"], "PhysioNet CHB-MIT")
+        self.assertEqual(lease["dataset"], "PhysioNet CHB-MIT")
+        status, unit = self.client.request("GET", f"/api/boinc/unit/{lease['work_unit_id']}")
+        self.assertEqual(status, 200, unit)
+        self.assertEqual(unit["dataset"], "PhysioNet CHB-MIT")
+
+        catalogs = self.app.project.get("catalogs") or {}
+        tier3_slices = ((catalogs.get("epilepsy") or {}).get("tiers") or {}).get("3", {}).get("offlineSlices") or []
+        self.assertTrue(tier3_slices)
+        tier3_units = units_for_tier(self.app.project, "epilepsy", 3, tier3_slices, 0)
+        self.assertEqual(tier3_units[0]["payload"]["dataset"], "OpenNeuro ds005873")
+        self.assertEqual(tier3_units[0]["payload"]["license"], "CC0")
+        self.assertIn("SeizeIT2", tier3_units[0]["payload"]["studyTitle"])
+        stale = unit_labels(
+            self.app.project,
+            "epilepsy",
+            {
+                "work_unit_id": "epilepsy-t3-0000",
+                "dataset": "PhysioNet CHB-MIT",
+                "slice": {"id": "ds005873/sub-001_eeg.edf", "datasetId": "ds005873", "tier": 3},
+            },
+        )
+        self.assertEqual(stale["dataset"], "OpenNeuro ds005873")
+
+        ad_slices = ((catalogs.get("alzheimers") or {}).get("tiers") or {}).get("2", {}).get("offlineSlices") or []
+        self.assertTrue(ad_slices)
+        ad_units = units_for_tier(self.app.project, "alzheimers", 2, ad_slices, 0)
+        self.assertEqual(ad_units[0]["payload"]["dataset"], "OpenNeuro ds004504 raw")
+        stale_ad = unit_labels(
+            self.app.project,
+            "alzheimers",
+            {
+                "work_unit_id": "alzheimers-t2-0000",
+                "dataset": "OpenNeuro ds004504",
+                "slice": {"subject": "sub-001", "subset": "raw", "tier": 2},
+            },
+        )
+        self.assertEqual(stale_ad["dataset"], "OpenNeuro ds004504 raw")
 
     def test_two_of_two_quorum_match_records_contributors(self) -> None:
         self.register("dev-a", "contrib-a", "lung-cancer")
