@@ -13,7 +13,10 @@ export function WindowsDownload({ compact = false }: { compact?: boolean }) {
       </a>
       <p className="fine">
         Standalone single-window Windows app (<code>PaleBlueDot-Setup.exe</code>) with Node.js
-        bundled — no command line or separate browser tab required.
+        bundled — no command line, GitHub account, or separate browser tab required.
+      </p>
+      <p className="fine">
+        If Windows SmartScreen says the app is unrecognized, choose More info → Run anyway.
       </p>
       <p className="secondary-download">
         <a href={SOURCE_ZIP_URL} target="_blank" rel="noopener noreferrer">

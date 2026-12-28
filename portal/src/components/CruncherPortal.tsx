@@ -613,7 +613,8 @@ function DeviceOnboarding({
                 Download <code>PaleBlueDot-Setup.exe</code>.
               </li>
               <li>Run the installer and open the Pale Blue Dot window.</li>
-              <li>No command line or separate browser tab is required.</li>
+              <li>If Windows SmartScreen appears, choose More info → Run anyway.</li>
+              <li>No command line, GitHub account, or separate browser tab is required.</li>
             </ul>
           ) : os === 'macos' || os === 'linux' ? (
             <ul className="launch-steps">

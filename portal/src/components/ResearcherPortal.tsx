@@ -105,7 +105,7 @@ export function ResearcherPortal() {
         <div className="panel-head">
           <div>
             <h2>Post Experiment Flow</h2>
-            <p>Submitting adds the experiment to this dashboard and to the Cruncher catalog.</p>
+            <p>Submitting adds the experiment to this dashboard and to the Lend My Device catalog.</p>
           </div>
         </div>
 
@@ -289,7 +289,7 @@ export function ResearcherPortal() {
                 <dd>{usd(breakdown.platformUsd)}</dd>
               </div>
               <div>
-                <dt>Cruncher pool ({pct(1 - form.platformCut)}), split compute / verify</dt>
+                <dt>Device-lender pool ({pct(1 - form.platformCut)}), split compute / verify</dt>
                 <dd>
                   {usd(breakdown.cruncherPoolUsd)} · {usd(breakdown.computeMachineUsd)} /{' '}
                   {usd(breakdown.verifyMachineUsd)}
@@ -301,13 +301,13 @@ export function ResearcherPortal() {
               </div>
             </dl>
             <p className="fine">
-              Implied cruncher receipt: {usd(breakdown.cruncherHourUsd, 4)} per hour after
+              Implied hourly share for people lending a device: {usd(breakdown.cruncherHourUsd, 4)} per hour after
               the split. Electricity floor for a mid-range desktop is about $0.043/hour.
             </p>
             {breakdown.belowGamingFloor && (
               <p className="warn">
                 At this rate and cut, a gaming desktop may earn less than its $0.06/hour
-                power cost. The floor is a hard rule: no cruncher should be paid less than
+                power cost. The floor is a hard rule: nobody lending a device should be paid less than
                 marginal electricity.
               </p>
             )}
@@ -323,7 +323,7 @@ export function ResearcherPortal() {
           {error && <p className="warn span-all">{error}</p>}
           {postedTitle && (
             <p className="ok span-all">
-              Posted “{postedTitle}”. It is live on this dashboard and in the Cruncher
+              Posted “{postedTitle}”. It is live on this dashboard and in the Lend My Device
               catalog.
             </p>
           )}
@@ -467,8 +467,8 @@ function ProvenanceDrawer({
             <p className="eyebrow">Provenance Record</p>
             <h2 id="provenance-title">{experiment.title}</h2>
             <p>
-              Pseudonymous machines only. Crunchers never see researcher contact data;
-              researchers never see cruncher identity beyond a machine ID.
+              Pseudonymous machines only. People lending a device never see a lab’s contact data;
+              labs never see a person’s identity beyond a machine ID.
             </p>
           </div>
           <button type="button" className="btn ghost" onClick={onClose}>
