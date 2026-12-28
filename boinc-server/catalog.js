@@ -462,7 +462,16 @@ function slicesFor(causeId) {
   const off = offline();
   if (causeId === "epilepsy") {
     const files = off ? ["chb01/chb01_03.edf", "chb01/chb01_04.edf"] : EPILEPSY_FILES;
-    return files.map((file, index) => slice(index, files.length, file, file.split("/").pop(), { file, caseId: file.split("/")[0] }));
+    return files.map((file, index) =>
+      slice(index, files.length, file, file.split("/").pop(), {
+        file,
+        caseId: file.split("/")[0],
+        datasetId: "chbmit",
+        license: "ODC-BY 1.0",
+        source: "PhysioNet CHB-MIT",
+        tier: 1,
+      })
+    );
   }
   if (causeId === "parkinsons") {
     const files = off ? ["GaCo01_01.txt", "GaPt03_01.txt", "GaCo02_01.txt", "GaPt04_01.txt"] : GAIT_FILES.filter((file) => /_01\.txt$/.test(file));
@@ -470,7 +479,16 @@ function slicesFor(causeId) {
   }
   if (causeId === "alzheimers") {
     const subjects = off ? ["sub-001", "sub-002", "sub-003", "sub-004"] : AD_SUBJECTS;
-    return subjects.map((id, index) => slice(index, subjects.length, id, id, { subject: id }));
+    return subjects.map((id, index) =>
+      slice(index, subjects.length, id, id, {
+        subject: id,
+        subset: "derivatives",
+        tier: 1,
+        datasetId: "ds004504",
+        source: "OpenNeuro ds004504",
+        license: "CC0",
+      })
+    );
   }
   if (causeId === "climate-oceans") {
     const stations = off ? ["46042", "46025", "44025", "41010"] : BUOYS;
@@ -788,7 +806,16 @@ function expansionSlices(causeId, tier, recordsText) {
   }
   if (causeId === "alzheimers") {
     const subjects = off ? ["sub-001", "sub-002", "sub-003", "sub-004"] : AD_SUBJECTS;
-    return subjects.map((id, index) => slice(index, subjects.length, "raw/" + id, id + " raw", { subject: id, subset: "raw", tier: 2 }));
+    return subjects.map((id, index) =>
+      slice(index, subjects.length, "raw/" + id, id + " raw", {
+        subject: id,
+        subset: "raw",
+        tier: 2,
+        datasetId: "ds004504",
+        source: "OpenNeuro ds004504 raw",
+        license: "CC0",
+      })
+    );
   }
   if (causeId === "climate-oceans") {
     const stations = off
@@ -891,6 +918,50 @@ function firstRecord(records) {
   return Array.isArray(records) ? records[0] || null : records;
 }
 
+function datasetIdLabel(datasetId) {
+  const id = String(datasetId || "");
+  if (!id) return "";
+  if (id === "chbmit") return "PhysioNet CHB-MIT";
+  if (id === "siena") return "PhysioNet Siena Scalp EEG";
+  if (id.indexOf("ds") === 0) return "OpenNeuro " + id;
+  if (id.indexOf("nm") === 0) return "NEMAR " + id;
+  return "";
+}
+
+function recordTier(unit) {
+  const slice = (unit && unit.slice) || unit || {};
+  if (slice.tier != null && slice.tier !== "") return Number(slice.tier) || 1;
+  if (unit && unit.tier != null && unit.tier !== "") return Number(unit.tier) || 1;
+  const unitId = String((unit && (unit.unitId || unit.work_unit_id)) || "");
+  const match = unitId.match(/-t(\d+)-/);
+  return match ? Number(match[1]) || 1 : 1;
+}
+
+function unitMission(causeId, unit, cause) {
+  const slice = (unit && unit.slice) || {};
+  const tier = recordTier(unit);
+  const mission = tierMission(causeId, tier, cause);
+  const dataset =
+    slice.source ||
+    (mission && mission.dataset) ||
+    datasetIdLabel(slice.datasetId) ||
+    (unit && unit.dataset) ||
+    (cause && cause.dataset) ||
+    "";
+  const license =
+    slice.license ||
+    (mission && mission.license) ||
+    (unit && unit.license) ||
+    (cause && cause.license) ||
+    "";
+  const studyTitle =
+    (mission && mission.studyTitle) ||
+    (unit && unit.studyTitle) ||
+    (cause && cause.studyTitle) ||
+    "";
+  return { dataset, license, studyTitle, tier };
+}
+
 function tierMission(causeId, tier, cause) {
   const n = Number(tier) || 1;
   if (causeId === "epilepsy") {
@@ -918,6 +989,8 @@ module.exports = {
   expansionSlices,
   tierLabel,
   tierMission,
+  unitMission,
+  recordTier,
   maxTier,
   recordsSpec,
   EPILEPSY_FILES,

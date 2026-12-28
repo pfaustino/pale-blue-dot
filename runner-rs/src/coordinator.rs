@@ -1,6 +1,8 @@
 use crate::boinc::{ensure_workload_bundle, read_shader, WAITING};
 use crate::canonical::hash_result;
-use crate::catalog::{expansion_slices, max_tier, records_spec, slice_at, slices_for, tier_label, tier_mission};
+use crate::catalog::{
+    expansion_slices, max_tier, records_spec, slice_at, slices_for, tier_label, tier_mission, unit_labels,
+};
 use crate::gpu::{bytes_from_i32, global_gpu, gpu_snapshot, i32_from_bytes};
 use crate::hardware::{detect_gpus, hardware_profile};
 use crate::jobs::{finish_job, prepare_job};
@@ -784,17 +786,34 @@ impl Inner {
                     }
                 }
                 let cause_meta = cause_by_id(&lease.cause_id);
+                let labels = unit_labels(
+                    &lease.cause_id,
+                    &json!({
+                        "unitId": lease.work_unit_id,
+                        "tier": lease.payload.get("tier"),
+                        "dataset": lease.payload.get("dataset"),
+                        "license": lease.payload.get("license"),
+                        "studyTitle": lease.payload.get("studyTitle"),
+                        "slice": slice.clone(),
+                    }),
+                );
+                let study_title = labels
+                    .get("studyTitle")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| cause_meta.as_ref().map(|c| c.study_title().to_string()))
+                    .unwrap_or_default();
                 let unit = json!({
                     "unitId": lease.work_unit_id,
                     "experimentId": lease.cause_id,
-                    "experimentName": cause_meta.as_ref().map(|c| c.study_title().to_string()).unwrap_or_default(),
+                    "experimentName": study_title,
                     "unitIndex": lease.payload.get("slice_index").and_then(|v| v.as_u64()).unwrap_or(0) + 1,
-                    "workload": cause_meta.as_ref().map(|c| c.study_title().to_string()).unwrap_or_default(),
-                    "dataset": cause_meta.as_ref().map(|c| c.dataset.clone()).unwrap_or_default(),
-                    "license": cause_meta.as_ref().map(|c| c.license.clone()).unwrap_or_default(),
+                    "workload": study_title,
+                    "dataset": labels.get("dataset").cloned().unwrap_or(Value::Null),
+                    "license": labels.get("license").cloned().unwrap_or(Value::Null),
                     "researchCause": lease.cause_id,
                     "researchLabel": cause_meta.as_ref().map(|c| c.cause.clone()).unwrap_or_default(),
-                    "studyTitle": cause_meta.as_ref().map(|c| c.study_title().to_string()).unwrap_or_default(),
+                    "studyTitle": study_title,
                     "lab": cause_meta.as_ref().map(|c| c.lab.clone()).unwrap_or_default(),
                     "status": "queued",
                     "seed": lease.payload.get("seed").cloned().unwrap_or(json!(0)),
@@ -1513,17 +1532,30 @@ impl Inner {
             };
             let index = next_unit_index(&self.units) + fresh.len();
             let cause = cause_by_id(&self.research_cause);
+            let labels = unit_labels(
+                &self.research_cause,
+                &json!({
+                    "unitId": format!("wu-{index:04}"),
+                    "slice": slice.clone(),
+                }),
+            );
+            let study_title = labels
+                .get("studyTitle")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| cause.as_ref().map(|c| c.study_title().to_string()))
+                .unwrap_or_default();
             let unit = json!({
                 "unitId": format!("wu-{index:04}"),
                 "experimentId": self.research_cause,
-                "experimentName": cause.as_ref().map(|c| c.study_title().to_string()).unwrap_or_default(),
+                "experimentName": study_title,
                 "unitIndex": index,
-                "workload": cause.as_ref().map(|c| c.study_title().to_string()).unwrap_or_default(),
-                "dataset": cause.as_ref().map(|c| c.dataset.clone()).unwrap_or_default(),
-                "license": cause.as_ref().map(|c| c.license.clone()).unwrap_or_default(),
+                "workload": study_title,
+                "dataset": labels.get("dataset").cloned().unwrap_or(Value::Null),
+                "license": labels.get("license").cloned().unwrap_or(Value::Null),
                 "researchCause": self.research_cause,
                 "researchLabel": cause.as_ref().map(|c| c.cause.clone()).unwrap_or_default(),
-                "studyTitle": cause.as_ref().map(|c| c.study_title().to_string()).unwrap_or_default(),
+                "studyTitle": study_title,
                 "lab": cause.as_ref().map(|c| c.lab.clone()).unwrap_or_default(),
                 "status": "queued",
                 "seed": 1000 + index as i64 * 17 + cause.as_ref().map(|c| c.seed_offset).unwrap_or(0),
@@ -2074,15 +2106,23 @@ impl Inner {
             "active": self.active.as_ref().map(|active| {
                 let unit = self.units.iter().find(|u| u.get("unitId") == active.get("unitId"));
                 let started = active.get("startedAt").and_then(|v| v.as_u64()).unwrap_or(0);
+                let labels = unit
+                    .map(|u| {
+                        unit_labels(
+                            u.get("researchCause").and_then(|v| v.as_str()).unwrap_or(&self.research_cause),
+                            u,
+                        )
+                    })
+                    .unwrap_or(Value::Null);
                 json!({
                     "unitId": active.get("unitId"),
-                    "experimentName": unit.and_then(|u| u.get("experimentName")).cloned().unwrap_or(Value::Null),
+                    "experimentName": labels.get("studyTitle").cloned().or_else(|| unit.and_then(|u| u.get("experimentName")).cloned()).unwrap_or(Value::Null),
                     "researchCause": unit.and_then(|u| u.get("researchCause")).cloned().unwrap_or(json!(self.research_cause)),
                     "researchLabel": unit.and_then(|u| u.get("researchLabel")).cloned().unwrap_or(Value::Null),
-                    "studyTitle": unit.and_then(|u| u.get("studyTitle")).cloned().unwrap_or(Value::Null),
-                    "workload": unit.and_then(|u| u.get("workload")).cloned().unwrap_or(Value::Null),
-                    "dataset": unit.and_then(|u| u.get("dataset")).cloned().unwrap_or(Value::Null),
-                    "license": unit.and_then(|u| u.get("license")).cloned().unwrap_or(Value::Null),
+                    "studyTitle": labels.get("studyTitle").cloned().or_else(|| unit.and_then(|u| u.get("studyTitle")).cloned()).unwrap_or(Value::Null),
+                    "workload": labels.get("studyTitle").cloned().or_else(|| unit.and_then(|u| u.get("workload")).cloned()).unwrap_or(Value::Null),
+                    "dataset": labels.get("dataset").cloned().or_else(|| unit.and_then(|u| u.get("dataset")).cloned()).unwrap_or(Value::Null),
+                    "license": labels.get("license").cloned().or_else(|| unit.and_then(|u| u.get("license")).cloned()).unwrap_or(Value::Null),
                     "inputLabel": unit.and_then(|u| u.get("inputLabel")).cloned().unwrap_or(Value::Null),
                     "sliceProgress": unit.and_then(|u| u.get("slice")).and_then(|s| s.get("progress")).cloned().unwrap_or(Value::Null),
                     "resultSummary": unit.and_then(|u| u.get("resultSummary")).cloned().unwrap_or(Value::Null),
@@ -2389,14 +2429,16 @@ fn slim_dashboard_unit(unit: &Value) -> Value {
             slice["tier"] = json!(tier);
         }
     }
+    let cause_id = unit.get("researchCause").and_then(|v| v.as_str()).unwrap_or("");
+    let labels = unit_labels(cause_id, unit);
     json!({
         "unitId": unit.get("unitId"),
-        "experimentName": unit.get("experimentName"),
+        "experimentName": labels.get("studyTitle").cloned().or_else(|| unit.get("experimentName").cloned()).unwrap_or(Value::Null),
         "researchCause": unit.get("researchCause"),
         "researchLabel": unit.get("researchLabel"),
-        "studyTitle": unit.get("studyTitle"),
-        "dataset": unit.get("dataset"),
-        "license": unit.get("license"),
+        "studyTitle": labels.get("studyTitle").cloned().or_else(|| unit.get("studyTitle").cloned()).unwrap_or(Value::Null),
+        "dataset": labels.get("dataset").cloned().or_else(|| unit.get("dataset").cloned()).unwrap_or(Value::Null),
+        "license": labels.get("license").cloned().or_else(|| unit.get("license").cloned()).unwrap_or(Value::Null),
         "inputLabel": unit.get("inputLabel"),
         "slice": slice,
         "sliceProgress": unit.get("slice").and_then(|s| s.get("progress")).cloned()

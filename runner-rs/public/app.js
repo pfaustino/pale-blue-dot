@@ -284,6 +284,7 @@ function renderProgress(status) {
       return (
         "<article class='recent-card'><strong>" + u.unitId + "</strong> · " + (u.researchLabel || "") +
         "<div>" + (u.sliceProgress || u.inputLabel || "—") + "</div>" +
+        "<div>" + (u.dataset || "—") + "</div>" +
         "<div>" + statusLabel(u) + (u.resultSummary ? " · " + u.resultSummary : "") + "</div>" +
         "<div>" + unitDuration(u, status.active) + "</div>" +
         (u.status === "verified" ? "<a href='/api/results/" + u.unitId + "' target='_blank'>View / Download Result</a>" : "") +

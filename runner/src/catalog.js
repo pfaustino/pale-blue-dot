@@ -71,4 +71,80 @@ function recordsSpec(causeId, tier) {
   return (spec && spec.records) || null;
 }
 
-module.exports = { slicesFor, catalogSize, sliceAt, expansionSlices, tierLabel, maxTier, recordsSpec };
+function firstRecord(records) {
+  if (!records) return null;
+  return Array.isArray(records) ? records[0] || null : records;
+}
+
+function tierMission(causeId, tier) {
+  const n = Number(tier) || 1;
+  const spec = tierSpec(causeId, n);
+  if (spec && spec.mission && (spec.mission.dataset || spec.mission.studyTitle)) {
+    return spec.mission;
+  }
+  const cause = project.causeById(causeId) || {};
+  const rec = spec && firstRecord(spec.records);
+  return {
+    studyTitle: (cause && cause.studyTitle) || (spec && spec.label) || "Tier " + n,
+    dataset: (rec && rec.source) || (cause && cause.dataset) || "",
+    license: (rec && rec.license) || (cause && cause.license) || "",
+  };
+}
+
+function datasetIdLabel(datasetId) {
+  const id = String(datasetId || "");
+  if (!id) return "";
+  if (id === "chbmit") return "PhysioNet CHB-MIT";
+  if (id === "siena") return "PhysioNet Siena Scalp EEG";
+  if (id.indexOf("ds") === 0) return "OpenNeuro " + id;
+  if (id.indexOf("nm") === 0) return "NEMAR " + id;
+  return "";
+}
+
+function recordTier(unit) {
+  const slice = (unit && unit.slice) || unit || {};
+  if (slice.tier != null && slice.tier !== "") return Number(slice.tier) || 1;
+  if (unit && unit.tier != null && unit.tier !== "") return Number(unit.tier) || 1;
+  const unitId = String((unit && (unit.unitId || unit.work_unit_id)) || "");
+  const match = unitId.match(/-t(\d+)-/);
+  return match ? Number(match[1]) || 1 : 1;
+}
+
+function unitMission(causeId, unit, cause) {
+  const slice = (unit && unit.slice) || {};
+  const resolvedCause = cause || project.causeById(causeId) || {};
+  const tier = recordTier(unit);
+  const mission = tierMission(causeId, tier);
+  const dataset =
+    slice.source ||
+    (mission && mission.dataset) ||
+    datasetIdLabel(slice.datasetId) ||
+    (unit && unit.dataset) ||
+    resolvedCause.dataset ||
+    "";
+  const license =
+    slice.license ||
+    (mission && mission.license) ||
+    (unit && unit.license) ||
+    resolvedCause.license ||
+    "";
+  const studyTitle =
+    (mission && mission.studyTitle) ||
+    (unit && unit.studyTitle) ||
+    resolvedCause.studyTitle ||
+    "";
+  return { dataset, license, studyTitle, tier };
+}
+
+module.exports = {
+  slicesFor,
+  catalogSize,
+  sliceAt,
+  expansionSlices,
+  tierLabel,
+  tierMission,
+  unitMission,
+  recordTier,
+  maxTier,
+  recordsSpec,
+};

@@ -131,6 +131,41 @@ describe("epilepsy remote catalogs and EDF generalization", () => {
     assert.equal(typeof packed.pack, "function");
   });
 
+  it("labels work units with the dataset for their own tier", () => {
+    const epilepsy = RESEARCH_CAUSES.find((cause) => cause.id === "epilepsy");
+    const alzheimers = RESEARCH_CAUSES.find((cause) => cause.id === "alzheimers");
+    const staleTier3 = catalog.unitMission(
+      "epilepsy",
+      {
+        unitId: "epilepsy-t3-0000",
+        dataset: "PhysioNet CHB-MIT",
+        slice: { id: "ds005873/sub-001_eeg.edf", datasetId: "ds005873", tier: 3 },
+      },
+      epilepsy
+    );
+    assert.equal(staleTier3.dataset, "OpenNeuro ds005873");
+    assert.equal(staleTier3.license, "CC0");
+    assert.match(staleTier3.studyTitle, /SeizeIT2/);
+
+    const tier3Slice = catalog.expansionSlices("epilepsy", 3, "")[0];
+    assert.equal(tier3Slice.source, "OpenNeuro ds005873");
+    assert.equal(
+      catalog.unitMission("epilepsy", { dataset: "PhysioNet CHB-MIT", slice: tier3Slice }, epilepsy).dataset,
+      "OpenNeuro ds005873"
+    );
+
+    const adTier2 = catalog.expansionSlices("alzheimers", 2, "")[0];
+    assert.equal(adTier2.source, "OpenNeuro ds004504 raw");
+    assert.equal(
+      catalog.unitMission(
+        "alzheimers",
+        { dataset: "OpenNeuro ds004504", slice: { subject: "sub-001", subset: "raw", tier: 2 } },
+        alzheimers
+      ).dataset,
+      "OpenNeuro ds004504 raw"
+    );
+  });
+
   it("filters NEMAR manifests and builds a 32-config parameter sweep", () => {
     const slices = parseNemarManifest(
       [

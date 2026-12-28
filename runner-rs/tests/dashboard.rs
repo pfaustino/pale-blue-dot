@@ -104,6 +104,7 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(app_js.contains("Phase 1 Simulated Credits"));
     assert!(app_js.contains("coordinatorStatus"));
     assert!(app_js.contains("sliceLegend"));
+    assert!(app_js.contains("u.dataset"));
     assert!(app_js.contains("Waiting for confirmation") || html.contains("Waiting for confirmation"));
 
     let status: Value = client

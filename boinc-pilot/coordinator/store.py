@@ -837,6 +837,7 @@ class Store:
             "work_unit_id": unit["work_unit_id"],
             "cause_id": unit["cause_id"],
             "status": unit["status"],
+            "payload": json.loads(unit["payload_json"]) if unit["payload_json"] else {},
             "verified_sha256": unit["verified_sha256"],
             "bundle_sha256": unit["bundle_sha256"] or self.bundle_sha256,
             "bundle_generation": self.generation,
