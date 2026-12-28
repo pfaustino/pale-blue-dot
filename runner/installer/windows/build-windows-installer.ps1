@@ -10,6 +10,15 @@ New-Item -ItemType Directory -Force -Path $Dist | Out-Null
 if (Test-Path $Stage) { Remove-Item $Stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 
+if (-not $env:PBD_GIT_SHA) {
+  if ($env:GITHUB_SHA) {
+    $env:PBD_GIT_SHA = $env:GITHUB_SHA
+  } else {
+    $gitSha = (git -C $Root rev-parse HEAD 2>$null)
+    if ($gitSha) { $env:PBD_GIT_SHA = $gitSha.Trim() }
+  }
+}
+
 Push-Location $RunnerRs
 try {
   cargo build --release --locked
@@ -30,6 +39,11 @@ dotnet publish (Join-Path $PSScriptRoot "desktop-host\PaleBlueDot.csproj") -c Re
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
 Copy-Item (Join-Path $PublishDir "PaleBlueDot.exe") (Join-Path $Stage "PaleBlueDot.exe")
 
+$IdentityCommit = if ($env:PBD_GIT_SHA) { $env:PBD_GIT_SHA } else { "unknown" }
+$IdentityPath = Join-Path $Stage "client-identity.json"
+$IdentityJson = "{`"version`":`"0.1.0`",`"commit`":`"$IdentityCommit`"}"
+[System.IO.File]::WriteAllText($IdentityPath, $IdentityJson)
+
 $Forbidden = @(
   (Join-Path $Stage "workload"),
   (Join-Path $Stage "src"),
@@ -45,6 +59,7 @@ $Bundled = Get-ChildItem -Path $Stage -Recurse -File | Where-Object {
 if ($Bundled) { throw "Installer stage contains research workload, dataset, or shader files." }
 if (-not (Test-Path (Join-Path $Stage "pale-blue-dot-rs.exe"))) { throw "Installer stage is missing pale-blue-dot-rs.exe" }
 if (-not (Test-Path (Join-Path $Stage "public\index.html"))) { throw "Installer stage is missing the dashboard UI" }
+if (-not (Test-Path (Join-Path $Stage "client-identity.json"))) { throw "Installer stage is missing client-identity.json" }
 
 $IsccCandidates = @(
   "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",

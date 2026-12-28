@@ -224,6 +224,13 @@ td { white-space: normal; }
   min-width: 180px;
   font-size: 14px;
 }
+.update-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
 .limits input {
   background: #08141c;
   color: var(--text);

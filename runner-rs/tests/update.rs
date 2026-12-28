@@ -1,0 +1,406 @@
+mod common;
+
+use pale_blue_dot_rs::canonical::sha256_hex;
+use pale_blue_dot_rs::coordinator::Coordinator;
+use pale_blue_dot_rs::update::{
+    apply_block_reason, apply_update, auto_update_allowed, backoff_delay, download_and_verify,
+    fetch_manifest, is_allowed_update_url, parse_manifest, update_available, verify_sha256,
+    wait_for_idle, LocalIdentity, UpdateController, UpdateManifest,
+};
+use serde_json::json;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+fn manifest_json(url: &str, bytes: &[u8], commit: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "schema": 1,
+        "version": "0.1.0",
+        "commit": commit,
+        "installer": "PaleBlueDot-Setup.exe",
+        "url": url,
+        "size": bytes.len(),
+        "sha256": sha256_hex(bytes),
+    }))
+    .unwrap()
+}
+
+fn spawn_update_server(manifest: Vec<u8>, installer: Vec<u8>) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let req = String::from_utf8_lossy(&buf);
+            let (ctype, body) = if req.contains("client-update.json") {
+                ("application/json", manifest.clone())
+            } else {
+                ("application/octet-stream", installer.clone())
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&body);
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[test]
+fn version_and_sha_comparison_detects_updates_without_looping() {
+    let local = LocalIdentity {
+        version: "0.1.0".into(),
+        commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        sha256: None,
+    };
+    let remote_same = UpdateManifest {
+        schema: 1,
+        version: "0.1.0".into(),
+        commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+        installer: "PaleBlueDot-Setup.exe".into(),
+        url: "https://github.com/pfaustino/pale-blue-dot/releases/download/pilot-latest/PaleBlueDot-Setup.exe".into(),
+        size: 12,
+        sha256: "11".repeat(32),
+    };
+    let mut remote_new = remote_same.clone();
+    remote_new.commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into();
+    remote_new.sha256 = "22".repeat(32);
+
+    assert!(!update_available(&local, None, &remote_same));
+    assert!(update_available(&local, None, &remote_new));
+    assert!(!update_available(
+        &local,
+        Some(&remote_same.sha256),
+        &remote_same
+    ));
+    assert!(update_available(
+        &local,
+        Some(&remote_same.sha256),
+        &remote_new
+    ));
+    assert!(update_available(
+        &local,
+        Some(&"33".repeat(32)),
+        &remote_same
+    ));
+}
+
+#[test]
+fn sha256_verification_accepts_match_and_rejects_mismatch() {
+    let bytes = b"PaleBlueDot-Setup-bytes";
+    let digest = sha256_hex(bytes);
+    verify_sha256(bytes, &digest).unwrap();
+    let err = verify_sha256(bytes, &"00".repeat(32)).unwrap_err();
+    assert!(err.to_string().contains("SHA-256 mismatch"));
+}
+
+#[test]
+fn update_urls_must_be_https_github_or_local_mock() {
+    assert!(is_allowed_update_url(
+        "https://github.com/pfaustino/pale-blue-dot/releases/download/pilot-latest/PaleBlueDot-Setup.exe"
+    ));
+    assert!(is_allowed_update_url(
+        "https://objects.githubusercontent.com/github-production-release-asset/setup.exe"
+    ));
+    assert!(is_allowed_update_url("http://127.0.0.1:9/client-update.json"));
+    assert!(!is_allowed_update_url(
+        "http://github.com/pfaustino/pale-blue-dot/releases/download/pilot-latest/PaleBlueDot-Setup.exe"
+    ));
+    assert!(!is_allowed_update_url("https://evil.example/PaleBlueDot-Setup.exe"));
+}
+
+#[test]
+fn parse_manifest_rejects_bad_checksum_and_origin() {
+    let good = manifest_json(
+        "https://github.com/pfaustino/pale-blue-dot/releases/download/pilot-latest/PaleBlueDot-Setup.exe",
+        b"abc",
+        "abc123",
+    );
+    parse_manifest(&good).unwrap();
+    let bad_url = manifest_json("https://evil.example/setup.exe", b"abc", "abc123");
+    assert!(parse_manifest(&bad_url).is_err());
+}
+
+#[test]
+fn download_verifies_sha256_and_rejects_mismatch() {
+    let installer = b"installer-bytes-v2".to_vec();
+    let listener_base = spawn_update_server(b"{}".to_vec(), installer.clone());
+    let url = format!("{listener_base}/PaleBlueDot-Setup.exe");
+    let dir = common::temp_data();
+    let good = UpdateManifest {
+        schema: 1,
+        version: "0.1.0".into(),
+        commit: "bbbb".into(),
+        installer: "PaleBlueDot-Setup.exe".into(),
+        url: url.clone(),
+        size: installer.len() as u64,
+        sha256: sha256_hex(&installer),
+    };
+    let path = download_and_verify(&good, dir.path()).unwrap();
+    assert_eq!(fs::read(path).unwrap(), installer);
+
+    let mut bad = good.clone();
+    bad.sha256 = "ff".repeat(32);
+    let err = download_and_verify(&bad, dir.path()).unwrap_err();
+    assert!(err.to_string().contains("SHA-256 mismatch"));
+}
+
+#[test]
+fn fetch_manifest_from_local_mock_server() {
+    let installer = b"setup".to_vec();
+    let base = spawn_update_server(Vec::new(), installer.clone());
+    let body = manifest_json(&format!("{base}/PaleBlueDot-Setup.exe"), &installer, "commit-1");
+    let base = spawn_update_server(body, installer);
+    let manifest = fetch_manifest(&format!("{base}/client-update.json")).unwrap();
+    assert_eq!(manifest.commit, "commit-1");
+}
+
+#[test]
+fn wait_for_idle_blocks_until_active_unit_finishes() {
+    let busy = Arc::new(AtomicBool::new(true));
+    let flag = busy.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(120));
+        flag.store(false, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    wait_for_idle(
+        || busy.load(Ordering::SeqCst),
+        || false,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(100));
+}
+
+#[test]
+fn wait_for_idle_times_out_and_honors_cancel() {
+    let err = wait_for_idle(|| true, || false, Duration::from_millis(80)).unwrap_err();
+    assert!(err.to_string().contains("timed out"));
+    let err = wait_for_idle(|| true, || true, Duration::from_secs(1)).unwrap_err();
+    assert!(err.to_string().contains("cancelled"));
+}
+
+#[test]
+fn backoff_grows_and_caps_instead_of_tight_looping() {
+    assert_eq!(backoff_delay(1), Duration::from_secs(60));
+    assert_eq!(backoff_delay(2), Duration::from_secs(120));
+    assert_eq!(backoff_delay(3), Duration::from_secs(240));
+    assert_eq!(backoff_delay(20), Duration::from_secs(3600));
+}
+
+#[test]
+fn offline_and_non_installed_guards_block_auto_update() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    std::env::remove_var("PBD_INSTALLED");
+    std::env::set_var("PBD_OFFLINE", "1");
+    std::env::remove_var("PBD_NO_AUTO_UPDATE");
+    assert!(!auto_update_allowed());
+    assert!(apply_block_reason().unwrap().contains("installed desktop app"));
+
+    std::env::set_var("PBD_INSTALLED", "1");
+    std::env::set_var("PBD_OFFLINE", "1");
+    assert!(!auto_update_allowed());
+    assert!(apply_block_reason().unwrap().contains("Offline"));
+
+    std::env::set_var("PBD_OFFLINE", "0");
+    std::env::set_var("PBD_NO_AUTO_UPDATE", "1");
+    assert!(!auto_update_allowed());
+
+    std::env::remove_var("PBD_INSTALLED");
+    std::env::set_var("PBD_OFFLINE", "1");
+    std::env::remove_var("PBD_NO_AUTO_UPDATE");
+}
+
+#[test]
+fn controller_reports_offline_and_resumes_after_failed_apply() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let dir = common::temp_data();
+    std::env::set_var("PBD_OFFLINE", "1");
+    std::env::set_var("PBD_DATA_DIR", dir.path());
+    std::env::remove_var("PBD_INSTALLED");
+    let coordinator = Coordinator::new(dir.path().to_path_buf()).unwrap();
+    let updater = UpdateController::new(dir.path().to_path_buf(), coordinator.clone());
+    let status = updater.check();
+    assert_eq!(status["phase"], "offline");
+    let applied = updater.request_apply();
+    assert_eq!(applied["phase"], "notInstalled");
+    assert!(!coordinator.update_hold());
+    std::env::set_var("PBD_OFFLINE", "1");
+}
+
+#[test]
+fn apply_waits_for_active_unit_before_dry_run_install() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let dir = common::temp_data();
+    let installer = b"new-setup".to_vec();
+    let base = spawn_update_server(Vec::new(), installer.clone());
+    let manifest = manifest_json(&format!("{base}/PaleBlueDot-Setup.exe"), &installer, "new-commit");
+    let base = spawn_update_server(manifest, installer);
+
+    std::env::set_var("PBD_DATA_DIR", dir.path());
+    std::env::set_var("PBD_INSTALLED", "1");
+    std::env::remove_var("PBD_OFFLINE");
+    std::env::set_var("PBD_UPDATE_DRY_RUN", "1");
+    std::env::set_var("PBD_UPDATE_MANIFEST_URL", format!("{base}/client-update.json"));
+    std::env::set_var("PBD_CLIENT_COMMIT", "old-commit");
+    std::env::set_var("PBD_UPDATE_WAIT_SECS", "5");
+
+    let coordinator = Coordinator::new(dir.path().to_path_buf()).unwrap();
+    coordinator.debug_set_active_unit(true);
+    let updater = UpdateController::new(dir.path().to_path_buf(), coordinator.clone());
+    let checked = updater.check();
+    assert_eq!(checked["phase"], "available");
+
+    updater.request_apply();
+    let mut saw_wait = false;
+    for _ in 0..40 {
+        let status = updater.status();
+        if status["phase"] == "waitingForUnit" {
+            saw_wait = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_wait, "updater should wait while a unit is active");
+    assert!(coordinator.update_hold());
+    coordinator.debug_set_active_unit(false);
+
+    let mut phase = String::new();
+    for _ in 0..50 {
+        let status = updater.status();
+        phase = status["phase"].as_str().unwrap_or("").to_string();
+        if phase == "installing" || phase == "error" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(phase, "installing", "dry-run apply should finish after the hold lifts");
+
+    std::env::set_var("PBD_OFFLINE", "1");
+    std::env::remove_var("PBD_INSTALLED");
+    std::env::remove_var("PBD_UPDATE_DRY_RUN");
+    std::env::remove_var("PBD_UPDATE_MANIFEST_URL");
+    std::env::remove_var("PBD_CLIENT_COMMIT");
+    std::env::remove_var("PBD_UPDATE_WAIT_SECS");
+}
+
+#[test]
+fn checksum_mismatch_records_error_and_releases_update_hold() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let dir = common::temp_data();
+    let installer = b"tampered-setup".to_vec();
+    let base = spawn_update_server(Vec::new(), installer.clone());
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&manifest_json(&format!("{base}/PaleBlueDot-Setup.exe"), &installer, "new-commit"))
+            .unwrap();
+    manifest["sha256"] = json!("ab".repeat(32));
+    let base = spawn_update_server(serde_json::to_vec(&manifest).unwrap(), installer);
+
+    std::env::set_var("PBD_DATA_DIR", dir.path());
+    std::env::set_var("PBD_INSTALLED", "1");
+    std::env::remove_var("PBD_OFFLINE");
+    std::env::set_var("PBD_UPDATE_DRY_RUN", "1");
+    std::env::set_var("PBD_UPDATE_MANIFEST_URL", format!("{base}/client-update.json"));
+    std::env::set_var("PBD_CLIENT_COMMIT", "old-commit");
+
+    let coordinator = Coordinator::new(dir.path().to_path_buf()).unwrap();
+    let updater = UpdateController::new(dir.path().to_path_buf(), coordinator.clone());
+    updater.request_apply();
+    let mut phase = String::new();
+    for _ in 0..50 {
+        phase = updater.status()["phase"].as_str().unwrap_or("").to_string();
+        if phase == "error" {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let status = updater.status();
+    assert_eq!(phase, "error");
+    assert!(status["error"].as_str().unwrap_or("").contains("SHA-256 mismatch"));
+    assert!(status["consecutiveFailures"].as_u64().unwrap_or(0) >= 1);
+    assert!(!coordinator.update_hold());
+
+    std::env::set_var("PBD_OFFLINE", "1");
+    std::env::remove_var("PBD_INSTALLED");
+    std::env::remove_var("PBD_UPDATE_DRY_RUN");
+    std::env::remove_var("PBD_UPDATE_MANIFEST_URL");
+    std::env::remove_var("PBD_CLIENT_COMMIT");
+}
+
+#[test]
+fn apply_update_rejects_checksum_mismatch_before_running_installer() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let dir = common::temp_data();
+    let installer = dir.path().join("fake-setup.sh");
+    fs::write(&installer, "#!/bin/sh\necho ran > \"$(dirname \"$0\")/ran.txt\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&installer).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&installer, perms).unwrap();
+    }
+    let err = apply_update(
+        &installer,
+        &"00".repeat(32),
+        "commit",
+        dir.path(),
+        &PathBuf::from("/nonexistent/PaleBlueDot.exe"),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("SHA-256 mismatch"));
+    assert!(!dir.path().join("ran.txt").exists());
+}
+
+#[test]
+fn apply_update_runs_verified_installer() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let dir = common::temp_data();
+    std::env::set_var("PBD_DATA_DIR", dir.path());
+    std::env::set_var("PBD_OFFLINE", "1");
+    let installer = dir.path().join("fake-setup.sh");
+    let marker = dir.path().join("ran.txt");
+    fs::write(
+        &installer,
+        format!(
+            "#!/bin/sh\necho ran > \"{}\"\n",
+            marker.display()
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&installer).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&installer, perms).unwrap();
+    }
+    let bytes = fs::read(&installer).unwrap();
+    apply_update(
+        &installer,
+        &sha256_hex(&bytes),
+        "commit-ok",
+        dir.path(),
+        &PathBuf::from("/nonexistent/PaleBlueDot.exe"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(marker).unwrap().trim(), "ran");
+    let state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(dir.path().join("client-update-state.json")).unwrap())
+            .unwrap();
+    assert_eq!(state["appliedCommit"], "commit-ok");
+}

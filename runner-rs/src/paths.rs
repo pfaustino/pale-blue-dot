@@ -102,6 +102,10 @@ pub fn offline() -> bool {
     env::var("PBD_OFFLINE").ok().as_deref() == Some("1")
 }
 
+pub fn installed() -> bool {
+    env::var("PBD_INSTALLED").ok().as_deref() == Some("1")
+}
+
 pub fn fixture_path(cause: &str, name: &str) -> Option<PathBuf> {
     fixture_root().map(|root| root.join(cause).join(name)).filter(|p| p.is_file())
 }
