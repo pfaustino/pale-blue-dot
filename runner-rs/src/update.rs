@@ -4,9 +4,10 @@ use crate::paths::{installed, offline, resolve_data_dir};
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -19,6 +20,14 @@ const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
 const DEFAULT_WAIT_SECS: u64 = 2 * 60 * 60;
 const STARTUP_DELAY_MS: u64 = 8_000;
 const CHECK_INTERVAL_MS: u64 = 60 * 60 * 1000;
+const UPDATER_LOG_MAX_BYTES: u64 = 256 * 1024;
+pub const UPDATER_HELPER_STEM: &str = "pale-blue-dot-updater";
+
+/// Windows creation flags that detach the updater from the runner console and process group.
+pub const WINDOWS_DETACHED_PROCESS: u32 = 0x0000_0008;
+pub const WINDOWS_CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+pub const WINDOWS_CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+pub const WINDOWS_CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateManifest {
@@ -186,7 +195,12 @@ impl UpdateController {
         let mut inner = self.inner.lock().unwrap();
         inner.state.auto_update = enabled;
         let _ = save_state(&inner.data_dir, &inner.state);
-        if !enabled && matches!(inner.phase, UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Available) {
+        if !enabled
+            && matches!(
+                inner.phase,
+                UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Available
+            )
+        {
             inner.phase = if auto_update_env_blocked() {
                 blocked_phase()
             } else {
@@ -302,7 +316,8 @@ impl UpdateController {
         if automatic && (auto_update_env_blocked() || !installed()) {
             let mut inner = self.inner.lock().unwrap();
             inner.phase = blocked_phase();
-            inner.message = apply_block_reason().unwrap_or_else(|| "Auto-update is disabled.".into());
+            inner.message =
+                apply_block_reason().unwrap_or_else(|| "Auto-update is disabled.".into());
             return Ok(());
         }
         {
@@ -314,7 +329,11 @@ impl UpdateController {
         let mut inner = self.inner.lock().unwrap();
         inner.state.last_check_at = Some(chrono::Utc::now().to_rfc3339());
         inner.remote = Some(manifest.clone());
-        if update_available(&inner.identity, inner.state.applied_sha256.as_deref(), &manifest) {
+        if update_available(
+            &inner.identity,
+            inner.state.applied_sha256.as_deref(),
+            &manifest,
+        ) {
             inner.phase = UpdatePhase::Available;
             inner.message = format!(
                 "Update available: {} ({})",
@@ -408,7 +427,11 @@ impl UpdateController {
             inner.message = "Dry-run install ready.".into();
             return Ok(());
         }
-        spawn_detached_updater(&installer_path, &manifest)?;
+        spawn_detached_updater(&installer_path, &manifest, &data_dir)?;
+        append_updater_log(
+            &data_dir,
+            "signaled desktop quit; runner exiting so the updater can install",
+        );
         signal_desktop_quit();
         thread::sleep(Duration::from_millis(400));
         std::process::exit(0);
@@ -478,7 +501,9 @@ pub fn parse_manifest(bytes: &[u8]) -> Result<UpdateManifest> {
         return Err(anyhow!("update manifest size is invalid"));
     }
     if !is_allowed_update_url(&manifest.url) {
-        return Err(anyhow!("update manifest url is not an allowed HTTPS GitHub release URL"));
+        return Err(anyhow!(
+            "update manifest url is not an allowed HTTPS GitHub release URL"
+        ));
     }
     Ok(manifest)
 }
@@ -526,6 +551,15 @@ pub fn update_available(
     applied_sha256: Option<&str>,
     remote: &UpdateManifest,
 ) -> bool {
+    // A manual or silent reinstall updates client-identity.json immediately, while
+    // client-update-state.json can still hold the previous applied SHA/commit.
+    // Matching installed commits mean this build is already current.
+    if local_commit_known(&local.commit)
+        && local_commit_known(&remote.commit)
+        && commits_match(&local.commit, &remote.commit)
+    {
+        return false;
+    }
     if applied_sha256
         .map(|applied| applied.eq_ignore_ascii_case(&remote.sha256))
         .unwrap_or(false)
@@ -534,13 +568,7 @@ pub fn update_available(
         return false;
     }
     if local_commit_known(&local.commit) && local_commit_known(&remote.commit) {
-        if !commits_match(&local.commit, &remote.commit) {
-            return true;
-        }
-        // Same commit: a rebuilt installer is newer only when we already recorded a different SHA.
-        return applied_sha256
-            .map(|applied| !applied.eq_ignore_ascii_case(&remote.sha256))
-            .unwrap_or(false);
+        return !commits_match(&local.commit, &remote.commit);
     }
     applied_sha256
         .map(|applied| !applied.eq_ignore_ascii_case(&remote.sha256))
@@ -792,9 +820,7 @@ fn commits_match(local: &str, remote: &str) -> bool {
     if local.is_empty() || remote.is_empty() {
         return false;
     }
-    local.eq_ignore_ascii_case(remote)
-        || local.starts_with(remote)
-        || remote.starts_with(local)
+    local.eq_ignore_ascii_case(remote) || local.starts_with(remote) || remote.starts_with(local)
 }
 
 fn local_commit_known(commit: &str) -> bool {
@@ -813,21 +839,203 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn spawn_detached_updater(installer: &Path, manifest: &UpdateManifest) -> Result<()> {
+pub fn windows_updater_creation_flags(breakaway_from_job: bool) -> u32 {
+    let mut flags =
+        WINDOWS_DETACHED_PROCESS | WINDOWS_CREATE_NEW_PROCESS_GROUP | WINDOWS_CREATE_NO_WINDOW;
+    if breakaway_from_job {
+        flags |= WINDOWS_CREATE_BREAKAWAY_FROM_JOB;
+    }
+    flags
+}
+
+pub fn updater_log_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("updates").join("updater.log")
+}
+
+pub fn append_updater_log(data_dir: &Path, message: &str) {
+    let dir = data_dir.join("updates");
+    let _ = fs::create_dir_all(&dir);
+    let path = updater_log_path(data_dir);
+    if fs::metadata(&path)
+        .map(|meta| meta.len() >= UPDATER_LOG_MAX_BYTES)
+        .unwrap_or(false)
+    {
+        let rotated = dir.join("updater.log.1");
+        let _ = fs::remove_file(&rotated);
+        let _ = fs::rename(&path, rotated);
+    }
+    let line = format!("{} {}\n", chrono::Utc::now().to_rfc3339(), message);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+pub fn data_dir_for_update(installer: &Path) -> PathBuf {
+    if let Ok(dir) = std::env::var("PBD_DATA_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if let Some(parent) = installer.parent() {
+        if parent.file_name().and_then(|name| name.to_str()) == Some("updates") {
+            if let Some(data_dir) = parent.parent() {
+                return data_dir.to_path_buf();
+            }
+        }
+    }
+    resolve_data_dir()
+}
+
+fn helper_source_exe() -> Result<PathBuf> {
+    if let Ok(path) = std::env::var("PBD_RUNNER_EXE") {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return Ok(path);
+        }
+    }
     let current = std::env::current_exe()?;
+    if is_runner_or_updater_exe(&current) {
+        return Ok(current);
+    }
+    if let Some(dir) = current.parent() {
+        for name in ["pale-blue-dot-rs.exe", "pale-blue-dot-rs"] {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+        if let Some(parent) = dir.parent() {
+            for name in ["pale-blue-dot-rs.exe", "pale-blue-dot-rs"] {
+                let candidate = parent.join(name);
+                if candidate.is_file() {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    Ok(current)
+}
+
+fn is_runner_or_updater_exe(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    name.contains("pale-blue-dot-rs") || name.contains(UPDATER_HELPER_STEM)
+}
+
+fn is_updater_process_name(value: &str) -> bool {
+    value.to_ascii_lowercase().contains(UPDATER_HELPER_STEM)
+}
+
+pub fn configure_detached_command(cmd: &mut Command) {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc_setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(windows_updater_creation_flags(true));
+    }
+}
+
+pub fn spawn_detached_command(cmd: &mut Command) -> Result<Child> {
+    configure_detached_command(cmd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        match cmd.spawn() {
+            Ok(child) => Ok(child),
+            Err(_) => {
+                cmd.creation_flags(windows_updater_creation_flags(false));
+                Ok(cmd.spawn()?)
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(cmd.spawn()?)
+    }
+}
+
+#[cfg(unix)]
+fn libc_setsid() -> i32 {
+    extern "C" {
+        fn setsid() -> i32;
+    }
+    unsafe { setsid() }
+}
+
+fn find_desktop_pid() -> Option<u32> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        ProcessRefreshKind::new()
+            .with_exe(UpdateKind::Always)
+            .with_cmd(UpdateKind::Never),
+    );
+    sys.processes().iter().find_map(|(pid, process)| {
+        let name = process.name().to_string_lossy().to_ascii_lowercase();
+        let exe = process
+            .exe()
+            .map(|path| path.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if name == "palebluedot.exe" || name == "palebluedot" || exe.ends_with("/palebluedot.exe") {
+            Some(pid.as_u32())
+        } else {
+            None
+        }
+    })
+}
+
+pub fn spawn_detached_updater(
+    installer: &Path,
+    manifest: &UpdateManifest,
+    data_dir: &Path,
+) -> Result<()> {
+    let source = helper_source_exe()?;
     let helper_dir = installer
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
+    fs::create_dir_all(&helper_dir)?;
     let helper_name = if cfg!(windows) {
         "pale-blue-dot-updater.exe"
     } else {
         "pale-blue-dot-updater"
     };
     let helper = helper_dir.join(helper_name);
-    fs::copy(&current, &helper)?;
+    fs::copy(&source, &helper)?;
     let install_dir = detect_install_dir();
     let relaunch = install_dir.join("PaleBlueDot.exe");
+    let runner_pid = std::process::id();
+    let desktop_pid = find_desktop_pid();
+    append_updater_log(
+        data_dir,
+        &format!(
+            "spawn updater helper={} source={} installer={} runner_pid={} desktop_pid={:?} flags=0x{:08x}",
+            helper.display(),
+            source.display(),
+            installer.display(),
+            runner_pid,
+            desktop_pid,
+            windows_updater_creation_flags(true)
+        ),
+    );
     let mut cmd = Command::new(&helper);
     cmd.arg("apply-update")
         .arg("--installer")
@@ -841,20 +1049,29 @@ fn spawn_detached_updater(installer: &Path, manifest: &UpdateManifest) -> Result
         .arg("--relaunch")
         .arg(&relaunch)
         .arg("--runner-pid")
-        .arg(std::process::id().to_string())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x00000008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+        .arg(runner_pid.to_string())
+        .arg("--data-dir")
+        .arg(data_dir);
+    if let Some(pid) = desktop_pid {
+        cmd.arg("--desktop-pid").arg(pid.to_string());
     }
-    cmd.spawn()?;
-    Ok(())
+    match spawn_detached_command(&mut cmd) {
+        Ok(child) => {
+            append_updater_log(
+                data_dir,
+                &format!(
+                    "spawned updater pid={} installer={}",
+                    child.id(),
+                    installer.display()
+                ),
+            );
+            Ok(())
+        }
+        Err(err) => {
+            append_updater_log(data_dir, &format!("error: failed to spawn updater: {err}"));
+            Err(err)
+        }
+    }
 }
 
 pub fn detect_install_dir() -> PathBuf {
@@ -881,75 +1098,219 @@ pub fn apply_update(
     install_dir: &Path,
     relaunch: &Path,
     runner_pid: Option<u32>,
+    desktop_pid: Option<u32>,
+) -> Result<()> {
+    let data_dir = data_dir_for_update(installer);
+    append_updater_log(
+        &data_dir,
+        &format!(
+            "updater start pid={} installer={} sha256={} commit={} install_dir={} relaunch={} runner_pid={:?} desktop_pid={:?}",
+            std::process::id(),
+            installer.display(),
+            sha256,
+            commit,
+            install_dir.display(),
+            relaunch.display(),
+            runner_pid,
+            desktop_pid
+        ),
+    );
+    match apply_update_inner(
+        installer,
+        sha256,
+        commit,
+        install_dir,
+        relaunch,
+        runner_pid,
+        desktop_pid,
+        &data_dir,
+    ) {
+        Ok(()) => {
+            append_updater_log(&data_dir, "updater finished successfully");
+            Ok(())
+        }
+        Err(err) => {
+            append_updater_log(&data_dir, &format!("error: {err}"));
+            Err(err)
+        }
+    }
+}
+
+fn apply_update_inner(
+    installer: &Path,
+    sha256: &str,
+    commit: &str,
+    install_dir: &Path,
+    relaunch: &Path,
+    runner_pid: Option<u32>,
+    desktop_pid: Option<u32>,
+    data_dir: &Path,
 ) -> Result<()> {
     let bytes = fs::read(installer)?;
     verify_sha256(&bytes, sha256)?;
-    wait_for_pid_exit(runner_pid, Duration::from_secs(20));
-    stop_install_dir_processes(install_dir);
+    append_updater_log(
+        data_dir,
+        &format!(
+            "waiting for parent/desktop exit runner_pid={runner_pid:?} desktop_pid={desktop_pid:?}"
+        ),
+    );
+    wait_for_runner_exit(runner_pid, Duration::from_secs(20), data_dir);
+    wait_for_desktop_exit(desktop_pid, install_dir, Duration::from_secs(20), data_dir);
+    stop_install_dir_processes(install_dir, data_dir);
     wait_until_install_dir_unlocked(install_dir, Duration::from_secs(20));
-    let status = run_installer(installer)?;
+    let inno_log = data_dir.join("updates").join("inno-setup.log");
+    append_updater_log(
+        data_dir,
+        &format!(
+            "invoking installer {} /VERYSILENT /SUPPRESSMSGBOXES /NORESTART log={}",
+            installer.display(),
+            inno_log.display()
+        ),
+    );
+    let status = run_installer(installer, &inno_log)?;
+    append_updater_log(
+        data_dir,
+        &format!("installer exit code {}", status.code().unwrap_or(-1)),
+    );
     if !status.success() {
-        let _ = relaunch_app(relaunch);
+        append_updater_log(data_dir, "installer failed; attempting relaunch");
+        let _ = relaunch_app(relaunch, data_dir);
         return Err(anyhow!(
             "installer exited with status {}",
             status.code().unwrap_or(-1)
         ));
     }
-    record_applied_update(&resolve_data_dir(), sha256, commit)?;
-    relaunch_app(relaunch)?;
+    record_applied_update(data_dir, sha256, commit)?;
+    relaunch_app(relaunch, data_dir)?;
     Ok(())
 }
 
-fn run_installer(installer: &Path) -> Result<std::process::ExitStatus> {
+fn run_installer(installer: &Path, inno_log: &Path) -> Result<std::process::ExitStatus> {
     let ext = installer
         .extension()
         .and_then(|ext| ext.to_str())
         .unwrap_or("");
-    let mut cmd = if cfg!(windows)
-        && (ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
-    {
-        let mut cmd = Command::new("cmd");
-        cmd.arg("/C").arg(installer);
-        cmd
-    } else {
-        Command::new(installer)
-    };
+    let mut cmd =
+        if cfg!(windows) && (ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat")) {
+            let mut cmd = Command::new("cmd");
+            cmd.arg("/C").arg(installer);
+            cmd
+        } else {
+            Command::new(installer)
+        };
     if ext.eq_ignore_ascii_case("exe") {
         cmd.args(["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]);
+        cmd.arg(format!("/LOG={}", inno_log.display()));
     }
     Ok(cmd.status()?)
 }
 
-fn relaunch_app(relaunch: &Path) -> Result<()> {
+fn relaunch_app(relaunch: &Path, data_dir: &Path) -> Result<()> {
+    append_updater_log(
+        data_dir,
+        &format!("relaunch attempt path={}", relaunch.display()),
+    );
     if !relaunch.is_file() {
+        append_updater_log(
+            data_dir,
+            &format!("relaunch skipped; {} is not present", relaunch.display()),
+        );
         return Ok(());
     }
     let mut cmd = Command::new(relaunch);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x00000008;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
-        cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    match spawn_detached_command(&mut cmd) {
+        Ok(child) => {
+            append_updater_log(
+                data_dir,
+                &format!(
+                    "relaunch spawned pid={} path={}",
+                    child.id(),
+                    relaunch.display()
+                ),
+            );
+            Ok(())
+        }
+        Err(err) => {
+            append_updater_log(data_dir, &format!("error: relaunch failed: {err}"));
+            Err(err)
+        }
     }
-    cmd.spawn()?;
-    Ok(())
 }
 
-fn wait_for_pid_exit(pid: Option<u32>, timeout: Duration) {
+fn wait_for_runner_exit(pid: Option<u32>, timeout: Duration, data_dir: &Path) {
     let Some(pid) = pid else {
+        append_updater_log(data_dir, "no runner pid supplied; skipping runner wait");
         return;
     };
+    append_updater_log(data_dir, &format!("waiting for runner pid {pid} to exit"));
     let started = SystemTime::now();
     while crate::lock::process_is_runner(pid) {
         if started.elapsed().unwrap_or(timeout) >= timeout {
+            append_updater_log(
+                data_dir,
+                &format!("timed out waiting for runner pid {pid} to exit"),
+            );
             break;
         }
         thread::sleep(Duration::from_millis(200));
     }
+    append_updater_log(data_dir, &format!("runner pid {pid} wait complete"));
+}
+
+fn wait_for_desktop_exit(
+    desktop_pid: Option<u32>,
+    install_dir: &Path,
+    timeout: Duration,
+    data_dir: &Path,
+) {
+    append_updater_log(
+        data_dir,
+        &format!(
+            "waiting for desktop exit desktop_pid={desktop_pid:?} install_dir={}",
+            install_dir.display()
+        ),
+    );
+    let started = SystemTime::now();
+    loop {
+        let desktop_pid_alive = desktop_pid.map(pid_is_desktop).unwrap_or(false);
+        let desktop_running = desktop_process_running(install_dir);
+        if !desktop_pid_alive && !desktop_running {
+            break;
+        }
+        if started.elapsed().unwrap_or(timeout) >= timeout {
+            append_updater_log(data_dir, "timed out waiting for PaleBlueDot.exe to exit");
+            break;
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    append_updater_log(data_dir, "desktop wait complete");
+}
+
+fn pid_is_desktop(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+    let mut sys = System::new();
+    sys.refresh_processes_specifics(
+        ProcessesToUpdate::Some(&[Pid::from_u32(pid)]),
+        ProcessRefreshKind::new().with_exe(UpdateKind::Always),
+    );
+    let Some(process) = sys.process(Pid::from_u32(pid)) else {
+        return false;
+    };
+    let name = process.name().to_string_lossy().to_ascii_lowercase();
+    let exe = process
+        .exe()
+        .map(|path| path.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    name.contains("palebluedot") || exe.contains("palebluedot")
+}
+
+fn desktop_process_running(install_dir: &Path) -> bool {
+    processes_in_install_dir(install_dir)
+        .into_iter()
+        .any(|(_, name, exe)| name.contains("palebluedot") || exe.contains("palebluedot.exe"))
 }
 
 fn wait_until_install_dir_unlocked(install_dir: &Path, timeout: Duration) {
@@ -962,11 +1323,7 @@ fn wait_until_install_dir_unlocked(install_dir: &Path, timeout: Duration) {
     }
 }
 
-fn install_dir_busy(install_dir: &Path) -> bool {
-    !processes_in_install_dir(install_dir).is_empty()
-}
-
-fn processes_in_install_dir(install_dir: &Path) -> Vec<u32> {
+fn processes_in_install_dir(install_dir: &Path) -> Vec<(u32, String, String)> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut sys = System::new();
     sys.refresh_processes_specifics(
@@ -980,7 +1337,8 @@ fn processes_in_install_dir(install_dir: &Path) -> Vec<u32> {
             let exe = process.exe()?;
             let path = normalize_path(exe);
             if path.starts_with(&install) {
-                Some(pid.as_u32())
+                let name = process.name().to_string_lossy().to_ascii_lowercase();
+                Some((pid.as_u32(), name, path))
             } else {
                 None
             }
@@ -988,11 +1346,28 @@ fn processes_in_install_dir(install_dir: &Path) -> Vec<u32> {
         .collect()
 }
 
-fn stop_install_dir_processes(install_dir: &Path) {
-    for pid in processes_in_install_dir(install_dir) {
-        if pid == std::process::id() {
+fn install_dir_busy(install_dir: &Path) -> bool {
+    processes_in_install_dir(install_dir)
+        .into_iter()
+        .any(|(pid, name, exe)| {
+            pid != std::process::id()
+                && !is_updater_process_name(&name)
+                && !is_updater_process_name(&exe)
+        })
+}
+
+fn stop_install_dir_processes(install_dir: &Path, data_dir: &Path) {
+    for (pid, name, exe) in processes_in_install_dir(install_dir) {
+        if pid == std::process::id()
+            || is_updater_process_name(&name)
+            || is_updater_process_name(&exe)
+        {
             continue;
         }
+        append_updater_log(
+            data_dir,
+            &format!("stopping leftover install-dir process pid={pid} name={name}"),
+        );
         let _ = Command::new(if cfg!(windows) { "taskkill" } else { "kill" })
             .args(if cfg!(windows) {
                 vec!["/PID".into(), pid.to_string(), "/F".into()]
