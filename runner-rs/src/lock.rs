@@ -134,7 +134,8 @@ pub fn process_is_runner(pid: u32) -> bool {
 }
 
 fn is_runner_binary(value: &str) -> bool {
-    value.contains("pale-blue-dot-rs")
+    let trimmed = value.rsplit(['/', '\\']).next().unwrap_or(value);
+    trimmed.contains("pale-blue-dot-rs")
 }
 
 fn is_node_binary(value: &str) -> bool {

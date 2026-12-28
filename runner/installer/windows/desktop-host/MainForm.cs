@@ -16,6 +16,7 @@ internal sealed class MainForm : Form
     private readonly NotifyIcon tray;
     private Process? runner;
     private bool quitting;
+    private bool updateHandoff;
     private bool hideNoticeShown;
     private readonly CancellationTokenSource lifetime = new();
 
@@ -246,7 +247,7 @@ internal sealed class MainForm : Form
             {
                 try
                 {
-                    BeginInvoke(QuitAndStop);
+                    BeginInvoke(QuitForUpdate);
                 }
                 catch
                 {
@@ -269,7 +270,7 @@ internal sealed class MainForm : Form
                     if (json.Contains("\"phase\":\"installing\"", StringComparison.Ordinal) ||
                         json.Contains("\"phase\": \"installing\"", StringComparison.Ordinal))
                     {
-                        BeginInvoke(QuitAndStop);
+                        BeginInvoke(QuitForUpdate);
                         return;
                     }
                 }
@@ -303,12 +304,28 @@ internal sealed class MainForm : Form
 
     private void QuitAndStop()
     {
+        if (quitting) return;
         quitting = true;
         lifetime.Cancel();
-        StopRunner();
+        if (updateHandoff || UpdaterIsRunning())
+        {
+            StopRunnerForUpdate();
+        }
+        else
+        {
+            StopRunner();
+        }
         tray.Visible = false;
         Close();
         Application.Exit();
+    }
+
+    private void QuitForUpdate()
+    {
+        if (quitting) return;
+        updateHandoff = true;
+        LogDesktopHost("Update handoff: waiting for pale-blue-dot-rs.exe to exit before closing.");
+        QuitAndStop();
     }
 
     private void StopRunner()
@@ -326,6 +343,117 @@ internal sealed class MainForm : Form
             /* already stopped */
         }
 
+        KillLockPid(entireProcessTree: true);
+    }
+
+    private void StopRunnerForUpdate()
+    {
+        WaitForRunnerExit(8000);
+        try
+        {
+            if (runner != null && !runner.HasExited)
+            {
+                LogDesktopHost("Update handoff: runner still alive, stopping runner PID only.");
+                runner.Kill(entireProcessTree: false);
+                runner.WaitForExit(3000);
+            }
+        }
+        catch
+        {
+            /* already stopped */
+        }
+
+        var lockPid = ReadLockPid();
+        if (lockPid is int pid && !ProcessHasExited(pid))
+        {
+            WaitForPidExit(pid, 3000);
+            if (!ProcessHasExited(pid))
+            {
+                LogDesktopHost("Update handoff: lock PID still alive, stopping runner PID only.");
+                try
+                {
+                    Process.GetProcessById(pid).Kill(entireProcessTree: false);
+                }
+                catch
+                {
+                    /* runner already exited */
+                }
+            }
+        }
+    }
+
+    private void WaitForRunnerExit(int timeoutMs)
+    {
+        try
+        {
+            if (runner != null && !runner.HasExited)
+            {
+                runner.WaitForExit(timeoutMs);
+            }
+        }
+        catch
+        {
+            /* already stopped */
+        }
+
+        var lockPid = ReadLockPid();
+        if (lockPid is int pid)
+        {
+            WaitForPidExit(pid, timeoutMs);
+        }
+    }
+
+    private static void WaitForPidExit(int pid, int timeoutMs)
+    {
+        var started = Environment.TickCount64;
+        while (Environment.TickCount64 - started < timeoutMs)
+        {
+            if (ProcessHasExited(pid)) return;
+            Thread.Sleep(100);
+        }
+    }
+
+    private static bool ProcessHasExited(int pid)
+    {
+        try
+        {
+            using var process = Process.GetProcessById(pid);
+            return process.HasExited;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private static bool UpdaterIsRunning()
+    {
+        try
+        {
+            return Process.GetProcessesByName("pale-blue-dot-updater").Length > 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void KillLockPid(bool entireProcessTree)
+    {
+        try
+        {
+            var pid = ReadLockPid();
+            if (pid is not int value) return;
+            Process.GetProcessById(value).Kill(entireProcessTree);
+        }
+        catch
+        {
+            /* runner already exited */
+        }
+    }
+
+    private static int? ReadLockPid()
+    {
         var dataDir = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "PaleBlueDot",
@@ -333,20 +461,17 @@ internal sealed class MainForm : Form
         var lockPath = Path.Combine(dataDir, "runner.lock");
         try
         {
-            if (!File.Exists(lockPath)) return;
+            if (!File.Exists(lockPath)) return null;
             var json = File.ReadAllText(lockPath);
             var marker = "\"pid\":";
             var index = json.IndexOf(marker, StringComparison.Ordinal);
-            if (index < 0) return;
+            if (index < 0) return null;
             var digits = new string(json[(index + marker.Length)..].SkipWhile(c => !char.IsDigit(c)).TakeWhile(char.IsDigit).ToArray());
-            if (int.TryParse(digits, out var pid))
-            {
-                Process.GetProcessById(pid).Kill(entireProcessTree: true);
-            }
+            return int.TryParse(digits, out var pid) ? pid : null;
         }
         catch
         {
-            /* runner already exited */
+            return null;
         }
     }
 

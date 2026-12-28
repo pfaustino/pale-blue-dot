@@ -41,6 +41,10 @@ enum Commands {
         relaunch: PathBuf,
         #[arg(long)]
         runner_pid: Option<u32>,
+        #[arg(long)]
+        desktop_pid: Option<u32>,
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
     },
 }
 
@@ -60,7 +64,12 @@ async fn main() -> anyhow::Result<()> {
             install_dir,
             relaunch,
             runner_pid,
+            desktop_pid,
+            data_dir,
         } => {
+            if let Some(dir) = data_dir {
+                std::env::set_var("PBD_DATA_DIR", dir);
+            }
             apply_update(
                 &installer,
                 &sha256,
@@ -68,6 +77,7 @@ async fn main() -> anyhow::Result<()> {
                 &install_dir,
                 &relaunch,
                 runner_pid,
+                desktop_pid,
             )?;
         }
         Commands::Run { port, host } => {
