@@ -57,9 +57,24 @@ fn cors(headers: &HeaderMap) -> HeaderMap {
 
 fn allowed_origin(origin: &str) -> bool {
     origin == "https://pale-blue-dot.apps.grok.bot"
+        || origin == "https://pfaustino.github.io"
         || origin.ends_with(".apps.grok.bot")
         || origin.starts_with("http://localhost")
         || origin.starts_with("http://127.0.0.1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed_origin;
+
+    #[test]
+    fn github_pages_origin_is_allowed() {
+        assert!(allowed_origin("https://pfaustino.github.io"));
+        assert!(allowed_origin("https://pale-blue-dot.apps.grok.bot"));
+        assert!(allowed_origin("http://localhost:4173"));
+        assert!(!allowed_origin("https://evil.example"));
+        assert!(!allowed_origin("https://pfaustino.github.io.evil.example"));
+    }
 }
 
 async fn preflight(headers: HeaderMap) -> Response {

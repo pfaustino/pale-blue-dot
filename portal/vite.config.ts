@@ -16,6 +16,7 @@ function pagesBase(): string {
 function spaGithubPagesFallback(): Plugin {
   return {
     name: 'spa-github-pages-404',
+    apply: 'build',
     closeBundle() {
       const dist = resolve(portalRoot, 'dist')
       copyFileSync(resolve(dist, 'index.html'), resolve(dist, '404.html'))
