@@ -41,6 +41,7 @@ the same health check in the dashboard.
 | `PBD_PUBLIC_BASE_URL` | empty | Public URL written into the manifest. If empty, the request Host is used. |
 | `PBD_LEASE_TTL_SEC` | `120` | Seconds before an unfinished lease returns to the queue. |
 | `PBD_BUNDLE_REFRESH_SEC` | `60` | How often a release-backed coordinator checks `pilot-latest` for a new bundle. No Railway change is required. |
+| `PBD_ADMIN_TOKEN` | empty | Shared secret for the read-only admin dashboard. If unset, `/admin/api/*` returns 503. |
 
 ### What the coordinator serves
 
@@ -52,8 +53,34 @@ the same health check in the dashboard.
 - `POST /api/boinc/lease` — next unit for `causeId`. Stay-on-cause is strict. Two replicas of one unit go to two different `device_id`s. The runner must send `bundle_sha256` for the workload bundle it actually loaded.
 - `POST /api/boinc/submit` — result hash. Two matching hashes verify the unit. A mismatch opens a third tie-breaker replica. `bundle_sha256` must match the loaded bundle.
 - `GET /api/boinc/stats` — active volunteers, verified units, quorum pass rate, per-cause progress, recent verified results.
+- `GET /admin` — read-only admin page. The page asks for `PBD_ADMIN_TOKEN` and keeps it in memory only.
+- `GET /admin/api/clients` — paginated device list. Optional filters: `online`, `cause`, `lane`, `page`, `page_size`. Requires `Authorization: Bearer $PBD_ADMIN_TOKEN`.
+- `GET /admin/api/clients/{device_id}` — one device, recent results, and quorum history. Same bearer token.
+- `GET /admin/api/leases` — live leases grouped by cause, with start and expiry. Optional `cause` filter. Same bearer token.
 
 Verified rows are appended to `/data/verified.jsonl`. Lease state lives in `/data/coordinator.sqlite`.
+
+### Admin dashboard
+
+The admin page is for operators who need to see which devices are online and
+what work each one currently holds. It is read-only: there are no kick, ban,
+requeue, or payout actions.
+
+1. On the Railway coordinator service, add a variable named `PBD_ADMIN_TOKEN`.
+   Use a long random value, for example the output of `openssl rand -hex 32`.
+2. Redeploy or restart the service so the process picks up the variable.
+3. Open `https://<your-coordinator-host>/admin` and enter the same token.
+   The public coordinator URL for this pilot is
+   `https://coordinator-production-5ed09ed3.up.railway.app/admin`.
+
+If `PBD_ADMIN_TOKEN` is missing, the HTML page still loads, but the admin API
+fails closed with 503. A missing or wrong bearer token returns 401. Repeated
+failed attempts are rate-limited. Admin responses do not allow cross-origin
+reads and are marked `Cache-Control: no-store`.
+
+A device is online when `last_seen` is within 300 seconds, matching
+`GET /api/boinc/stats`. The runner does not yet report a version or commit, so
+the dashboard shows version as unknown.
 
 When the Railway image cannot pack locally, the coordinator downloads the
 `pilot-latest` manifest and zip at startup and then polls that release in the
@@ -96,9 +123,10 @@ window, because that release can be a different SHA.
 
 ```bash
 cd boinc-pilot
-PBD_DATA_DIR=./data PORT=8080 python3 -m coordinator
+PBD_DATA_DIR=./data PORT=8080 PBD_ADMIN_TOKEN=local-dev-token python3 -m coordinator
 curl -fsS http://127.0.0.1:8080/health
 curl -fsS http://127.0.0.1:8080/boinc-manifest.json
+# then open http://127.0.0.1:8080/admin and enter local-dev-token
 ```
 
 Docker:

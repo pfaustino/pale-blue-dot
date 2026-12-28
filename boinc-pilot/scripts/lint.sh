@@ -20,10 +20,12 @@ python3 -m py_compile \
   "${ROOT}/coordinator/workloads.py" \
   "${ROOT}/coordinator/catalog.py" \
   "${ROOT}/coordinator/planner.py" \
+  "${ROOT}/coordinator/admin.py" \
   "${ROOT}/healthcheck.py" \
   "${ROOT}/tests/test_hash_job.py" \
   "${ROOT}/tests/test_gateway_rpc.py" \
   "${ROOT}/tests/test_coordinator.py" \
+  "${ROOT}/tests/test_admin.py" \
   "${ROOT}/tests/mock_boinc_server.py"
 
 bash -n "${ROOT}/server/entrypoint.sh"

@@ -11,8 +11,15 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
+from coordinator.admin import (
+    FailedAuthLimiter,
+    bearer_token,
+    configured_admin_token,
+    load_admin_html,
+    tokens_match,
+)
 from coordinator.planner import CatalogPlanner
 from coordinator.store import CoordinatorError, Store
 from coordinator.workloads import (
@@ -53,6 +60,7 @@ class CoordinatorApp:
         self.refresh_interval_sec = refresh_interval_sec
         self.force_release_bundle = force_release_bundle
         self.bundle_refresh_error: str | None = None
+        self.admin_auth_limiter = FailedAuthLimiter()
         self._bundle_lock = threading.RLock()
         self._refresh_stop = threading.Event()
         self._refresh_thread: threading.Thread | None = None
@@ -327,6 +335,114 @@ def make_handler(app: CoordinatorApp):
             raw = json.dumps(payload, sort_keys=True).encode("utf-8")
             self._send(status, raw, "application/json")
 
+        def _send_admin(
+            self,
+            status: int,
+            body: bytes,
+            content_type: str,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if extra_headers:
+                for key, value in extra_headers.items():
+                    self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _admin_json(
+            self,
+            status: int,
+            payload: Any,
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
+            raw = json.dumps(payload, sort_keys=True).encode("utf-8")
+            self._send_admin(status, raw, "application/json", extra_headers)
+
+        def _is_admin_path(self, path: str) -> bool:
+            return path == "/admin" or path == "/admin/" or path.startswith("/admin/")
+
+        def _require_admin(self) -> bool:
+            if app.admin_auth_limiter.blocked():
+                self._admin_json(
+                    429,
+                    {"error": "too many failed admin authentication attempts"},
+                    {"Retry-After": str(app.admin_auth_limiter.retry_after_sec())},
+                )
+                return False
+            expected = configured_admin_token()
+            if not expected:
+                self._admin_json(503, {"error": "admin token is not configured"})
+                return False
+            provided = bearer_token(self.headers.get("Authorization"))
+            if not provided or not tokens_match(provided, expected):
+                app.admin_auth_limiter.record_failure()
+                self._admin_json(401, {"error": "unauthorized"})
+                return False
+            return True
+
+        def _query_flag(self, values: list[str]) -> bool | None:
+            if not values:
+                return None
+            raw = values[0].strip().lower()
+            if raw in ("1", "true", "yes", "online"):
+                return True
+            if raw in ("0", "false", "no", "offline"):
+                return False
+            raise CoordinatorError(400, "online must be 1 or 0")
+
+        def _query_int(self, values: list[str], default: int, name: str) -> int:
+            if not values or values[0].strip() == "":
+                return default
+            try:
+                return int(values[0])
+            except ValueError as exc:
+                raise CoordinatorError(400, f"{name} must be an integer") from exc
+
+        def _handle_admin_get(self, path: str, query: dict[str, list[str]]) -> None:
+            if path in ("/admin", "/admin/"):
+                self._send_admin(200, load_admin_html(), "text/html; charset=utf-8")
+                return
+            if not self._require_admin():
+                return
+            try:
+                if path == "/admin/api/clients":
+                    page = self._query_int(query.get("page") or [], 1, "page")
+                    page_size = self._query_int(query.get("page_size") or [], 50, "page_size")
+                    online = self._query_flag(query.get("online") or [])
+                    cause_id = (query.get("cause") or [""])[0]
+                    lane = (query.get("lane") or [""])[0]
+                    with app._bundle_lock:
+                        payload = app.store.admin_list_clients(
+                            online=online,
+                            cause_id=cause_id,
+                            lane=lane,
+                            page=page,
+                            page_size=page_size,
+                        )
+                    self._admin_json(200, payload)
+                    return
+                if path.startswith("/admin/api/clients/"):
+                    device_id = unquote(path[len("/admin/api/clients/") :]).strip()
+                    if not device_id or "/" in device_id:
+                        raise CoordinatorError(404, "not found")
+                    with app._bundle_lock:
+                        payload = app.store.admin_client_detail(device_id)
+                    self._admin_json(200, payload)
+                    return
+                if path == "/admin/api/leases":
+                    cause_id = (query.get("cause") or [""])[0]
+                    with app._bundle_lock:
+                        payload = app.store.admin_live_leases(cause_id)
+                    self._admin_json(200, payload)
+                    return
+                self._admin_json(404, {"error": "not found"})
+            except CoordinatorError as exc:
+                self._admin_json(exc.status, {"error": exc.message})
+
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or "0")
             raw = self.rfile.read(length) if length else b"{}"
@@ -339,6 +455,13 @@ def make_handler(app: CoordinatorApp):
             return data
 
         def do_OPTIONS(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            if self._is_admin_path(path):
+                self.send_response(204)
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Allow", "GET, OPTIONS")
+                self.end_headers()
+                return
             self.send_response(204)
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -346,8 +469,12 @@ def make_handler(app: CoordinatorApp):
             self.end_headers()
 
         def do_GET(self) -> None:  # noqa: N802
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
             try:
+                if self._is_admin_path(path):
+                    self._handle_admin_get(path, parse_qs(parsed.query))
+                    return
                 if path == "/health":
                     with app._bundle_lock:
                         health = {
@@ -412,6 +539,14 @@ def make_handler(app: CoordinatorApp):
 
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
+            if self._is_admin_path(path):
+                if path in ("/admin", "/admin/"):
+                    self._admin_json(405, {"error": "method not allowed"})
+                    return
+                if not self._require_admin():
+                    return
+                self._admin_json(405, {"error": "admin API is read-only"})
+                return
             try:
                 body = self._read_json()
                 if path == "/api/boinc/register":
