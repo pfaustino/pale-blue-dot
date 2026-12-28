@@ -313,9 +313,18 @@ fn two_rust_runners_reach_epilepsy_quorum_on_live_catalog() {
                 .unwrap_or(0);
         }
     }
+    let final_stats: Value = client
+        .get(format!("{coord_url}/api/boinc/stats"))
+        .send()
+        .ok()
+        .and_then(|r| r.json().ok())
+        .unwrap_or(Value::Null);
     assert!(
         epilepsy_total > 831,
-        "live epilepsy catalog was not expanded: {epilepsy_total}"
+        "live epilepsy catalog was not expanded: {epilepsy_total}; catalog_error={:?}; catalog_ready={:?}; coordinator.log={}",
+        final_stats.get("catalog_error"),
+        final_stats.get("catalog_ready"),
+        fs::read_to_string(coord_dir.path().join("coordinator.log")).unwrap_or_default()
     );
 
     let bin = env!("CARGO_BIN_EXE_pale-blue-dot-rs");

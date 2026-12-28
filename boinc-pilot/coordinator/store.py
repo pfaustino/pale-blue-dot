@@ -44,6 +44,11 @@ class Store:
         self.catalog_expanding = False
         self.catalog_ready = True
         self.catalog_error = None
+        self._carried_verified: dict[tuple[str, str], str] = {}
+        self._load_carried_verified()
+        self._previous_fingerprints: dict[str, str] = {}
+        self._next_fingerprints: dict[str, str] = {}
+        self._load_fingerprints()
         if units:
             self._seed_if_empty(units)
 
@@ -131,6 +136,8 @@ class Store:
                 self.generation = int(self._meta_get("generation") or "0")
             except ValueError:
                 self.generation = 0
+            self._load_carried_verified()
+            self._load_fingerprints()
 
     def _init_schema(self) -> None:
         self._conn.executescript(
@@ -276,6 +283,34 @@ class Store:
         ).fetchall()
         return {str(row["bundle_sha256"] or "") for row in rows}
 
+    def set_fingerprint_context(self, previous: dict[str, str] | None, next_fps: dict[str, str] | None) -> None:
+        self._previous_fingerprints = dict(previous or {})
+        self._next_fingerprints = dict(next_fps or {})
+
+    def save_compute_fingerprints(self, fingerprints: dict[str, str]) -> None:
+        with self._lock:
+            self._meta_set("compute_fingerprints", json.dumps(fingerprints, sort_keys=True))
+            self._next_fingerprints = dict(fingerprints)
+            self._conn.commit()
+
+    def _load_fingerprints(self) -> None:
+        raw = self._meta_get("compute_fingerprints")
+        if not raw:
+            return
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+        if isinstance(payload, dict):
+            self._next_fingerprints = {str(k): str(v) for k, v in payload.items() if v}
+            if not self._previous_fingerprints:
+                self._previous_fingerprints = dict(self._next_fingerprints)
+
+    def _computation_unchanged(self, cause_id: str) -> bool:
+        previous = self._previous_fingerprints.get(cause_id) or ""
+        current = self._next_fingerprints.get(cause_id) or ""
+        return bool(previous) and previous == current
+
     def reconcile_bundle(self, loaded_sha256: str, previous_disk_sha256: str = "") -> dict[str, Any]:
         """Align stored work with the bundle loaded at startup.
 
@@ -337,6 +372,7 @@ class Store:
 
     def _adopt_bundle_locked(self, new_sha256: str) -> dict[str, Any]:
         previous = self.bundle_sha256
+        carried = self._verified_progress_locked()
         if previous == new_sha256:
             current_shas = self._current_unit_shas_locked()
             if current_shas <= {new_sha256, ""}:
@@ -395,6 +431,8 @@ class Store:
                 archived += 1
             self.generation = next_generation
             self._set_generation_locked(new_sha256)
+            self._carried_verified = carried
+            self._save_carried_verified_locked()
             self._conn.commit()
         except Exception:
             self._conn.rollback()
@@ -411,29 +449,91 @@ class Store:
             "generation": self.generation,
         }
 
+    def _load_carried_verified(self) -> None:
+        raw = self._meta_get("carried_verified")
+        if not raw:
+            self._carried_verified = {}
+            return
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            self._carried_verified = {}
+            return
+        carried: dict[tuple[str, str], str] = {}
+        if isinstance(payload, dict):
+            for key, digest in payload.items():
+                if not isinstance(key, str) or "\t" not in key:
+                    continue
+                cause_id, slice_id = key.split("\t", 1)
+                if cause_id and slice_id and isinstance(digest, str) and digest:
+                    carried[(cause_id, slice_id)] = digest
+        self._carried_verified = carried
+
+    def _save_carried_verified_locked(self) -> None:
+        encoded = {
+            f"{cause_id}\t{slice_id}": digest
+            for (cause_id, slice_id), digest in self._carried_verified.items()
+        }
+        self._meta_set("carried_verified", json.dumps(encoded, sort_keys=True))
+
+    def _verified_progress_locked(self) -> dict[tuple[str, str], str]:
+        rows = self._conn.execute(
+            """
+            SELECT cause_id, payload_json, verified_sha256
+            FROM work_units
+            WHERE status = 'verified' AND IFNULL(verified_sha256, '') != ''
+            """
+        ).fetchall()
+        carried: dict[tuple[str, str], str] = dict(self._carried_verified)
+        for row in rows:
+            try:
+                payload = json.loads(row["payload_json"])
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(payload, dict):
+                continue
+            slice_obj = payload.get("slice") if isinstance(payload.get("slice"), dict) else {}
+            slice_id = str(payload.get("slice_id") or slice_obj.get("id") or "")
+            digest = str(row["verified_sha256"] or "")
+            cause_id = str(row["cause_id"])
+            if slice_id and digest and self._computation_unchanged(cause_id):
+                carried[(cause_id, slice_id)] = digest
+        return carried
+
     def _insert_unit(self, unit: dict[str, Any], now: float) -> None:
+        payload = unit.get("payload") if isinstance(unit.get("payload"), dict) else {}
+        slice_obj = payload.get("slice") if isinstance(payload.get("slice"), dict) else {}
+        slice_id = str(payload.get("slice_id") or slice_obj.get("id") or "")
+        cause_id = str(unit["cause_id"])
+        carried_sha = ""
+        if self._computation_unchanged(cause_id):
+            carried_sha = self._carried_verified.get((cause_id, slice_id), "")
+        status = "verified" if carried_sha else "open"
         self._conn.execute(
             """
             INSERT INTO work_units (
-                work_unit_id, cause_id, payload_json, status, created_at, bundle_sha256, archived
+                work_unit_id, cause_id, payload_json, status, created_at, bundle_sha256, archived, verified_sha256
             )
-            VALUES (?, ?, ?, 'open', ?, ?, 0)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
             """,
             (
                 unit["work_unit_id"],
                 unit["cause_id"],
                 json.dumps(unit["payload"]),
+                status,
                 now,
                 self.bundle_sha256,
+                carried_sha or None,
             ),
         )
+        replica_status = "submitted" if carried_sha else "available"
         for slot in (1, 2):
             self._conn.execute(
                 """
-                INSERT INTO replicas (work_unit_id, slot, status, bundle_sha256)
-                VALUES (?, ?, 'available', ?)
+                INSERT INTO replicas (work_unit_id, slot, status, bundle_sha256, result_sha256)
+                VALUES (?, ?, ?, ?, ?)
                 """,
-                (unit["work_unit_id"], slot, self.bundle_sha256),
+                (unit["work_unit_id"], slot, replica_status, self.bundle_sha256, carried_sha or None),
             )
 
     def _seed_if_empty(self, units: list[dict[str, Any]]) -> None:

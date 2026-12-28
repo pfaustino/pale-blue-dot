@@ -162,6 +162,65 @@ pub fn pack_eeg(channels: &[EdfChannel]) -> Vec<i32> {
     packed
 }
 
+pub fn read_edf_file(path: &std::path::Path, max_seconds: Option<f64>) -> anyhow::Result<EdfFile> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let file_len = file.metadata()?.len();
+    let mut header = [0u8; 256];
+    file.read_exact(&mut header)?;
+    let header_text = String::from_utf8_lossy(&header);
+    let ns = header_text[252..256].trim().parse::<usize>().unwrap_or(0);
+    let header_bytes_raw = header_text[184..192].trim().parse::<usize>().unwrap_or(0);
+    let header_bytes = if header_bytes_raw >= 256 {
+        header_bytes_raw
+    } else {
+        256 + ns * 256
+    };
+    let duration = header_text[244..252].trim().parse::<f64>().unwrap_or(1.0);
+    let n_records = header_text[236..244].trim().parse::<usize>().unwrap_or(0);
+    let mut signal_header = vec![0u8; header_bytes.saturating_sub(256)];
+    if !signal_header.is_empty() {
+        file.read_exact(&mut signal_header)?;
+    }
+    let mut full_header = header.to_vec();
+    full_header.extend_from_slice(&signal_header);
+    let spr_off = 256 + ns * 16 + ns * 80 + ns * 8 + ns * 8 + ns * 8 + ns * 8 + ns * 8 + ns * 80;
+    let mut bytes_per_record = 0usize;
+    for i in 0..ns {
+        let start = spr_off + i * 8;
+        let spr = if start + 8 <= full_header.len() {
+            parse_f64(&full_header[start..start + 8]) as usize
+        } else {
+            0
+        };
+        bytes_per_record += spr * 2;
+    }
+    let max_seconds = max_seconds.unwrap_or(1800.0);
+    let too_big = file_len > 512 * 1024 * 1024 || (n_records as f64) * duration > max_seconds;
+    let max_records = if too_big {
+        ((max_seconds / duration.max(0.001)).ceil() as usize).max(1)
+    } else {
+        n_records
+    };
+    let records_to_read = n_records.min(max_records);
+    let need = (header_bytes + records_to_read * bytes_per_record) as u64;
+    let bytes = file_len.min(need) as usize;
+    let mut buf = vec![0u8; bytes];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut buf)?;
+    let mut parsed = read_edf(&buf, Some(if too_big { max_seconds } else { n_records as f64 * duration + 1.0 }))?;
+    if too_big {
+        parsed.truncated = true;
+        parsed.truncate_reason = Some(format!(
+            "capped {} byte / {}s EDF to first {}s to stay within safe RAM",
+            file_len,
+            ((n_records as f64) * duration).round() as i64,
+            max_seconds.round() as i64
+        ));
+    }
+    Ok(parsed)
+}
+
 pub fn read_edf(buf: &[u8], max_seconds: Option<f64>) -> anyhow::Result<EdfFile> {
     if buf.len() < 256 {
         anyhow::bail!("EDF header is truncated");

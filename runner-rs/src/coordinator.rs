@@ -1,6 +1,6 @@
 use crate::boinc::{ensure_workload_bundle, read_shader, WAITING};
 use crate::canonical::hash_result;
-use crate::catalog::{expansion_slices, max_tier, records_spec, slice_at, slices_for, tier_label};
+use crate::catalog::{expansion_slices, max_tier, records_spec, slice_at, slices_for, tier_label, tier_mission};
 use crate::gpu::{bytes_from_i32, global_gpu, gpu_snapshot, i32_from_bytes};
 use crate::hardware::{detect_gpus, hardware_profile};
 use crate::jobs::{finish_job, prepare_job};
@@ -56,6 +56,7 @@ struct Inner {
     bundle_generation: u64,
     coordinator_stats: Option<Value>,
     quorum_cursor: usize,
+    consecutive_download_failures: u32,
 }
 
 impl Coordinator {
@@ -93,6 +94,7 @@ impl Coordinator {
             bundle_generation: 0,
             coordinator_stats: None,
             quorum_cursor: 0,
+            consecutive_download_failures: 0,
         };
         inner.load_state();
         inner.remember_configured_coordinator();
@@ -264,6 +266,7 @@ impl Coordinator {
                     inner.boinc_error = None;
                     inner.adopt_bundle_if_changed(&ready)?;
                     inner.recover_interrupted_units();
+                    inner.requeue_download_failures()?;
                     if ready.source.contains("coordinator-unavailable") {
                         inner.coordinator_status =
                             "The coordinator is temporarily unavailable, possibly during a deploy. Cached workloads are still loaded.".into();
@@ -302,6 +305,10 @@ impl Coordinator {
         self.refresh_quorum_batch(8)?;
         let mut inner = self.inner.lock().unwrap();
         if inner.paused {
+            return Ok(());
+        }
+        if inner.download_retry_waiting() {
+            inner.coordinator_status = inner.download_retry_message();
             return Ok(());
         }
         if inner.remote.is_some() {
@@ -731,6 +738,9 @@ impl Inner {
         if !self.coordinator_connected {
             return Ok(());
         }
+        if self.download_retry_pending() {
+            return Ok(());
+        }
         if self.units.iter().any(|u| {
             Self::is_remote(u)
                 && self.current_generation_unit(u)
@@ -995,6 +1005,7 @@ impl Inner {
             }
         }
         self.recover_interrupted_units();
+        let _ = self.requeue_download_failures();
     }
 
     fn save(&self) -> Result<()> {
@@ -1051,12 +1062,33 @@ impl Inner {
     }
 
     fn current_coordinator_tier(&self, cause: &str) -> u32 {
-        self.dashboard_units()
+        if let Some(tier) = self
+            .dashboard_units()
             .iter()
             .rev()
             .find(|unit| unit.get("researchCause").and_then(|v| v.as_str()) == Some(cause))
             .and_then(|unit| unit_tier(unit))
-            .unwrap_or(1)
+        {
+            return tier;
+        }
+        self.inferred_tier_from_progress(cause)
+    }
+
+    fn inferred_tier_from_progress(&self, cause: &str) -> u32 {
+        let verified = self.dashboard_verified_count(cause);
+        let mut completed = 0usize;
+        let max = max_tier(cause);
+        for tier in 1..=max {
+            let size = known_tier_size(cause, tier);
+            if size == 0 {
+                return tier;
+            }
+            if verified < completed + size {
+                return tier;
+            }
+            completed += size;
+        }
+        max
     }
 
     fn current_tier_size(&self, cause: &str, tier: u32) -> usize {
@@ -1532,6 +1564,7 @@ impl Inner {
         if let Some(i) = self.units.iter().position(|u| {
             self.coordinator_schedules(u)
                 && u.get("status").and_then(|v| v.as_str()) == Some("queued")
+                && !unit_retry_waiting(u)
         }) {
             return Some((i, "compute".into()));
         }
@@ -1650,6 +1683,9 @@ impl Inner {
                     "hashOk": true,
                 });
                 if role == "compute" {
+                    self.consecutive_download_failures = 0;
+                    self.units[index]["downloadFailures"] = json!(0);
+                    self.units[index]["retryAfterMs"] = Value::Null;
                     self.units[index]["compute"] = record;
                     self.units[index]["sha256"] = json!(digest);
                     if let Some(client) = self.remote.clone() {
@@ -1778,7 +1814,12 @@ impl Inner {
                 }
             }
             Err(err) => {
-                self.quarantine(index, "execution_error", &err.to_string())?;
+                let message = err.to_string();
+                if is_download_failure(&message) {
+                    self.handle_download_failure(index, &message)?;
+                } else {
+                    self.quarantine(index, "execution_error", &message)?;
+                }
             }
         }
         self.active = None;
@@ -1788,6 +1829,8 @@ impl Inner {
 
     fn quarantine(&mut self, index: usize, reason: &str, error: &str) -> Result<()> {
         self.units[index]["status"] = json!("quarantined");
+        self.units[index]["quarantineReason"] = json!(reason);
+        self.units[index]["quarantineError"] = json!(error);
         let unit_id = self.units[index]
             .get("unitId")
             .cloned()
@@ -1800,6 +1843,164 @@ impl Inner {
             "{} quarantined: {error}",
             unit_id.as_str().unwrap_or("unit")
         ));
+        Ok(())
+    }
+
+    fn handle_download_failure(&mut self, index: usize, error: &str) -> Result<()> {
+        self.consecutive_download_failures = self.consecutive_download_failures.saturating_add(1);
+        let unit_id = self.units[index]
+            .get("unitId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unit")
+            .to_string();
+        let failures = self.units[index]
+            .get("downloadFailures")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .saturating_add(1);
+        let delay = download_retry_delay_ms(failures as u32);
+        let retry_after = now_ms().saturating_add(delay);
+        self.units[index]["status"] = json!("queued");
+        self.units[index]["downloadError"] = json!(error);
+        self.units[index]["downloadFailures"] = json!(failures);
+        self.units[index]["retryAfterMs"] = json!(retry_after);
+        self.ledger.append(
+            "unit_download_failed",
+            json!({
+                "unitId": unit_id,
+                "error": error,
+                "consecutive": self.consecutive_download_failures,
+                "retryAfterMs": retry_after,
+                "retryDelayMs": delay
+            }),
+        )?;
+        self.coordinator_status = self.download_retry_message();
+        self.push_log(&format!(
+            "{unit_id} download failed; retrying the same unit in {}s: {error}",
+            delay / 1000
+        ));
+        Ok(())
+    }
+
+    fn download_retry_pending(&self) -> bool {
+        self.units.iter().any(|unit| {
+            unit.get("researchCause").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
+                && unit.get("retryAfterMs").and_then(|v| v.as_u64()).is_some()
+                && unit.get("status").and_then(|v| v.as_str()) == Some("queued")
+        })
+    }
+
+    fn download_retry_waiting(&self) -> bool {
+        self.units.iter().any(|unit| {
+            unit.get("researchCause").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
+                && unit.get("status").and_then(|v| v.as_str()) == Some("queued")
+                && unit_retry_waiting(unit)
+        })
+    }
+
+    fn download_retry_message(&self) -> String {
+        let waiting = self.units.iter().find(|unit| {
+            unit.get("researchCause").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
+                && unit.get("status").and_then(|v| v.as_str()) == Some("queued")
+                && unit.get("retryAfterMs").and_then(|v| v.as_u64()).is_some()
+        });
+        let delay_s = waiting
+            .and_then(|unit| unit.get("retryAfterMs").and_then(|v| v.as_u64()))
+            .map(|when| when.saturating_sub(now_ms()).div_ceil(1000))
+            .unwrap_or(0);
+        if self.consecutive_download_failures >= 3 {
+            format!(
+                "Dataset downloads are failing. This device will retry the same unit in {delay_s}s and will not lease a new unit until a download succeeds."
+            )
+        } else {
+            format!("Dataset downloads are failing. This device will retry automatically in {delay_s}s.")
+        }
+    }
+
+    fn last_quarantine_error(&self, unit_id: &str) -> Option<(String, String)> {
+        self.ledger.entries.iter().rev().find_map(|entry| {
+            if entry.kind != "unit_quarantined" {
+                return None;
+            }
+            if entry.payload.get("unitId").and_then(|v| v.as_str()) != Some(unit_id) {
+                return None;
+            }
+            Some((
+                entry
+                    .payload
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                entry
+                    .payload
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+            ))
+        })
+    }
+
+    fn requeue_download_failures(&mut self) -> Result<()> {
+        let mut changed = false;
+        let mut keep = Vec::new();
+        let units = std::mem::take(&mut self.units);
+        for unit in units {
+            let status = unit.get("status").and_then(|v| v.as_str()).unwrap_or("");
+            if status != "quarantined" {
+                keep.push(unit);
+                continue;
+            }
+            let unit_id = unit.get("unitId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let stored_reason = unit
+                .get("quarantineReason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let stored_error = unit
+                .get("quarantineError")
+                .and_then(|v| v.as_str())
+                .or_else(|| unit.get("downloadError").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_string();
+            let (reason, error) = if !stored_error.is_empty() || !stored_reason.is_empty() {
+                (stored_reason, stored_error)
+            } else {
+                self.last_quarantine_error(&unit_id).unwrap_or_default()
+            };
+            let mismatch = matches!(
+                reason.as_str(),
+                "hash_or_exit_failure" | "duplicate_mismatch" | "quorum_mismatch"
+            );
+            if mismatch || !is_download_failure(&error) {
+                keep.push(unit);
+                continue;
+            }
+            self.ledger.append(
+                "unit_requeued",
+                json!({
+                    "unitId": unit_id,
+                    "reason": "download_failure",
+                    "error": error,
+                    "researchCause": unit.get("researchCause"),
+                }),
+            )?;
+            self.push_log(&format!("{unit_id} requeued after download failure"));
+            changed = true;
+            if Self::is_remote(&unit) {
+                // Drop the local copy so the coordinator can lease the same unit again.
+                continue;
+            }
+            let mut restored = unit;
+            restored["status"] = json!("queued");
+            keep.push(restored);
+        }
+        self.units = keep;
+        if changed {
+            self.consecutive_download_failures = 0;
+            self.save()?;
+        }
         Ok(())
     }
 
@@ -1843,6 +2044,10 @@ impl Inner {
             .unwrap_or("Tier 1")
             .to_string();
         let catalog_progress = catalog_progress_text(active_catalog, self.coordinator_configured());
+        let current_tier = active_catalog
+            .and_then(|catalog| catalog.get("tier").and_then(|v| v.as_u64()))
+            .unwrap_or(1) as u32;
+        let mission = tier_mission(&self.research_cause, current_tier);
         json!({
             "experiment": {
                 "id": "heat-diffusion-sweep",
@@ -1902,6 +2107,12 @@ impl Inner {
             "coordinatorConnected": self.coordinator_connected,
             "coordinatorStatus": self.coordinator_status,
             "verificationStatus": self.verification_status,
+            "downloadRetry": {
+                "active": self.download_retry_pending(),
+                "waiting": self.download_retry_waiting(),
+                "message": if self.download_retry_pending() { self.download_retry_message() } else { String::new() },
+                "consecutiveFailures": self.consecutive_download_failures,
+            },
             "deviceId": self.remote.as_ref().map(|c| c.identity.device_id.clone()),
             "contributorId": self.remote.as_ref().map(|c| c.identity.contributor_id.clone()),
             "defaultShader": project::current_project().map(|p| p.default_shader),
@@ -1924,6 +2135,12 @@ impl Inner {
             "ledgerTip": self.ledger.last_hash(),
             "coordinatorLogs": self.logs.iter().rev().take(40).cloned().collect::<Vec<_>>(),
             "researchLabel": cause.as_ref().map(|c| c.cause.clone()),
+            "mission": {
+                "studyTitle": mission.get("studyTitle").cloned().unwrap_or(Value::Null),
+                "dataset": mission.get("dataset").cloned().unwrap_or(Value::Null),
+                "license": mission.get("license").cloned().unwrap_or(Value::Null),
+                "tier": current_tier,
+            },
         })
     }
 
@@ -2098,6 +2315,54 @@ fn verified_slice_count(slices: &[Value], units: &[&Value], cause: &str) -> usiz
                 .unwrap_or(false)
         })
         .count()
+}
+
+pub fn is_download_failure(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    let http_fetch = lower.contains("http ")
+        && lower.contains(" for http")
+        && ["404", "403", "401", "429", "500", "502", "503", "504"]
+            .iter()
+            .any(|code| lower.contains(&format!("http {code}")));
+    http_fetch
+        || lower.contains("failed to fetch")
+        || lower.contains("dataset url missing")
+        || lower.contains("error sending request")
+        || lower.contains("missing a download url")
+        || (lower.contains("physionet.org/files/chbmit")
+            && (lower.contains("ds00") || lower.contains("nm00") || lower.contains("siena")))
+}
+
+fn download_retry_delay_ms(failures: u32) -> u64 {
+    if let Ok(raw) = std::env::var("PBD_DOWNLOAD_RETRY_MS") {
+        if let Ok(value) = raw.parse::<u64>() {
+            return value;
+        }
+    }
+    match failures {
+        0 | 1 => 5_000,
+        2 => 15_000,
+        3 => 30_000,
+        _ => 60_000,
+    }
+}
+
+fn unit_retry_waiting(unit: &Value) -> bool {
+    unit.get("retryAfterMs")
+        .and_then(|v| v.as_u64())
+        .map(|when| when > now_ms())
+        .unwrap_or(false)
+}
+
+fn known_tier_size(cause: &str, tier: u32) -> usize {
+    if tier <= 1 {
+        return slices_for(cause).len();
+    }
+    let packed = expansion_slices(cause, tier, "");
+    if !packed.is_empty() {
+        return packed.len();
+    }
+    0
 }
 
 fn display_status(status: &str) -> &'static str {

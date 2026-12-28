@@ -45,6 +45,78 @@ pub fn records_spec(cause_id: &str, tier: u32) -> Option<Value> {
     tier_spec(cause_id, tier).and_then(|s| s.get("records").cloned())
 }
 
+fn first_record(records: &Value) -> Option<Value> {
+    if let Some(arr) = records.as_array() {
+        arr.first().cloned()
+    } else if records.is_object() {
+        Some(records.clone())
+    } else {
+        None
+    }
+}
+
+pub fn tier_mission(cause_id: &str, tier: u32) -> Value {
+    if let Some(spec) = tier_spec(cause_id, tier) {
+        if let Some(mission) = spec.get("mission") {
+            if mission.get("studyTitle").and_then(|v| v.as_str()).unwrap_or("").len() > 0
+                || mission.get("dataset").and_then(|v| v.as_str()).unwrap_or("").len() > 0
+            {
+                return mission.clone();
+            }
+        }
+        let cause = project::cause_by_id(cause_id);
+        let rec = spec.get("records").and_then(first_record);
+        let study = spec
+            .get("label")
+            .and_then(|v| v.as_str())
+            .map(|label| {
+                label
+                    .split_once('·')
+                    .map(|(_, rest)| rest.trim().to_string())
+                    .unwrap_or_else(|| label.to_string())
+            })
+            .or_else(|| cause.as_ref().map(|c| c.study_title().to_string()))
+            .unwrap_or_default();
+        let dataset = rec
+            .as_ref()
+            .and_then(|r| r.get("source"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| cause.as_ref().map(|c| c.dataset.clone()))
+            .unwrap_or_default();
+        let license = rec
+            .as_ref()
+            .and_then(|r| r.get("license"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .or_else(|| cause.as_ref().map(|c| c.license.clone()))
+            .unwrap_or_default();
+        return serde_json::json!({
+            "studyTitle": if tier <= 1 {
+                cause.as_ref().map(|c| c.study_title().to_string()).unwrap_or(study)
+            } else {
+                study
+            },
+            "dataset": if tier <= 1 {
+                cause.as_ref().map(|c| c.dataset.clone()).unwrap_or(dataset)
+            } else {
+                dataset
+            },
+            "license": if tier <= 1 {
+                cause.as_ref().map(|c| c.license.clone()).unwrap_or(license)
+            } else {
+                license
+            },
+        });
+    }
+    let cause = project::cause_by_id(cause_id);
+    serde_json::json!({
+        "studyTitle": cause.as_ref().map(|c| c.study_title().to_string()).unwrap_or_default(),
+        "dataset": cause.as_ref().map(|c| c.dataset.clone()).unwrap_or_default(),
+        "license": cause.as_ref().map(|c| c.license.clone()).unwrap_or_default(),
+    })
+}
+
 pub fn expansion_slices(cause_id: &str, tier: u32, records_text: &str) -> Vec<Value> {
     if tier <= 1 {
         return slices_for(cause_id);

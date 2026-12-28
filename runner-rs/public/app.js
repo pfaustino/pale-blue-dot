@@ -372,9 +372,10 @@ function render(status) {
   document.getElementById("researchCauseName").textContent = missionName;
   document.getElementById("researchContext").textContent = currentCause.missionContext || "";
   document.title = missionLead + " " + missionName + " · Pale Blue Dot";
-  document.getElementById("researchStudy").textContent = currentCause.studyTitle || "";
-  document.getElementById("researchDataset").textContent = currentCause.dataset || "";
-  document.getElementById("researchLicense").textContent = currentCause.license || "";
+  const mission = status.mission || {};
+  document.getElementById("researchStudy").textContent = mission.studyTitle || currentCause.studyTitle || "";
+  document.getElementById("researchDataset").textContent = mission.dataset || currentCause.dataset || "";
+  document.getElementById("researchLicense").textContent = mission.license || currentCause.license || "";
   const sliceLine = document.getElementById("researchSlice");
   if (sliceLine) sliceLine.textContent = status.catalogProgress || "";
 
@@ -412,6 +413,9 @@ function render(status) {
   if (status.recoveryNotice && status.recoveryNotice.message) {
     notices.push(status.recoveryNotice.message);
   }
+  if (status.downloadRetry && status.downloadRetry.active && status.downloadRetry.message) {
+    notices.push(status.downloadRetry.message);
+  }
   if (notices.length) {
     banner.textContent = notices.join(" ");
     banner.classList.remove("hidden");
@@ -441,6 +445,8 @@ function render(status) {
       activeEmpty.textContent = lane.selected.reason;
     } else if (status.verificationStatus && String(status.verificationStatus).includes("waiting for a second")) {
       activeEmpty.textContent = status.verificationStatus;
+    } else if (status.downloadRetry && status.downloadRetry.active && status.downloadRetry.message) {
+      activeEmpty.textContent = status.downloadRetry.message;
     } else if (status.coordinatorUrl && status.coordinatorStatus) {
       activeEmpty.textContent = status.coordinatorStatus;
     } else if (status.catalogComplete && status.catalogComplete[status.researchCause]) {

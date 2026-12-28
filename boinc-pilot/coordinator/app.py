@@ -22,6 +22,7 @@ from coordinator.workloads import (
     fetch_release_manifest,
     install_packed_bundle,
     manifest_dict,
+    compute_fingerprints_from_zip,
     pack_universal_loader,
     refresh_from_release_enabled,
     release_bundle_url,
@@ -54,6 +55,10 @@ class CoordinatorApp:
         self._refresh_stop = threading.Event()
         self._refresh_thread: threading.Thread | None = None
         previous_disk_sha = self._previous_disk_sha(data_dir)
+        previous_zip = data_dir / BUNDLE_NAME
+        previous_fingerprints = (
+            compute_fingerprints_from_zip(previous_zip) if previous_zip.is_file() else {}
+        )
         packed = pack_universal_loader(
             data_dir,
             force_release=force_release_bundle,
@@ -70,7 +75,12 @@ class CoordinatorApp:
             lease_ttl_sec=lease_ttl_sec,
             units=[],
         )
+        next_fingerprints = compute_fingerprints_from_zip(self.zip_path)
+        if not previous_fingerprints:
+            previous_fingerprints = dict(next_fingerprints) if previous_disk_sha == self.zip_sha256 else {}
+        self.store.set_fingerprint_context(previous_fingerprints, next_fingerprints)
         self.store.reconcile_bundle(self.zip_sha256, previous_disk_sha)
+        self.store.save_compute_fingerprints(next_fingerprints)
         self.planner = CatalogPlanner(
             data_dir, self.project, self.store, bundle_sha256=self.zip_sha256
         )
@@ -168,8 +178,12 @@ class CoordinatorApp:
                     backup_db.unlink()
                 self.store.backup_sqlite(backup_db)
                 backup_ok = True
+                previous_fingerprints = compute_fingerprints_from_zip(previous_path) if previous_path.is_file() else {}
                 installed = install_packed_bundle(packed, self.data_dir)
+                next_fingerprints = compute_fingerprints_from_zip(installed["bundle_path"])
+                self.store.set_fingerprint_context(previous_fingerprints, next_fingerprints)
                 self.store.adopt_bundle(installed["sha256"])
+                self.store.save_compute_fingerprints(next_fingerprints)
                 self.planner.reload_project(installed["project"], installed["sha256"])
                 self.zip_path = installed["bundle_path"]
                 self.zip_sha256 = installed["sha256"]

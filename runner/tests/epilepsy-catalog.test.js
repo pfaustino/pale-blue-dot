@@ -10,7 +10,9 @@ const {
   sweepConfigs,
   buildSweepSlices,
 } = require("../../boinc-server/lib/remote-catalog");
-const { readEdf, lineLengthJob } = require("../../boinc-server/workloads/epilepsy");
+const { readEdf, lineLengthJob, sliceUrl } = require("../../boinc-server/workloads/epilepsy");
+const catalog = require("../../boinc-server/catalog");
+const { RESEARCH_CAUSES } = require("../../boinc-server/causes");
 const { selectChannels, cpuLineSums } = require("../../boinc-server/lib/line-length");
 
 function pad(text, width) {
@@ -84,6 +86,49 @@ describe("epilepsy remote catalogs and EDF generalization", () => {
       "ds005873/sub-002/eeg/sub-002_eeg.edf",
     ]);
     assert.equal(slices[0].url, "https://s3.amazonaws.com/openneuro.org/ds005873/sub-001/eeg/sub-001_eeg.edf");
+  });
+
+  it("builds SeizeIT2 and later-tier download URLs from the slice instead of CHB-MIT", () => {
+    assert.equal(
+      sliceUrl(
+        {
+          file: "ds005873/sub-005/ses-01/eeg/sub-005_ses-01_task-szMonitoring_run-24_eeg.edf",
+          datasetId: "ds005873",
+          url: "https://s3.amazonaws.com/openneuro.org/ds005873/sub-005/ses-01/eeg/sub-005_ses-01_task-szMonitoring_run-24_eeg.edf",
+        },
+        "sub-005_ses-01_task-szMonitoring_run-24_eeg.edf",
+        "ds005873"
+      ),
+      "https://s3.amazonaws.com/openneuro.org/ds005873/sub-005/ses-01/eeg/sub-005_ses-01_task-szMonitoring_run-24_eeg.edf"
+    );
+    assert.equal(
+      sliceUrl(
+        {
+          file: "ds005873/sub-005/ses-01/eeg/sub-005_ses-01_task-szMonitoring_run-24_eeg.edf",
+          datasetId: "ds005873",
+        },
+        "sub-005_ses-01_task-szMonitoring_run-24_eeg.edf",
+        "ds005873"
+      ),
+      "https://s3.amazonaws.com/openneuro.org/ds005873/sub-005/ses-01/eeg/sub-005_ses-01_task-szMonitoring_run-24_eeg.edf"
+    );
+    assert.equal(
+      sliceUrl({ file: "PN00/PN00-1.edf", datasetId: "siena" }, "PN00-1.edf", "PN00"),
+      "https://physionet.org/files/siena-scalp-eeg/1.0.0/PN00/PN00-1.edf"
+    );
+    assert.throws(() => sliceUrl({ file: "sub-01_ieeg.edf", datasetId: "nm000454" }, "sub-01_ieeg.edf", "nm000454"));
+  });
+
+  it("publishes per-tier mission metadata for the active mission card", () => {
+    const epilepsy = RESEARCH_CAUSES.find((cause) => cause.id === "epilepsy");
+    const tier3 = catalog.tierMission("epilepsy", 3, epilepsy);
+    assert.equal(tier3.dataset, "OpenNeuro ds005873");
+    assert.equal(tier3.license, "CC0");
+    assert.match(tier3.studyTitle, /SeizeIT2/);
+    const tier1 = catalog.tierMission("epilepsy", 1, epilepsy);
+    assert.equal(tier1.dataset, "PhysioNet CHB-MIT");
+    const packed = require("../../boinc-server/pack");
+    assert.equal(typeof packed.pack, "function");
   });
 
   it("filters NEMAR manifests and builds a 32-config parameter sweep", () => {

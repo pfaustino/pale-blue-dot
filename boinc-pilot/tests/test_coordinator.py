@@ -843,10 +843,57 @@ class BundleRefreshTests(unittest.TestCase):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0]["work_unit_id"], old_record["work_unit_id"])
         self.assertEqual(records[0]["result_sha256"], DUMMY_A)
+        self.app.planner.seed_startup()
         status, stats = self.client.request("GET", "/api/boinc/stats")
         self.assertEqual(stats["historical_verified_work_units"], 1)
-        self.assertEqual(stats["verified_work_units"], 0)
+        self.assertEqual(stats["verified_work_units"], 1)
+        alz = next(row for row in stats["causes"] if row["cause_id"] == "alzheimers")
+        self.assertGreaterEqual(alz["verified"], 1)
         self.assertEqual(stats["recent_verified"][0]["work_unit_id"], old_record["work_unit_id"])
+        status, lease_after = self.lease("dev-a", "alzheimers")
+        self.assertEqual(status, 200, lease_after)
+        self.assertNotEqual(lease_after["work_unit_id"], old_record["work_unit_id"])
+
+    def test_changed_computation_does_not_carry_verified_results(self) -> None:
+        self.register("dev-a", "contrib-a", "alzheimers")
+        self.register("dev-b", "contrib-b", "alzheimers")
+        _, lease_a = self.lease("dev-a", "alzheimers")
+        _, lease_b = self.lease("dev-b", "alzheimers")
+        for lease, contributor in ((lease_a, "contrib-a"), (lease_b, "contrib-b")):
+            self.submit(lease, DUMMY_A, contributor)
+        verified_slice = lease_a["payload"]["slice"]["id"]
+        zip_path, manifest_path, digest = _rewrite_bundle(
+            self.app.zip_path, self.release_dir, "history-slice"
+        )
+        with zipfile.ZipFile(zip_path) as archive:
+            files = {name: archive.read(name) for name in archive.namelist()}
+        project = json.loads(files["project.json"].decode("utf-8"))
+        fingerprints = dict(project.get("computeFingerprints") or {})
+        fingerprints["alzheimers"] = "ff" * 32
+        project["computeFingerprints"] = fingerprints
+        files["project.json"] = json.dumps(project).encode("utf-8")
+        with zipfile.ZipFile(zip_path, "w") as archive:
+            for name, data in files.items():
+                archive.writestr(name, data)
+        digest = sha256_file(zip_path)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["sha256"] = digest
+        manifest["workload_sha256"] = digest
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        with self.release_state.lock:
+            self.release_state.fail = False
+            self.release_state.bundle = zip_path.read_bytes()
+            self.release_state.manifest = manifest_path.read_bytes()
+        result = self.app.refresh_bundle()
+        self.assertTrue(result["changed"], result)
+        self.app.planner.seed_startup()
+        status, stats = self.client.request("GET", "/api/boinc/stats")
+        self.assertEqual(status, 200, stats)
+        alz = next(row for row in stats["causes"] if row["cause_id"] == "alzheimers")
+        self.assertEqual(alz["verified"], 0)
+        status, lease_after = self.lease("dev-a", "alzheimers")
+        self.assertEqual(status, 200, lease_after)
+        self.assertEqual(lease_after["payload"]["slice"]["id"], verified_slice)
 
 
 class ReviewFixTests(unittest.TestCase):
