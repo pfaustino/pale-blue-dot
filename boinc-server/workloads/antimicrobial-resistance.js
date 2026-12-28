@@ -178,16 +178,25 @@ function finishWebgpuJob(prepared, out) {
 
 async function loadAmr(unit, dataDir, offline) {
   const ctx = { dataDir, offline, progress() {} };
-  ctx.progress("Downloading real dataset from ChEMBL CO-ADD CHEMBL4296188", 10);
+  const assayId = (unit.slice && unit.slice.assayChemblId) || "CHEMBL4296188";
+  ctx.progress("Downloading real dataset from ChEMBL CO-ADD " + assayId, 10);
   const sliceStart = unit.slice && unit.slice.start != null ? unit.slice.start : 0;
   const sliceEnd = unit.slice && unit.slice.end != null ? unit.slice.end : sliceStart + (ctx.offline ? 5 : 1000);
-  const pages = ctx.offline ? [0] : [Math.floor(sliceStart / 1000) * 1000];
   const rows = [];
   const inputs = [];
-  for (const offset of pages) {
-    const fileName = "coadd-" + offset + ".json";
+  let offset = ctx.offline
+    ? 0
+    : unit.slice && unit.slice.activityStart != null
+      ? Number(unit.slice.activityStart)
+      : unit.slice && unit.slice.tier >= 3
+        ? 0
+        : Math.floor(sliceStart / 1000) * 1000;
+  while (true) {
+    const fileName = assayId.toLowerCase() + "-" + offset + ".json";
     const url =
-      "https://www.ebi.ac.uk/chembl/api/data/activity.json?assay_chembl_id=CHEMBL4296188&limit=1000&offset=" +
+      "https://www.ebi.ac.uk/chembl/api/data/activity.json?assay_chembl_id=" +
+      assayId +
+      "&limit=1000&offset=" +
       offset;
     const got = await getDataset({
       dataDir: ctx.dataDir,
@@ -202,18 +211,24 @@ async function loadAmr(unit, dataDir, offline) {
     });
     inputs.push({ file: fileName, url: got.url, sha256: got.sha256, license: "CC BY-SA 3.0" });
     const json = JSON.parse(fs.readFileSync(got.path, "utf8"));
-    for (const a of json.activities || []) rows.push(a);
-    if (ctx.offline) break;
+    const page = json.activities || [];
+    for (const a of page) rows.push(a);
+    if (ctx.offline || unit.slice && unit.slice.activityStart != null || !(unit.slice && unit.slice.tier >= 3) || !page.length) break;
+    offset += 1000;
+    if (offset > 50000) break;
   }
   const byMol = new Map();
   for (const a of rows) {
-    if (a.standard_type && !/inhibition/i.test(a.standard_type) && a.standard_type !== "Inhibition") {
-      if (a.standard_type !== "% Inhibition" && a.standard_type !== "Inhibition") continue;
-    }
     const id = a.molecule_chembl_id;
     const smiles = a.canonical_smiles;
-    const val = Number(a.standard_value);
+    let val = Number(a.standard_value);
     if (!id || !smiles || !Number.isFinite(val)) continue;
+    if (/^mic$/i.test(a.standard_type || "")) {
+      const ug = /nm/i.test(a.standard_units || "") ? val / 1000 : val;
+      val = ug <= 32 ? 100 : 0;
+    } else if (a.standard_type && !/inhibition/i.test(a.standard_type)) {
+      continue;
+    }
     if (!byMol.has(id)) byMol.set(id, { id, smiles, vals: [] });
     byMol.get(id).vals.push(val);
   }
@@ -268,7 +283,7 @@ async function loadAmr(unit, dataDir, offline) {
     inputs,
     dataset: {
       source: "ChEMBL_37",
-      assay: "CHEMBL4296188",
+      assay: assayId,
       activeThresholdPct: 20,
       note: "Active threshold ≥ 20% inhibition",
     },
@@ -281,7 +296,7 @@ async function loadAmr(unit, dataDir, offline) {
     slice: unit.slice ? unit.slice.progress : null,
     batch: { start: sliceStart, end: sliceEnd, molecules: batch.length },
     summary: "EF1% " + ef1.toFixed(1) + "x · batch " + sliceStart + "–" + sliceEnd,
-    inputLabel: (unit.slice && unit.slice.progress ? unit.slice.progress + " · " : "") + "ChEMBL CHEMBL4296188",
+    inputLabel: (unit.slice && unit.slice.progress ? unit.slice.progress + " · " : "") + "ChEMBL " + assayId,
   };
 }
 

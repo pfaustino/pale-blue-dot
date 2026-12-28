@@ -20,6 +20,22 @@ function parseGait(text) {
   return rows;
 }
 
+function parseStrideSeries(text) {
+  const strides = [];
+  for (const line of String(text || "").split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const p = line.trim().split(/\s+/).map(Number).filter((n) => Number.isFinite(n));
+    if (!p.length) continue;
+    if (p.length === 1 && p[0] >= 0.5 && p[0] <= 2.5) strides.push(p[0]);
+    else if (p.length === 2 && p[1] >= 0.5 && p[1] <= 2.5) strides.push(p[1]);
+    else if (p.length >= 3) {
+      if (p[1] >= 0.5 && p[1] <= 2.5) strides.push(p[1]);
+      if (p[2] >= 0.5 && p[2] <= 2.5) strides.push(p[2]);
+    }
+  }
+  return strides;
+}
+
 function strideIntervals(rows, key) {
   if (rows.length < 50) return [];
   const start = rows.findIndex((r) => r.t >= 10);
@@ -245,23 +261,26 @@ async function loadParkinsons(unit, dataDir, offline) {
     onProgress: (msg) => ctx.progress(msg, 15),
   });
   const gaitName = (unit.slice && unit.slice.file) || "GaCo01_01.txt";
-  ctx.progress("Downloading real dataset from PhysioNet gaitpdb " + gaitName, 30);
+  const gaitUrl =
+    (unit.slice && unit.slice.url) ||
+    "https://physionet.org/files/gaitpdb/1.0.0/" + gaitName;
+  const gaitSource = (unit.slice && unit.slice.source) || "PhysioNet gaitpdb";
+  ctx.progress("Downloading real dataset from " + gaitSource + " " + gaitName, 30);
   const gait = await getDataset({
     dataDir: ctx.dataDir,
     causeId: "parkinsons",
-    fileName: gaitName,
-    url: "https://physionet.org/files/gaitpdb/1.0.0/" + gaitName,
+    fileName: gaitName.replace(/[\\/]/g, "_"),
+    url: gaitUrl,
     expectedSha256: gaitName === "GaCo01_01.txt" ? "81bcedc0f72c1c6804d7830627431a6c1b76e9ddb42de0cf1ae2f418848c13a4" : null,
     license: "ODC-BY 1.0",
-    source: "PhysioNet gaitpdb",
+    source: gaitSource,
     offline: ctx.offline,
-    fixturePath: fixture(require("fs").existsSync(fixture(gaitName)) ? gaitName : "GaCo01_01.txt"),
+    fixturePath: fixture(require("fs").existsSync(fixture(gaitName)) ? gaitName : require("fs").existsSync(fixture(path.basename(gaitName))) ? path.basename(gaitName) : "GaCo01_01.txt"),
     onProgress: (msg) => ctx.progress(msg, 40),
   });
-  const rows = parseGait(fs.readFileSync(gait.path, "utf8"));
-  const left = strideIntervals(rows, "left");
-  const right = strideIntervals(rows, "right");
-  const strides = left.concat(right);
+  const gaitText = fs.readFileSync(gait.path, "utf8");
+  const rows = parseGait(gaitText);
+  const strides = rows.length ? strideIntervals(rows, "left").concat(strideIntervals(rows, "right")) : parseStrideSeries(gaitText);
   const cv = strideCv(strides);
   const alpha = dfaAlpha(strides);
   const voiceRows = parseVoice(fs.readFileSync(voice.path, "utf8"));
@@ -293,4 +312,4 @@ async function loadParkinsons(unit, dataDir, offline) {
   };
 }
 
-module.exports = { run, parseGait, strideCv, parseVoice, voiceLoso, auc, prepareWebgpuJob, finishWebgpuJob };
+module.exports = { run, parseGait, parseStrideSeries, strideCv, parseVoice, voiceLoso, auc, prepareWebgpuJob, finishWebgpuJob };

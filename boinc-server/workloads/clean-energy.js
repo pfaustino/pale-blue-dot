@@ -7,6 +7,7 @@ const { milli, finalize, fixturePath } = require("./common");
 
 const ZIP_URL = "https://ndownloader.figshare.com/files/38521619";
 const ZIP_SHA = "d4c64660e9e1fa45c82bd8868a96ec10162195eed69636445972c05550d8d0d6";
+const ZIP_URL_2025 = "https://ndownloader.figshare.com/files/64391379";
 
 function fixture(name) {
   return fixturePath("clean-energy", name);
@@ -18,10 +19,10 @@ function num(v) {
   return Number.isFinite(n) ? n : null;
 }
 
-function loadMaterials(filePath, isZip) {
+function loadMaterials(filePath, isZip, zipEntry) {
   let text;
   if (isZip) {
-    text = extractZipEntry(filePath, "jdft_3d-12-12-2022.json").toString("utf8");
+    text = extractZipEntry(filePath, zipEntry || "jdft_3d-12-12-2022.json").toString("utf8");
   } else {
     text = fs.readFileSync(filePath, "utf8");
   }
@@ -148,12 +149,15 @@ function inputFlags(mat) {
 async function loadClean(unit, dataDir, offline) {
   const ctx = { dataDir, offline, progress() {}, paused() { return false; }, async waitWhilePaused() {} };
   ctx.progress("Downloading real dataset from NIST JARVIS-DFT", 10);
+  const snapshot = (unit.slice && unit.slice.snapshot) || "jdft_3d-12-12-2022";
+  const zipUrl = (unit.slice && unit.slice.url) || (snapshot.indexOf("2025") >= 0 ? ZIP_URL_2025 : ZIP_URL);
+  const zipEntry = (unit.slice && unit.slice.zipEntry) || snapshot + ".json";
   const zip = await getDataset({
     dataDir: ctx.dataDir,
     causeId: "clean-energy",
-    fileName: ctx.offline ? "jarvis-sample.json" : "jdft_3d-12-12-2022.json.zip",
-    url: ZIP_URL,
-    expectedSha256: ctx.offline ? null : ZIP_SHA,
+    fileName: ctx.offline ? "jarvis-sample.json" : snapshot + ".json.zip",
+    url: zipUrl,
+    expectedSha256: ctx.offline || snapshot.indexOf("2025") >= 0 ? null : ZIP_SHA,
     license: "NIST / US Government work, public domain",
     source: "NIST JARVIS-DFT",
     offline: ctx.offline,
@@ -161,7 +165,7 @@ async function loadClean(unit, dataDir, offline) {
     onProgress: (msg) => ctx.progress(msg, 20),
   });
   ctx.progress("Screening JARVIS materials for stability, gap, and SLME", 45);
-  const materials = loadMaterials(zip.path, !ctx.offline && zip.path.endsWith(".zip"));
+  const materials = loadMaterials(zip.path, !ctx.offline && zip.path.endsWith(".zip"), zipEntry);
   materials.sort((a, b) => String(a.jid).localeCompare(String(b.jid)));
   const start = unit.slice && unit.slice.start != null ? unit.slice.start : 0;
   const end = unit.slice && unit.slice.end != null ? unit.slice.end : start + (ctx.offline ? 4 : 2000);
@@ -207,7 +211,7 @@ async function loadClean(unit, dataDir, offline) {
     inputs: [{ file: path.basename(zip.path), url: zip.url, sha256: zip.sha256 }],
     dataset: {
       name: "JARVIS-DFT 3D",
-      snapshot: "jdft_3d-12-12-2022",
+      snapshot: (unit.slice && unit.slice.snapshot) || "jdft_3d-12-12-2022",
       zipSha256: zip.sha256,
       license: "NIST / US Government work, public domain",
       note: "atoms.coords are Cartesian when atoms.cartesian is true",

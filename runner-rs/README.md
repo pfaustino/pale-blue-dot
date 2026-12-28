@@ -6,6 +6,14 @@ and `.wgsl` shaders stay on the BOINC server / release side and are fetched and
 SHA-256-verified at runtime into the local data cache. Nothing scientific is
 compiled into this binary.
 
+New catalog tiers are added in `boinc-server/catalog.js` and packed into
+`project.json` by `boinc-server/pack.js`. Pilot tiers can ship slice lists in
+the workload bundle. Larger tiers publish a `records` spec (PhysioNet,
+OpenNeuro, ChEMBL, NOAA NDBC, JARVIS) and the coordinator or runner downloads
+those listings at runtime. Publishing a new `pilot-latest` bundle is enough;
+the Windows installer does not need a rebuild and must not contain datasets,
+workloads, or shaders.
+
 ## Build
 
 ```bash

@@ -1,0 +1,6 @@
+<?xml version="1.0"?>
+<ListBucketResult>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>ds004504/derivatives/sub-001/eeg/sub-001_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/sub-001/eeg/sub-001_task-eyesclosed_eeg.set</Key></Contents>
+</ListBucketResult>

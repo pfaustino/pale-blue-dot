@@ -14,9 +14,13 @@ function fixture(name) {
   return fixturePath("lung-cancer", name);
 }
 
-function parsePdb(text) {
+const SKIP_HETATM = new Set(["HOH", "WAT", "SO4", "PO4", "GOL", "EDO", "NA", "CL", "MG", "ZN", "CA", "K"]);
+
+function parsePdb(text, ligandResidue) {
   const protein = [];
   const ligand = [];
+  const wanted = ligandResidue ? String(ligandResidue).trim() : "";
+  const fallback = [];
   for (const line of text.split(/\r?\n/)) {
     if (line.startsWith("ATOM")) {
       const alt = line[16];
@@ -29,16 +33,27 @@ function parsePdb(text) {
         y: Number(line.slice(38, 46)),
         z: Number(line.slice(46, 54)),
       });
-    } else if (line.startsWith("HETATM") && line.slice(17, 20).trim() === "AQ4") {
+    } else if (line.startsWith("HETATM")) {
+      const res = line.slice(17, 20).trim();
       const elem = (line.slice(76, 78).trim() || line.slice(12, 14).trim()).toUpperCase();
       if (elem === "H") continue;
-      ligand.push({
+      const atom = {
         elem,
         x: Number(line.slice(30, 38)),
         y: Number(line.slice(38, 46)),
         z: Number(line.slice(46, 54)),
-      });
+        res,
+      };
+      if (wanted && res === wanted) ligand.push(atom);
+      else if (!wanted && res === "AQ4") ligand.push(atom);
+      else if (!SKIP_HETATM.has(res)) fallback.push(atom);
     }
+  }
+  if (!ligand.length && fallback.length) {
+    const counts = {};
+    for (const atom of fallback) counts[atom.res] = (counts[atom.res] || 0) + 1;
+    const best = Object.keys(counts).sort((a, b) => counts[b] - counts[a] || a.localeCompare(b))[0];
+    for (const atom of fallback) if (atom.res === best) ligand.push(atom);
   }
   return { protein, ligand };
 }
@@ -112,31 +127,45 @@ async function run(unit, ctx) {
 
 async function loadLungCase(unit, dataDir, offline) {
   const ctx = { dataDir, offline, progress() {} };
-  ctx.progress("Preparing EGFR receptor PDB 1M17", 5);
+  const slice = unit.slice || {};
+  const pdbId = slice.pdbId || "1M17";
+  const targetChemblId = slice.targetChemblId || "CHEMBL203";
+  const pdbUrl = slice.url && String(slice.url).includes(".pdb") ? slice.url : "https://files.rcsb.org/download/" + pdbId + ".pdb";
+  ctx.progress("Preparing EGFR receptor PDB " + pdbId, 5);
   const pdb = await getDataset({
     dataDir: ctx.dataDir,
     causeId: "lung-cancer",
-    fileName: "1M17.pdb",
-    url: PDB_URL,
-    expectedSha256: PDB_SHA,
+    fileName: pdbId + ".pdb",
+    url: pdbUrl,
+    expectedSha256: pdbId === "1M17" ? PDB_SHA : null,
     license: "CC0 1.0",
     source: "RCSB PDB",
     offline,
-    fixturePath: fixture("1M17.pdb"),
+    fixturePath: fixture(pdbId + ".pdb") && require("fs").existsSync(fixture(pdbId + ".pdb")) ? fixture(pdbId + ".pdb") : fixture("1M17.pdb"),
     onProgress: (msg) => ctx.progress(msg, 10),
   });
+  const activityStart = slice.activityStart != null ? Number(slice.activityStart) : 0;
+  const activityCount = slice.activityCount != null ? Number(slice.activityCount) : 0;
+  const pageLimit = slice.activityStart != null ? Math.max(1, activityCount || 32) : slice.tier >= 3 ? 1000 : 100;
+  const chemblUrl =
+    "https://www.ebi.ac.uk/chembl/api/data/activity.json?target_chembl_id=" +
+    targetChemblId +
+    "&standard_type=IC50&limit=" +
+    pageLimit +
+    "&offset=" +
+    (slice.activityStart != null ? activityStart : 0);
   const chembl = await getDataset({
     dataDir: ctx.dataDir,
     causeId: "lung-cancer",
-    fileName: "chembl-egfr-ic50.json",
-    url: CHEMBL_URL,
+    fileName: targetChemblId === "CHEMBL203" && !(slice.tier >= 3) ? "chembl-egfr-ic50.json" : "chembl-" + targetChemblId + "-ic50.json",
+    url: chemblUrl,
     license: "CC BY-SA 3.0",
     source: "ChEMBL_37",
     offline,
     fixturePath: fixture("chembl-egfr-ic50.json"),
     onProgress: (msg) => ctx.progress(msg, 20),
   });
-  const parsed = parsePdb(fs.readFileSync(pdb.path, "utf8"));
+  const parsed = parsePdb(fs.readFileSync(pdb.path, "utf8"), slice.ligandResidue);
   const crystalC = centroid(parsed.ligand);
   const pocket = parsed.protein.filter((atom) => parsed.ligand.some((lig) => dist(atom, lig) <= 12));
   let activities = JSON.parse(fs.readFileSync(chembl.path, "utf8")).activities || [];
@@ -145,13 +174,20 @@ async function loadLungCase(unit, dataDir, offline) {
     : unit.slice && unit.slice.ligandIndex != null
       ? unit.slice.ligandIndex + 1
       : 1;
-  if (!offline) {
-    for (let offset = 100; activities.length < needed * 4 && offset < 2000; offset += 100) {
+  if (!offline && slice.activityStart == null) {
+    const maxOffset = slice.tier >= 3 ? 40000 : 2000;
+    for (let offset = pageLimit; (slice.tier >= 3 || activities.length < needed * 4) && offset < maxOffset; offset += pageLimit) {
       const page = await getDataset({
         dataDir: ctx.dataDir,
         causeId: "lung-cancer",
-        fileName: "chembl-egfr-ic50-" + offset + ".json",
-        url: "https://www.ebi.ac.uk/chembl/api/data/activity.json?target_chembl_id=CHEMBL203&standard_type=IC50&limit=100&offset=" + offset,
+        fileName: "chembl-" + targetChemblId + "-ic50-" + offset + ".json",
+        url:
+          "https://www.ebi.ac.uk/chembl/api/data/activity.json?target_chembl_id=" +
+          targetChemblId +
+          "&standard_type=IC50&limit=" +
+          pageLimit +
+          "&offset=" +
+          offset,
         license: "CC BY-SA 3.0",
         source: "ChEMBL_37",
         offline: false,
@@ -173,12 +209,16 @@ async function loadLungCase(unit, dataDir, offline) {
     ligands.push(row);
   }
   ligands.sort((a, b) => String(a.molecule_chembl_id).localeCompare(String(b.molecule_chembl_id)));
-  const start = unit.slice && unit.slice.ligandStart != null
-    ? unit.slice.ligandStart
-    : unit.slice && unit.slice.ligandIndex != null
-      ? unit.slice.ligandIndex
-      : Math.max(0, (unit.unitIndex || 1) - 1);
-  const count = unit.slice && unit.slice.ligandCount != null ? unit.slice.ligandCount : 1;
+  const activitySlice = unit.slice && unit.slice.activityStart != null;
+  const start = activitySlice
+    ? 0
+    : unit.slice && unit.slice.ligandStart != null
+      ? unit.slice.ligandStart
+      : unit.slice && unit.slice.ligandIndex != null
+        ? unit.slice.ligandIndex
+        : Math.max(0, (unit.unitIndex || 1) - 1);
+  const count = activitySlice ? ligands.length : unit.slice && unit.slice.ligandCount != null ? unit.slice.ligandCount : 1;
+  if (!ligands.length) throw new Error("lung-cancer catalog slice has no usable ChEMBL ligands");
   if (start >= ligands.length) throw new Error("lung-cancer catalog slice " + start + " is past the available ligands");
   const batch = [];
   for (let index = start; index < Math.min(ligands.length, start + count); index++) {
@@ -309,8 +349,8 @@ function finishWebgpuJob(prepared, scores) {
     };
   });
   const inputs = [
-    { file: "1M17.pdb", url: prepared.pdb.url, sha256: prepared.pdb.sha256, license: "CC0 1.0" },
-    { file: "chembl-egfr-ic50.json", url: prepared.chembl.url, sha256: prepared.chembl.sha256, license: "CC BY-SA 3.0" },
+    { file: path.basename(prepared.pdb.path), url: prepared.pdb.url, sha256: prepared.pdb.sha256, license: "CC0 1.0" },
+    { file: path.basename(prepared.chembl.path), url: prepared.chembl.url, sha256: prepared.chembl.sha256, license: "CC BY-SA 3.0" },
   ];
   const seen = new Set();
   for (const ligand of ligands) {
@@ -325,8 +365,8 @@ function finishWebgpuJob(prepared, scores) {
     researchCause: "lung-cancer",
     scoring: "AutoDock4-like vdW + hbond + desolvation, rigid, weights x1000 integer",
     target: {
-      pdb: "1M17",
-      ligand: "AQ4",
+      pdb: (prepared.unit.slice && prepared.unit.slice.pdbId) || "1M17",
+      ligand: (prepared.unit.slice && prepared.unit.slice.ligandResidue) || "AQ4",
       pocketAtoms: prepared.pocket.length,
       receptorSha256: prepared.pdb.sha256,
     },

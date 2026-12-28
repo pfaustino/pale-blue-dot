@@ -448,7 +448,11 @@ class Coordinator {
   async loadRemoteSlices(causeId, tier, records) {
     const lib = this.catalogLib();
     if (!lib) throw new Error("remote catalog loader is missing from the BOINC workload bundle");
-    return lib.loadRemoteCatalog(records, (url) => this.fetchCatalogText(url), { tier });
+    const { fetchBuffer } = require("./datasets");
+    return lib.loadRemoteCatalog(records, (url) => this.fetchCatalogText(url), {
+      tier,
+      fetchBuffer: (url) => fetchBuffer(url),
+    });
   }
 
   async expandCause(causeId) {

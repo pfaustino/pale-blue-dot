@@ -680,17 +680,54 @@ function epilepsyRecords(tier) {
   return null;
 }
 
+const CAUSE_TIER_LABELS = {
+  "lung-cancer": {
+    1: "Tier 1 · First ChEMBL EGFR ligands",
+    2: "Tier 2 · Deeper ChEMBL_37 EGFR compounds",
+    3: "Tier 3 · Full ChEMBL CHEMBL203 IC50 ligands vs PDB 1M17",
+    4: "Tier 4 · Related EGFR-family ChEMBL targets",
+    5: "Tier 5 · Additional RCSB EGFR structures",
+  },
+  parkinsons: {
+    1: "Tier 1 · Primary gait recordings",
+    2: "Tier 2 · Remaining gaitpdb recordings",
+    3: "Tier 3 · PhysioNet gaitndd stride series",
+    4: "Tier 4 · PhysioNet umwdb walking strides",
+    5: "Tier 5 · PhysioNet gaitdb stride intervals",
+  },
+  alzheimers: {
+    1: "Tier 1 · Preprocessed ds004504 derivatives",
+    2: "Tier 2 · Raw OpenNeuro ds004504 EEG",
+    3: "Tier 3 · Windowed ds004504 derivative EEG",
+    4: "Tier 4 · Windowed ds004504 raw EEG",
+  },
+  "climate-oceans": {
+    1: "Tier 1 · Long-running NOAA buoys",
+    2: "Tier 2 · Additional NOAA NDBC buoys",
+    3: "Tier 3 · Full NOAA NDBC 2023 stdmet archive",
+  },
+  "antimicrobial-resistance": {
+    1: "Tier 1 · CO-ADD similarity screen",
+    2: "Tier 2 · Radius-3 CO-ADD similarity screen",
+    3: "Tier 3 · CO-ADD CHEMBL4296187 inhibition screen",
+    4: "Tier 4 · CO-ADD CHEMBL4296802 MIC screen",
+    5: "Tier 5 · Remaining CO-ADD antimicrobial assays",
+  },
+  "clean-energy": {
+    1: "Tier 1 · JARVIS-DFT materials screen",
+    2: "Tier 2 · JARVIS photovoltaic ranking pass",
+    3: "Tier 3 · JARVIS-DFT 2025 materials screen",
+    4: "Tier 4 · JARVIS-DFT 2025 photovoltaic ranking pass",
+  },
+};
+
 function tierLabel(causeId, tier) {
   const n = Number(tier) || 1;
   if (causeId === "epilepsy") {
     return EPILEPSY_TIER_LABELS[n] || "Tier " + n;
   }
-  if (causeId === "lung-cancer") return n >= 2 ? "Tier 2 · Deeper ChEMBL_37 EGFR compounds" : "Tier 1 · First ChEMBL EGFR ligands";
-  if (causeId === "parkinsons") return n >= 2 ? "Tier 2 · Remaining gaitpdb recordings" : "Tier 1 · Primary gait recordings";
-  if (causeId === "alzheimers") return n >= 2 ? "Tier 2 · Raw OpenNeuro ds004504 EEG" : "Tier 1 · Preprocessed ds004504 derivatives";
-  if (causeId === "climate-oceans") return n >= 2 ? "Tier 2 · Additional NOAA NDBC buoys" : "Tier 1 · Long-running NOAA buoys";
-  if (causeId === "antimicrobial-resistance") return n >= 2 ? "Tier 2 · Radius-3 CO-ADD similarity screen" : "Tier 1 · CO-ADD similarity screen";
-  if (causeId === "clean-energy") return n >= 2 ? "Tier 2 · JARVIS photovoltaic ranking pass" : "Tier 1 · JARVIS-DFT materials screen";
+  const labels = CAUSE_TIER_LABELS[causeId];
+  if (labels && labels[n]) return labels[n];
   return "Tier " + n;
 }
 
@@ -800,74 +837,422 @@ function expansionSlices(causeId, tier, recordsText) {
     if (off) return offline[n] || [];
     return [];
   }
-  if (causeId === "parkinsons") {
-    const files = off ? ["GaCo01_01.txt", "GaPt03_01.txt", "GaCo02_01.txt", "GaPt04_01.txt", "GaCo02_02.txt", "GaCo03_02.txt"] : GAIT_FILES;
-    return files.map((file, index) => slice(index, files.length, file, file, { file, tier: 2 }));
-  }
-  if (causeId === "alzheimers") {
-    const subjects = off ? ["sub-001", "sub-002", "sub-003", "sub-004"] : AD_SUBJECTS;
-    return subjects.map((id, index) =>
-      slice(index, subjects.length, "raw/" + id, id + " raw", {
-        subject: id,
-        subset: "raw",
-        tier: 2,
-        datasetId: "ds004504",
-        source: "OpenNeuro ds004504 raw",
-        license: "CC0",
-      })
-    );
-  }
-  if (causeId === "climate-oceans") {
-    const stations = off
-      ? ["46042", "46025", "44025", "41010", "46026", "46011"]
-      : BUOYS.concat(["46012", "46013", "46014", "46015", "46022", "46023", "46027", "46028", "46029", "46047", "46050", "46053", "46054", "46059", "46069", "46086"]);
-    return stations.map((station, index) => slice(index, stations.length, station, "NOAA buoy " + station, { station, tier: 2 }));
-  }
-  if (causeId === "lung-cancer") {
-    const ligandTotal = off ? 10 : 500;
-    const batch = off ? 4 : 32;
-    const total = Math.ceil(ligandTotal / batch);
-    return Array.from({ length: total }, (_, index) => {
-      const ligandStart = index * batch;
-      const ligandCount = Math.min(batch, ligandTotal - ligandStart);
-      return slice(index, total, "ligands-" + ligandStart, "EGFR ligands " + (ligandStart + 1) + "–" + (ligandStart + ligandCount), {
-        ligandIndex: ligandStart,
-        ligandStart,
-        ligandCount,
-        tier: 2,
+  if (n === 2) {
+    if (causeId === "parkinsons") {
+      const files = off ? ["GaCo01_01.txt", "GaPt03_01.txt", "GaCo02_01.txt", "GaPt04_01.txt", "GaCo02_02.txt", "GaCo03_02.txt"] : GAIT_FILES;
+      return files.map((file, index) => slice(index, files.length, file, file, { file, tier: 2 }));
+    }
+    if (causeId === "alzheimers") {
+      const subjects = off ? ["sub-001", "sub-002", "sub-003", "sub-004"] : AD_SUBJECTS;
+      return subjects.map((id, index) =>
+        slice(index, subjects.length, "raw/" + id, id + " raw", {
+          subject: id,
+          subset: "raw",
+          tier: 2,
+          datasetId: "ds004504",
+          source: "OpenNeuro ds004504 raw",
+          license: "CC0",
+        })
+      );
+    }
+    if (causeId === "climate-oceans") {
+      const stations = off
+        ? ["46042", "46025", "44025", "41010", "46026", "46011"]
+        : BUOYS.concat(["46012", "46013", "46014", "46015", "46022", "46023", "46027", "46028", "46029", "46047", "46050", "46053", "46054", "46059", "46069", "46086"]);
+      return stations.map((station, index) => slice(index, stations.length, station, "NOAA buoy " + station, { station, tier: 2 }));
+    }
+    if (causeId === "lung-cancer") {
+      const ligandTotal = off ? 10 : 500;
+      const batch = off ? 4 : 32;
+      const total = Math.ceil(ligandTotal / batch);
+      return Array.from({ length: total }, (_, index) => {
+        const ligandStart = index * batch;
+        const ligandCount = Math.min(batch, ligandTotal - ligandStart);
+        return slice(index, total, "ligands-" + ligandStart, "EGFR ligands " + (ligandStart + 1) + "–" + (ligandStart + ligandCount), {
+          ligandIndex: ligandStart,
+          ligandStart,
+          ligandCount,
+          tier: 2,
+        });
       });
-    });
+    }
+    if (causeId === "antimicrobial-resistance") {
+      const size = off ? 5 : 1000;
+      const totalMols = off ? 20 : 21505;
+      const total = Math.ceil(totalMols / size);
+      return Array.from({ length: total }, (_, index) => {
+        const start = index * size;
+        const end = Math.min(totalMols, start + size);
+        return slice(index, total, "r3-mols-" + start + "-" + end, "radius-3 molecules " + start + "–" + end, { start, end, size, radius: 3, tier: 2 });
+      });
+    }
+    if (causeId === "clean-energy") {
+      const size = off ? 4 : 2000;
+      const totalMats = off ? 12 : 75993;
+      const total = Math.ceil(totalMats / size);
+      return Array.from({ length: total }, (_, index) => {
+        const start = index * size;
+        const end = Math.min(totalMats, start + size);
+        return slice(index, total, "pv-" + start + "-" + end, "PV pass batch #" + (index + 1), { start, end, size, pass: "pv", tier: 2 });
+      });
+    }
   }
-  if (causeId === "antimicrobial-resistance") {
-    const size = off ? 5 : 1000;
-    const totalMols = off ? 20 : 21505;
-    const total = Math.ceil(totalMols / size);
-    return Array.from({ length: total }, (_, index) => {
-      const start = index * size;
-      const end = Math.min(totalMols, start + size);
-      return slice(index, total, "r3-mols-" + start + "-" + end, "radius-3 molecules " + start + "–" + end, { start, end, size, radius: 3, tier: 2 });
-    });
+  if (off) return offlineExpansion(causeId, n);
+  return [];
+}
+
+function offlineExpansion(causeId, tier) {
+  if (causeId === "lung-cancer" && tier === 3) {
+    return [
+      slice(0, 1, "1M17-ligands-0", "CHEMBL203 ligands 1–4", {
+        ligandIndex: 0,
+        ligandStart: 0,
+        ligandCount: 4,
+        pdbId: "1M17",
+        ligandResidue: "AQ4",
+        targetChemblId: "CHEMBL203",
+        tier: 3,
+        datasetId: "CHEMBL203",
+        source: "ChEMBL CHEMBL203 · RCSB PDB 1M17",
+        license: "CC BY-SA 3.0 / CC0",
+      }),
+    ];
   }
-  if (causeId === "clean-energy") {
-    const size = off ? 4 : 2000;
-    const totalMats = off ? 12 : 75993;
-    const total = Math.ceil(totalMats / size);
-    return Array.from({ length: total }, (_, index) => {
-      const start = index * size;
-      const end = Math.min(totalMats, start + size);
-      return slice(index, total, "pv-" + start + "-" + end, "PV pass batch #" + (index + 1), { start, end, size, pass: "pv", tier: 2 });
-    });
+  if (causeId === "lung-cancer" && tier === 4) {
+    return [
+      slice(0, 1, "1M17-CHEMBL1824-0", "CHEMBL1824 ligands 1–4", {
+        ligandIndex: 0,
+        ligandStart: 0,
+        ligandCount: 4,
+        pdbId: "1M17",
+        targetChemblId: "CHEMBL1824",
+        tier: 4,
+        datasetId: "CHEMBL1824",
+        source: "ChEMBL CHEMBL1824 · RCSB PDB 1M17",
+        license: "CC BY-SA 3.0 / CC0",
+      }),
+    ];
   }
-  return slicesFor(causeId);
+  if (causeId === "lung-cancer" && tier === 5) {
+    return [
+      slice(0, 1, "3POZ-ligands-0", "PDB 3POZ ligands 1–4", {
+        ligandIndex: 0,
+        ligandStart: 0,
+        ligandCount: 4,
+        pdbId: "3POZ",
+        ligandResidue: "03P",
+        targetChemblId: "CHEMBL203",
+        tier: 5,
+        datasetId: "3POZ",
+        source: "RCSB PDB 3POZ · ChEMBL CHEMBL203",
+        license: "CC0 / CC BY-SA 3.0",
+        url: "https://files.rcsb.org/download/3POZ.pdb",
+      }),
+    ];
+  }
+  if (causeId === "parkinsons" && tier === 3) {
+    return [
+      slice(0, 2, "gaitndd/park1.ts", "park1.ts", {
+        file: "park1.ts",
+        url: "https://physionet.org/files/gaitndd/1.0.0/park1.ts",
+        datasetId: "gaitndd",
+        source: "PhysioNet gaitndd",
+        license: "ODC-BY 1.0",
+        tier: 3,
+      }),
+      slice(1, 2, "gaitndd/control1.ts", "control1.ts", {
+        file: "control1.ts",
+        url: "https://physionet.org/files/gaitndd/1.0.0/control1.ts",
+        datasetId: "gaitndd",
+        source: "PhysioNet gaitndd",
+        license: "ODC-BY 1.0",
+        tier: 3,
+      }),
+    ];
+  }
+  if (causeId === "parkinsons" && tier === 4) {
+    return [
+      slice(0, 1, "umwdb/si01.norm", "si01.norm", {
+        file: "si01.norm",
+        url: "https://physionet.org/files/umwdb/1.0.0/si01.norm",
+        datasetId: "umwdb",
+        source: "PhysioNet umwdb",
+        license: "ODC-BY 1.0",
+        tier: 4,
+      }),
+    ];
+  }
+  if (causeId === "parkinsons" && tier === 5) {
+    return [
+      slice(0, 1, "gaitdb/pd1-si.txt", "pd1-si.txt", {
+        file: "pd1-si.txt",
+        url: "https://physionet.org/files/gaitdb/1.0.0/pd1-si.txt",
+        datasetId: "gaitdb",
+        source: "PhysioNet gaitdb",
+        license: "ODC-BY 1.0",
+        tier: 5,
+      }),
+    ];
+  }
+  if (causeId === "alzheimers" && (tier === 3 || tier === 4)) {
+    const raw = tier === 4;
+    return [
+      slice(0, 1, (raw ? "raw/" : "derivatives/") + "sub-001:w0", "sub-001 · 0s", {
+        subject: "sub-001",
+        subset: raw ? "raw" : "derivatives",
+        windowStart: 0,
+        windowSec: 60,
+        file: "sub-001_task-eyesclosed_eeg.set",
+        datasetId: "ds004504",
+        source: raw ? "OpenNeuro ds004504 raw" : "OpenNeuro ds004504",
+        license: "CC0",
+        tier,
+      }),
+    ];
+  }
+  if (causeId === "climate-oceans" && tier === 3) {
+    return [
+      slice(0, 2, "46042", "NOAA buoy 46042", { station: "46042", year: 2023, tier: 3, source: "NOAA NDBC", license: "US Government work, public domain" }),
+      slice(1, 2, "46026", "NOAA buoy 46026", { station: "46026", year: 2023, tier: 3, source: "NOAA NDBC", license: "US Government work, public domain" }),
+    ];
+  }
+  if (causeId === "antimicrobial-resistance" && tier >= 3) {
+    const assay = tier === 3 ? "CHEMBL4296187" : tier === 4 ? "CHEMBL4296802" : "CHEMBL4296186";
+    return [
+      slice(0, 1, assay + "-mols-0-5", assay + " molecules 0–5", {
+        start: 0,
+        end: 5,
+        size: 5,
+        assayChemblId: assay,
+        radius: 2,
+        tier,
+        datasetId: assay,
+        source: "ChEMBL " + assay,
+        license: "CC BY-SA 3.0",
+      }),
+    ];
+  }
+  if (causeId === "clean-energy" && (tier === 3 || tier === 4)) {
+    return [
+      slice(0, 1, "jarvis2025-0-4", (tier === 4 ? "PV pass " : "") + "JARVIS 2025 batch #1", {
+        start: 0,
+        end: 4,
+        size: 4,
+        pass: tier === 4 ? "pv" : "screen",
+        snapshot: "jdft_3d-9-24-2025",
+        url: "https://ndownloader.figshare.com/files/64391379",
+        zipEntry: "jdft_3d-9-24-2025.json",
+        tier,
+        datasetId: "jarvis-2025",
+        source: "NIST JARVIS-DFT jdft_3d-9-24-2025",
+        license: "NIST / US Government work, public domain",
+      }),
+    ];
+  }
+  return [];
 }
 
 function maxTier(causeId) {
-  return causeId === "epilepsy" ? 8 : 2;
+  if (causeId === "epilepsy") return 8;
+  if (causeId === "lung-cancer" || causeId === "parkinsons" || causeId === "antimicrobial-resistance") return 5;
+  if (causeId === "alzheimers" || causeId === "clean-energy") return 4;
+  if (causeId === "climate-oceans") return 3;
+  return 2;
+}
+
+function causeRecords(causeId, tier) {
+  const n = Number(tier) || 1;
+  if (causeId === "lung-cancer" && n === 3) {
+    return {
+      kind: "chembl-ligand-batches",
+      targetChemblId: "CHEMBL203",
+      standardType: "IC50",
+      batchSize: 32,
+      pdbId: "1M17",
+      ligandResidue: "AQ4",
+      datasetId: "CHEMBL203",
+      license: "CC BY-SA 3.0 / CC0",
+      source: "ChEMBL CHEMBL203 · RCSB PDB 1M17",
+      fixture: "lung-cancer/chembl-egfr-ic50.json",
+    };
+  }
+  if (causeId === "lung-cancer" && n === 4) {
+    return ["CHEMBL1824", "CHEMBL5145", "CHEMBL4247", "CHEMBL1862", "CHEMBL1075104"].map((targetChemblId) => ({
+      kind: "chembl-ligand-batches",
+      targetChemblId,
+      standardType: "IC50",
+      batchSize: 32,
+      pdbId: "1M17",
+      ligandResidue: "AQ4",
+      datasetId: targetChemblId,
+      license: "CC BY-SA 3.0 / CC0",
+      source: "ChEMBL " + targetChemblId + " · RCSB PDB 1M17",
+    }));
+  }
+  if (causeId === "lung-cancer" && n === 5) {
+    return [
+      ["3POZ", "03P"],
+      ["4ZAU", "YY3"],
+      ["5UG9", "8AM"],
+      ["6OIM", "MOV"],
+      ["2ITX", "ANP"],
+    ].map(([pdbId, ligandResidue]) => ({
+      kind: "chembl-ligand-batches",
+      targetChemblId: "CHEMBL203",
+      standardType: "IC50",
+      batchSize: 32,
+      pdbId,
+      ligandResidue,
+      pdbUrl: "https://files.rcsb.org/download/" + pdbId + ".pdb",
+      datasetId: pdbId,
+      license: "CC0 / CC BY-SA 3.0",
+      source: "RCSB PDB " + pdbId + " · ChEMBL CHEMBL203",
+    }));
+  }
+  if (causeId === "parkinsons" && n === 3) {
+    return {
+      kind: "physionet-records",
+      datasetId: "gaitndd",
+      url: "https://physionet.org/files/gaitndd/1.0.0/RECORDS",
+      baseUrl: "https://physionet.org/files/gaitndd/1.0.0",
+      recordSuffix: ".ts",
+      filterSuffix: ".ts",
+      license: "ODC-BY 1.0",
+      source: "PhysioNet gaitndd",
+      fixture: "parkinsons/gaitndd-RECORDS",
+    };
+  }
+  if (causeId === "parkinsons" && n === 4) {
+    const paces = ["fast", "norm", "slow", "metfst", "metnrm", "metslw"];
+    return {
+      kind: "static-slices",
+      datasetId: "umwdb",
+      license: "ODC-BY 1.0",
+      source: "PhysioNet umwdb",
+      slices: ["si01", "si02", "si03", "si04", "si05", "si06", "si07", "si08", "si09", "si10"].flatMap((id) =>
+        paces.map((pace) => ({
+          id: "umwdb/" + id + "." + pace,
+          label: id + "." + pace,
+          file: id + "." + pace,
+          url: "https://physionet.org/files/umwdb/1.0.0/" + id + "." + pace,
+        }))
+      ),
+    };
+  }
+  if (causeId === "parkinsons" && n === 5) {
+    const files = [
+      "o1-76-si.txt",
+      "o2-74-si.txt",
+      "o3-75-si.txt",
+      "o4-77-si.txt",
+      "o5-71-si.txt",
+      "pd1-si.txt",
+      "pd2-si.txt",
+      "pd3-si.txt",
+      "pd4-si.txt",
+      "pd5-si.txt",
+      "y1-23-si.txt",
+      "y2-29-si.txt",
+      "y3-23-si.txt",
+      "y4-21-si.txt",
+      "y5-26-si.txt",
+    ];
+    return {
+      kind: "static-slices",
+      datasetId: "gaitdb",
+      license: "ODC-BY 1.0",
+      source: "PhysioNet gaitdb",
+      slices: files.map((file) => ({
+        id: "gaitdb/" + file,
+        label: file,
+        file,
+        url: "https://physionet.org/files/gaitdb/1.0.0/" + file,
+      })),
+    };
+  }
+  if (causeId === "alzheimers" && (n === 3 || n === 4)) {
+    return {
+      kind: "openneuro-s3",
+      datasetId: "ds004504",
+      prefix: "ds004504/",
+      url: "https://s3.amazonaws.com/openneuro.org/?list-type=2&prefix=ds004504/",
+      baseUrl: "https://s3.amazonaws.com/openneuro.org",
+      filterRegex: "_eeg\\.set$",
+      derivativesOnly: n === 3,
+      windowStarts: [0, 60, 120, 180, 240],
+      windowSec: 60,
+      license: "CC0",
+      source: n === 4 ? "OpenNeuro ds004504 raw" : "OpenNeuro ds004504",
+      fixture: n === 4 ? "alzheimers/s3-ds004504-raw.xml" : "alzheimers/s3-ds004504-derivatives.xml",
+    };
+  }
+  if (causeId === "climate-oceans" && n === 3) {
+    return {
+      kind: "ndbc-stdmet-index",
+      datasetId: "ndbc",
+      url: "https://www.ndbc.noaa.gov/data/historical/stdmet/",
+      baseUrl: "https://www.ndbc.noaa.gov/data/historical/stdmet",
+      year: 2023,
+      license: "US Government work, public domain",
+      source: "NOAA NDBC",
+      fixture: "climate-oceans/stdmet-index.html",
+    };
+  }
+  if (causeId === "antimicrobial-resistance" && n === 3) {
+    return {
+      kind: "chembl-assay-batches",
+      assayChemblId: "CHEMBL4296187",
+      batchSize: 1000,
+      datasetId: "CHEMBL4296187",
+      license: "CC BY-SA 3.0",
+      source: "ChEMBL CHEMBL4296187",
+    };
+  }
+  if (causeId === "antimicrobial-resistance" && n === 4) {
+    return {
+      kind: "chembl-assay-batches",
+      assayChemblId: "CHEMBL4296802",
+      batchSize: 1000,
+      datasetId: "CHEMBL4296802",
+      license: "CC BY-SA 3.0",
+      source: "ChEMBL CHEMBL4296802",
+    };
+  }
+  if (causeId === "antimicrobial-resistance" && n === 5) {
+    return ["CHEMBL4296184", "CHEMBL4296185", "CHEMBL4296186", "CHEMBL4296189", "CHEMBL4296190", "CHEMBL4296192", "CHEMBL4296193", "CHEMBL4296783"].map(
+      (assayChemblId) => ({
+        kind: "chembl-assay-batches",
+        assayChemblId,
+        batchSize: 1000,
+        datasetId: assayChemblId,
+        license: "CC BY-SA 3.0",
+        source: "ChEMBL " + assayChemblId,
+      })
+    );
+  }
+  if (causeId === "clean-energy" && (n === 3 || n === 4)) {
+    return {
+      kind: "json-array-batches",
+      datasetId: "jarvis-2025",
+      url: "https://ndownloader.figshare.com/files/64391379",
+      zipEntry: "jdft_3d-9-24-2025.json",
+      batchSize: 2000,
+      idPrefix: n === 4 ? "pv2025" : "jarvis2025",
+      labelPrefix: n === 4 ? "PV pass JARVIS 2025 batch" : "JARVIS 2025 batch",
+      pass: n === 4 ? "pv" : "screen",
+      snapshot: "jdft_3d-9-24-2025",
+      expectedCount: 93902,
+      license: "NIST / US Government work, public domain",
+      source: "NIST JARVIS-DFT jdft_3d-9-24-2025",
+      fixture: "clean-energy/jarvis-sample.json",
+    };
+  }
+  return null;
 }
 
 function recordsSpec(causeId, tier) {
   if (causeId === "epilepsy") return epilepsyRecords(tier);
-  return null;
+  return causeRecords(causeId, tier);
 }
 
 const EPILEPSY_TIER_MISSIONS = {
@@ -967,9 +1352,23 @@ function tierMission(causeId, tier, cause) {
   if (causeId === "epilepsy") {
     return EPILEPSY_TIER_MISSIONS[n] || EPILEPSY_TIER_MISSIONS[1];
   }
-  if (causeId === "alzheimers" && n >= 2) {
+  if (causeId === "alzheimers" && n === 2) {
     return {
       studyTitle: "Raw OpenNeuro ds004504 resting EEG",
+      dataset: "OpenNeuro ds004504 raw",
+      license: "CC0",
+    };
+  }
+  if (causeId === "alzheimers" && n === 3) {
+    return {
+      studyTitle: "Windowed OpenNeuro ds004504 derivative EEG",
+      dataset: "OpenNeuro ds004504",
+      license: "CC0",
+    };
+  }
+  if (causeId === "alzheimers" && n === 4) {
+    return {
+      studyTitle: "Windowed raw OpenNeuro ds004504 resting EEG",
       dataset: "OpenNeuro ds004504 raw",
       license: "CC0",
     };

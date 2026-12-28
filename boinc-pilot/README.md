@@ -64,6 +64,14 @@ in place and retries on the next interval. Manifest, checksum, and zip
 responses are served from one snapshot so a client never sees a checksum
 that disagrees with the bundle.
 
+Each cause can expose multiple catalog tiers. Tier 1 stays a small packed
+pilot slice. Later tiers may include a `records` block; the coordinator then
+downloads the public listing at runtime (ChEMBL pages, PhysioNet `RECORDS`,
+OpenNeuro S3 keys, NOAA NDBC stdmet indexes, JARVIS JSON) and materializes
+work units from those real records. A catalog refresh follows the existing
+bundle SHA / generation archive path, so adding a tier does not require a
+Windows installer rebuild.
+
 A bundle change starts a new work generation. In-flight leases from the
 previous bundle are invalidated, unverified units are archived, and the
 catalog is rematerialized from the new `project.json`. Quorum compares

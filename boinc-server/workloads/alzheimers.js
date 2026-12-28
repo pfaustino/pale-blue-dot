@@ -264,11 +264,14 @@ async function loadAlzheimers(unit, dataDir, offline) {
   });
   const setName = sub + "_task-eyesclosed_eeg.set";
   const raw = unit.slice && unit.slice.subset === "raw";
+  const setUrl =
+    (unit.slice && unit.slice.url) ||
+    "https://s3.amazonaws.com/openneuro.org/ds004504/" + (raw ? "" : "derivatives/") + sub + "/eeg/" + setName;
   const setFile = await getDataset({
     dataDir: ctx.dataDir,
     causeId: "alzheimers",
     fileName: (raw ? "raw-" : "") + setName,
-    url: "https://s3.amazonaws.com/openneuro.org/ds004504/" + (raw ? "" : "derivatives/") + sub + "/eeg/" + setName,
+    url: setUrl,
     license: "CC0",
     source: "OpenNeuro ds004504 derivatives",
     offline: ctx.offline,
@@ -299,7 +302,12 @@ async function loadAlzheimers(unit, dataDir, offline) {
   for (let c = 0; c < nbchan; c++) {
     const channel = [];
     for (let s = 0; s < pnts; s++) channel.push(data[c + nbchan * s] || 0);
-    const use = channel.slice(0, Math.min(channel.length, offline ? channel.length : srate * 60));
+    const windowed = unit.slice && unit.slice.windowStart != null;
+    const windowStart = Number((unit.slice && unit.slice.windowStart) || 0);
+    const windowSec = Number((unit.slice && unit.slice.windowSec) || 60);
+    const startSample = windowed ? Math.max(0, Math.floor(windowStart * srate)) : 0;
+    const take = offline && !windowed ? channel.length : Math.min(channel.length - startSample, Math.floor(windowSec * srate) || channel.length);
+    const use = channel.slice(startSample, startSample + Math.max(0, take));
     pntsUse = use.length;
     for (const value of use) samples.push(Math.round(value * 1000));
   }
