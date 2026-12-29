@@ -36,6 +36,13 @@ class Store:
         self._lock = threading.Lock()
         self._stats_cache: dict[str, Any] | None = None
         self._stats_cache_at = 0.0
+        self._lease_metrics: dict[str, Any] = {
+            "live_leases": 0,
+            "active_leases_per_device_avg": 0.0,
+            "active_leases_per_device_max": 0,
+            "devices_with_leases": 0,
+            "updated_at": 0.0,
+        }
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=5)
         self._configure_connection()
         self._init_schema()
@@ -57,6 +64,8 @@ class Store:
         with self._lock:
             self._expire_leases(now)
             self._conn.commit()
+            if self._active_lease_row_locked(device_id) is not None:
+                return True
             row = self._find_lease_unit_locked(cause_id, device_id)
         return row is not None
 
@@ -741,10 +750,27 @@ class Store:
                     (now, device_id),
                 )
 
+            # A device may hold only one live lease. A retry or a premature
+            # follow-up request returns the existing lease instead of stacking
+            # another unit (or a second replica of the same unit).
+            existing = self._active_lease_row_locked(device_id)
+            if existing is not None:
+                expires = now + self.lease_ttl_sec
+                self._conn.execute(
+                    "UPDATE replicas SET lease_expires_at = ? WHERE replica_id = ?",
+                    (expires, existing["replica_id"]),
+                )
+                self._conn.commit()
+                self._refresh_lease_metrics_locked(now)
+                return self._format_lease_locked(
+                    existing, device_id, volunteer["contributor_id"], expires
+                )
+
             # Prefer a unit that already has one submitted replica from another device.
             candidate = self._find_lease_candidate_locked(cause_id, device_id)
             if candidate is None:
                 self._conn.commit()
+                self._refresh_lease_metrics_locked(now)
                 raise CoordinatorError(404, f"no work available for cause {cause_id}")
 
             expires = now + self.lease_ttl_sec
@@ -771,19 +797,10 @@ class Store:
                 now,
             )
             self._conn.commit()
-            payload = json.loads(candidate["payload_json"])
-            return {
-                "work_unit_id": candidate["work_unit_id"],
-                "replica_slot": candidate["slot"],
-                "cause_id": candidate["cause_id"],
-                "device_id": device_id,
-                "contributor_id": volunteer["contributor_id"],
-                "lease_expires_at": expires,
-                "lease_ttl_sec": self.lease_ttl_sec,
-                "payload": payload,
-                "bundle_sha256": self.bundle_sha256,
-                "bundle_generation": self.generation,
-            }
+            self._refresh_lease_metrics_locked(now)
+            return self._format_lease_locked(
+                candidate, device_id, volunteer["contributor_id"], expires
+            )
 
     def renew(self, body: dict[str, Any]) -> dict[str, Any]:
         work_unit_id = _require(body, "work_unit_id")
@@ -819,6 +836,7 @@ class Store:
                 now,
             )
             self._conn.commit()
+            self._refresh_lease_metrics_locked(now)
             return {
                 "work_unit_id": work_unit_id,
                 "device_id": device_id,
@@ -933,6 +951,7 @@ class Store:
             )
             outcome = self._evaluate_quorum(work_unit_id, now)
             self._conn.commit()
+            self._refresh_lease_metrics_locked(now)
             return outcome
 
     def _evaluate_quorum(self, work_unit_id: str, now: float) -> dict[str, Any]:
@@ -1125,6 +1144,7 @@ class Store:
                 for line in lines[-10:]:
                     if line.strip():
                         recent.append(json.loads(line))
+            lease_metrics = self._refresh_lease_metrics_locked(now)
         result = {
             "active_volunteers": active,
             "registered_volunteers": volunteers,
@@ -1141,12 +1161,122 @@ class Store:
             "catalog_expanding": self.catalog_expanding,
             "catalog_ready": self.catalog_ready,
             "catalog_error": self.catalog_error,
+            "live_leases": lease_metrics["live_leases"],
+            "active_leases_per_device_avg": lease_metrics["active_leases_per_device_avg"],
+            "active_leases_per_device_max": lease_metrics["active_leases_per_device_max"],
+            "devices_with_leases": lease_metrics["devices_with_leases"],
         }
         cached = dict(result)
         cached["active_window_sec"] = active_window_sec
         self._stats_cache = cached
         self._stats_cache_at = now
         return result
+
+    def lease_metrics_snapshot(self) -> dict[str, Any]:
+        """Return the in-memory lease metrics. Safe to call without the store lock."""
+        snapshot = self._lease_metrics
+        return {
+            "live_leases": int(snapshot.get("live_leases") or 0),
+            "active_leases_per_device_avg": float(snapshot.get("active_leases_per_device_avg") or 0.0),
+            "active_leases_per_device_max": int(snapshot.get("active_leases_per_device_max") or 0),
+            "devices_with_leases": int(snapshot.get("devices_with_leases") or 0),
+            "updated_at": float(snapshot.get("updated_at") or 0.0),
+        }
+
+    def refresh_lease_metrics(self) -> dict[str, Any]:
+        now = time.time()
+        with self._lock:
+            self._expire_leases(now)
+            self._conn.commit()
+            return self._refresh_lease_metrics_locked(now)
+
+    def audit_leases(self, max_per_device: int = 2) -> dict[str, Any]:
+        """Expire stale leases, refresh metrics, and report devices over the cap."""
+        now = time.time()
+        threshold = max(1, int(max_per_device))
+        with self._lock:
+            self._expire_leases(now)
+            self._conn.commit()
+            metrics = self._refresh_lease_metrics_locked(now)
+            rows = self._conn.execute(
+                """
+                SELECT device_id, COUNT(*) AS n
+                FROM replicas
+                WHERE status = 'leased' AND device_id IS NOT NULL AND device_id != ''
+                GROUP BY device_id
+                HAVING COUNT(*) > ?
+                ORDER BY n DESC, device_id ASC
+                """,
+                (threshold,),
+            ).fetchall()
+        offenders = [
+            {"device_id": row["device_id"], "active_leases": int(row["n"])} for row in rows
+        ]
+        return {
+            **metrics,
+            "threshold": threshold,
+            "offenders": offenders,
+        }
+
+    def _refresh_lease_metrics_locked(self, now: float) -> dict[str, Any]:
+        rows = self._conn.execute(
+            """
+            SELECT device_id, COUNT(*) AS n
+            FROM replicas
+            WHERE status = 'leased' AND device_id IS NOT NULL AND device_id != ''
+            GROUP BY device_id
+            """
+        ).fetchall()
+        counts = [int(row["n"]) for row in rows]
+        live = sum(counts)
+        devices = len(counts)
+        metrics = {
+            "live_leases": live,
+            "active_leases_per_device_avg": (live / devices) if devices else 0.0,
+            "active_leases_per_device_max": max(counts) if counts else 0,
+            "devices_with_leases": devices,
+            "updated_at": now,
+        }
+        self._lease_metrics = metrics
+        return dict(metrics)
+
+    def _active_lease_row_locked(self, device_id: str) -> sqlite3.Row | None:
+        return self._conn.execute(
+            """
+            SELECT r.replica_id, r.work_unit_id, r.slot, r.lease_expires_at,
+                   u.payload_json, u.cause_id
+            FROM replicas r
+            JOIN work_units u ON u.work_unit_id = r.work_unit_id
+            WHERE r.device_id = ?
+              AND r.status = 'leased'
+              AND IFNULL(u.archived, 0) = 0
+            ORDER BY r.lease_expires_at DESC, r.replica_id DESC
+            LIMIT 1
+            """,
+            (device_id,),
+        ).fetchone()
+
+    def _format_lease_locked(
+        self,
+        row: sqlite3.Row | dict[str, Any],
+        device_id: str,
+        contributor_id: str,
+        expires: float,
+    ) -> dict[str, Any]:
+        payload_json = row["payload_json"]
+        slot = row["slot"]
+        return {
+            "work_unit_id": row["work_unit_id"],
+            "replica_slot": slot,
+            "cause_id": row["cause_id"],
+            "device_id": device_id,
+            "contributor_id": contributor_id,
+            "lease_expires_at": expires,
+            "lease_ttl_sec": self.lease_ttl_sec,
+            "payload": json.loads(payload_json),
+            "bundle_sha256": self.bundle_sha256,
+            "bundle_generation": self.generation,
+        }
 
     def _find_lease_unit_locked(self, cause_id: str, device_id: str) -> sqlite3.Row | None:
         for statuses in (("leased", "tiebreak"), ("open",)):

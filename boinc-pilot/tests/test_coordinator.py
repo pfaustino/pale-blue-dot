@@ -259,7 +259,16 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(status, 200, first)
         status, second = self.lease("dev-a", "lung-cancer")
         self.assertEqual(status, 200, second)
-        self.assertNotEqual(first["work_unit_id"], second["work_unit_id"])
+        self.assertEqual(first["work_unit_id"], second["work_unit_id"])
+        self.assertEqual(first["replica_slot"], second["replica_slot"])
+        leased = self.app.store._conn.execute(
+            """
+            SELECT COUNT(*) FROM replicas
+            WHERE device_id = 'dev-a' AND work_unit_id = ? AND status = 'leased'
+            """,
+            (first["work_unit_id"],),
+        ).fetchone()[0]
+        self.assertEqual(leased, 1)
 
     def test_mismatch_dispatches_tiebreaker_and_majority_verifies(self) -> None:
         self.register("dev-a", "contrib-a", "alzheimers")
@@ -345,7 +354,10 @@ class CoordinatorTests(unittest.TestCase):
             self.assertEqual(status, 200, payload)
             leased.append(payload["work_unit_id"])
             self.assertLess(len(leased), 50)
+            status, submitted = self.submit(payload, DUMMY_A, "contrib-a")
+            self.assertEqual(status, 200, submitted)
         self.assertGreaterEqual(len(leased), 1)
+        self.assertEqual(len(leased), len(set(leased)))
 
     def test_forwarded_proto_builds_https_manifest_urls(self) -> None:
         req = urllib.request.Request(
@@ -398,6 +410,150 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(after, before + 1)
         self.app.store = Store(Path(self.tmp.name), lease_ttl_sec=1, units=[])
 
+    def test_submit_releases_lease_immediately(self) -> None:
+        self.register("dev-a", "contrib-a", "lung-cancer")
+        status, lease = self.lease("dev-a", "lung-cancer")
+        self.assertEqual(status, 200, lease)
+        status, health = self.client.request("GET", "/health")
+        self.assertEqual(status, 200, health)
+        self.assertEqual(health["live_leases"], 1)
+        status, submitted = self.submit(lease, DUMMY_A, "contrib-a")
+        self.assertEqual(status, 200, submitted)
+        replica = self.app.store._conn.execute(
+            """
+            SELECT status, lease_expires_at FROM replicas
+            WHERE work_unit_id = ? AND device_id = ?
+            """,
+            (lease["work_unit_id"], "dev-a"),
+        ).fetchone()
+        self.assertEqual(replica["status"], "submitted")
+        self.assertIsNone(replica["lease_expires_at"])
+        live = self.app.store._conn.execute(
+            "SELECT COUNT(*) FROM replicas WHERE status = 'leased'"
+        ).fetchone()[0]
+        self.assertEqual(live, 0)
+        status, stats = self.client.request("GET", "/api/boinc/stats")
+        self.assertEqual(status, 200, stats)
+        self.assertEqual(stats["live_leases"], 0)
+        self.assertEqual(stats["active_leases_per_device_max"], 0)
+        status, health = self.client.request("GET", "/health")
+        self.assertEqual(health["live_leases"], 0)
+        status, again = self.lease("dev-a", "lung-cancer")
+        self.assertEqual(status, 200, again)
+        self.assertNotEqual(again["work_unit_id"], lease["work_unit_id"])
+
+    def test_repeat_lease_returns_existing_unit_lease(self) -> None:
+        self.register("dev-a", "contrib-a", "lung-cancer")
+        self.register("dev-b", "contrib-b", "lung-cancer")
+        status, first = self.lease("dev-a", "lung-cancer")
+        self.assertEqual(status, 200, first)
+        status, repeat = self.lease("dev-a", "lung-cancer")
+        self.assertEqual(status, 200, repeat)
+        self.assertEqual(repeat["work_unit_id"], first["work_unit_id"])
+        self.assertEqual(repeat["replica_slot"], first["replica_slot"])
+        self.assertGreaterEqual(repeat["lease_expires_at"], first["lease_expires_at"])
+        status, other = self.lease("dev-b", "lung-cancer")
+        self.assertEqual(status, 200, other)
+        self.assertEqual(other["work_unit_id"], first["work_unit_id"])
+        self.assertNotEqual(other["replica_slot"], first["replica_slot"])
+        rows = self.app.store._conn.execute(
+            """
+            SELECT device_id, slot, status FROM replicas
+            WHERE work_unit_id = ? AND status = 'leased'
+            ORDER BY slot
+            """,
+            (first["work_unit_id"],),
+        ).fetchall()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual({row["device_id"] for row in rows}, {"dev-a", "dev-b"})
+        held = self.app.store._conn.execute(
+            "SELECT COUNT(*) FROM replicas WHERE device_id = 'dev-a' AND status = 'leased'"
+        ).fetchone()[0]
+        self.assertEqual(held, 1)
+
+    def test_lease_metrics_and_audit_threshold_warning(self) -> None:
+        self.register("dev-a", "contrib-a", "epilepsy")
+        self.register("dev-b", "contrib-b", "epilepsy")
+        status, lease_a = self.lease("dev-a", "epilepsy")
+        status_b, lease_b = self.lease("dev-b", "epilepsy")
+        self.assertEqual(status, 200, lease_a)
+        self.assertEqual(status_b, 200, lease_b)
+        status, stats = self.client.request("GET", "/api/boinc/stats")
+        self.assertEqual(status, 200, stats)
+        self.assertEqual(stats["live_leases"], 2)
+        self.assertEqual(stats["devices_with_leases"], 2)
+        self.assertEqual(stats["active_leases_per_device_avg"], 1.0)
+        self.assertEqual(stats["active_leases_per_device_max"], 1)
+        status, health = self.client.request("GET", "/health")
+        self.assertEqual(status, 200, health)
+        self.assertEqual(health["live_leases"], 2)
+        self.assertEqual(health["active_leases_per_device_avg"], 1.0)
+        self.assertEqual(health["active_leases_per_device_max"], 1)
+
+        now = time.time()
+        extra = self.app.store._conn.execute(
+            """
+            SELECT replica_id FROM replicas
+            WHERE status = 'available' AND work_unit_id != ?
+            LIMIT 2
+            """,
+            (lease_a["work_unit_id"],),
+        ).fetchall()
+        self.assertEqual(len(extra), 2)
+        for row in extra:
+            self.app.store._conn.execute(
+                """
+                UPDATE replicas
+                SET status = 'leased', device_id = 'dev-a', contributor_id = 'contrib-a',
+                    lease_expires_at = ?
+                WHERE replica_id = ?
+                """,
+                (now + 120, row["replica_id"]),
+            )
+        self.app.store._conn.commit()
+        self.app.lease_audit_max_per_device = 2
+        with self.assertLogs("pbd.coordinator", level="INFO") as captured:
+            report = self.app.run_lease_audit()
+        self.assertEqual(report["active_leases_per_device_max"], 3)
+        self.assertEqual(report["live_leases"], 4)
+        self.assertEqual(report["offenders"][0]["device_id"], "dev-a")
+        self.assertEqual(report["offenders"][0]["active_leases"], 3)
+        joined = "\n".join(captured.output)
+        self.assertIn("lease audit: live_leases=4", joined)
+        self.assertIn("lease audit WARNING: device dev-a holds 3 active leases (threshold 2)", joined)
+
+    def test_lease_and_submit_stay_fast_with_many_units(self) -> None:
+        now = time.time()
+        units = []
+        for index in range(1500):
+            units.append(
+                {
+                    "work_unit_id": f"lung-cancer-t8-{index:04d}",
+                    "cause_id": "lung-cancer",
+                    "payload": {
+                        "cause_id": "lung-cancer",
+                        "tier": 8,
+                        "slice_index": index,
+                        "slice_id": f"perf-{index}",
+                        "seed": index,
+                        "slice": {"id": f"perf-{index}", "index": index, "tier": 8},
+                    },
+                }
+            )
+        added = self.app.store.add_units(units)
+        self.assertEqual(added, 1500)
+        self.register("dev-perf", "contrib-perf", "lung-cancer")
+        started = time.perf_counter()
+        status, lease = self.lease("dev-perf", "lung-cancer")
+        leased_at = time.perf_counter()
+        self.assertEqual(status, 200, lease)
+        status, submitted = self.submit(lease, DUMMY_A, "contrib-perf")
+        submitted_at = time.perf_counter()
+        self.assertEqual(status, 200, submitted)
+        self.assertLess(leased_at - started, 1.0)
+        self.assertLess(submitted_at - leased_at, 1.0)
+        self.assertGreater(now, 0)
+
 
 def _planner_project() -> dict:
     return {
@@ -433,8 +589,9 @@ class PlannerTests(unittest.TestCase):
 
     def _lease_all_available(self, device_id: str) -> int:
         leased = 0
+        seen: set[str] = set()
         while self.store.device_has_leasable_unit("lung-cancer", device_id):
-            self.store.lease(
+            lease = self.store.lease(
                 {
                     "device_id": device_id,
                     "causeId": "lung-cancer",
@@ -442,7 +599,21 @@ class PlannerTests(unittest.TestCase):
                     "bundle_generation": self.store.generation,
                 }
             )
+            unit_id = lease["work_unit_id"]
+            self.assertNotIn(unit_id, seen)
+            seen.add(unit_id)
+            self.store.submit(
+                {
+                    "work_unit_id": unit_id,
+                    "device_id": device_id,
+                    "contributor_id": "contrib-a",
+                    "result_sha256": "aa" * 32,
+                    "bundle_sha256": self.store.bundle_sha256,
+                    "bundle_generation": self.store.generation,
+                }
+            )
             leased += 1
+            self.assertLess(leased, 50)
         return leased
 
     def test_chunked_materialization_adds_a_bounded_batch(self) -> None:
@@ -486,11 +657,25 @@ class PlannerTests(unittest.TestCase):
             self.assertEqual(planner.materialized_count["lung-cancer"][1], 3)
             self.assertEqual(planner.materialized_count["lung-cancer"][2], 3)
             self.assertEqual(store.stats()["total_work_units"], 6)
+            seen: set[str] = set()
             while store.device_has_leasable_unit("lung-cancer", "dev-a"):
-                store.lease(
+                lease = store.lease(
                     {
                         "device_id": "dev-a",
                         "causeId": "lung-cancer",
+                        "bundle_sha256": store.bundle_sha256,
+                        "bundle_generation": store.generation,
+                    }
+                )
+                unit_id = lease["work_unit_id"]
+                self.assertNotIn(unit_id, seen)
+                seen.add(unit_id)
+                store.submit(
+                    {
+                        "work_unit_id": unit_id,
+                        "device_id": "dev-a",
+                        "contributor_id": "contrib-a",
+                        "result_sha256": "aa" * 32,
                         "bundle_sha256": store.bundle_sha256,
                         "bundle_generation": store.generation,
                     }

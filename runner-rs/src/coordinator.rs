@@ -782,6 +782,19 @@ impl Inner {
         }) {
             return Ok(());
         }
+        // Keep working a remote unit that failed locally instead of abandoning
+        // the coordinator lease and asking for a different unit.
+        if let Some(index) = self.units.iter().position(|u| {
+            Self::is_remote(u)
+                && self.current_generation_unit(u)
+                && u.get("researchCause").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
+                && u.get("status").and_then(|v| v.as_str()) == Some("quarantined")
+                && u.get("compute").map(|v| v.is_null()).unwrap_or(true)
+        }) {
+            self.units[index]["status"] = json!("queued");
+            self.save()?;
+            return Ok(());
+        }
         let cause = self.research_cause.clone();
         match client.lease(&cause, &self.bundle_sha256, self.bundle_generation) {
             Ok(lease) => {
@@ -795,6 +808,22 @@ impl Inner {
                     self.coordinator_status =
                         "The coordinator leased work for a different workload bundle. Reloading before computing.".into();
                     self.push_log("Dropped lease whose bundle generation did not match the loaded bundle");
+                    return Ok(());
+                }
+                if let Some(index) = self.units.iter().position(|u| {
+                    u.get("unitId").and_then(|v| v.as_str()) == Some(lease.work_unit_id.as_str())
+                        && self.current_generation_unit(u)
+                }) {
+                    let status = self.units[index]
+                        .get("status")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if status != "verified" && status != "awaiting_quorum" {
+                        self.units[index]["status"] = json!("queued");
+                        self.units[index]["replicaSlot"] = json!(lease.replica_slot);
+                        self.units[index]["leaseTtlSec"] = json!(lease.lease_ttl_sec);
+                        self.save()?;
+                    }
                     return Ok(());
                 }
                 let mut slice = lease.payload.get("slice").cloned().unwrap_or(Value::Null);
@@ -1877,6 +1906,10 @@ impl Inner {
                 let message = err.to_string();
                 if is_download_failure(&message) {
                     self.handle_download_failure(index, &message)?;
+                } else if Self::is_remote(&self.units[index]) {
+                    // Keep the coordinator lease and retry the same unit.
+                    self.handle_download_failure(index, &message)?;
+                    self.units[index]["quarantineReason"] = json!("execution_error");
                 } else {
                     self.quarantine(index, "execution_error", &message)?;
                 }
