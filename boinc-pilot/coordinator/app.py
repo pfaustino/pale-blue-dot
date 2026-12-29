@@ -319,6 +319,8 @@ class CoordinatorApp:
 
 def make_handler(app: CoordinatorApp):
     class Handler(BaseHTTPRequestHandler):
+        timeout = 30
+
         def log_message(self, format: str, *args) -> None:  # noqa: A003
             return
 
@@ -476,13 +478,14 @@ def make_handler(app: CoordinatorApp):
                     self._handle_admin_get(path, parse_qs(parsed.query))
                     return
                 if path == "/health":
-                    with app._bundle_lock:
-                        health = {
-                            "ok": True,
-                            "service": "pbd-boinc-coordinator",
-                            "catalog_expanding": app.store.catalog_expanding,
-                            "catalog_ready": app.store.catalog_ready,
-                        }
+                    # Keep the Railway probe independent of catalog expansion and
+                    # of lease/stats work that may hold the bundle or store lock.
+                    health = {
+                        "ok": True,
+                        "service": "pbd-boinc-coordinator",
+                        "catalog_expanding": bool(app.store.catalog_expanding),
+                        "catalog_ready": bool(app.store.catalog_ready),
+                    }
                     self._json(200, health)
                     return
                 if path in ("/boinc-manifest.json", "/api/boinc/manifest"):
@@ -582,6 +585,8 @@ def make_handler(app: CoordinatorApp):
 
 def serve(host: str, port: int, app: CoordinatorApp) -> ThreadingHTTPServer:
     server = ThreadingHTTPServer((host, port), make_handler(app))
+    server.daemon_threads = True
+    server.request_queue_size = 64
     return server
 
 
