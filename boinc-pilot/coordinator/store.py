@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from coordinator.workloads import seed_units_from_project
+from coordinator.workloads import record_tier, seed_units_from_project
 
 
 class CoordinatorError(Exception):
@@ -214,6 +214,32 @@ class Store:
                 value TEXT NOT NULL
             )
             """
+        )
+        # Idempotent indexes for admin per-device and live-lease queries.
+        # CREATE INDEX IF NOT EXISTS is safe on the existing production database.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_replicas_device_id ON replicas(device_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_replicas_device_status ON replicas(device_id, status)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_replicas_device_submitted ON replicas(device_id, submitted_at)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_replicas_status_expires ON replicas(status, lease_expires_at)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_volunteers_last_seen ON volunteers(last_seen)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_volunteers_cause_id ON volunteers(cause_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_quorum_events_unit_kind ON quorum_events(work_unit_id, kind)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_quorum_events_kind_created ON quorum_events(kind, created_at)"
         )
 
     def _meta_get(self, key: str) -> str:
@@ -1126,9 +1152,429 @@ class Store:
                 records.append(json.loads(line))
         return records
 
+    def admin_summary(self, active_window_sec: int = 300) -> dict[str, Any]:
+        now = time.time()
+        cutoff = now - active_window_sec
+        with self._lock:
+            self._expire_leases(now)
+            self._conn.commit()
+            devices = self._conn.execute("SELECT COUNT(*) FROM volunteers").fetchone()[0]
+            online = self._conn.execute(
+                "SELECT COUNT(*) FROM volunteers WHERE last_seen >= ?", (cutoff,)
+            ).fetchone()[0]
+            live_leases = self._conn.execute(
+                "SELECT COUNT(*) FROM replicas WHERE status = 'leased'"
+            ).fetchone()[0]
+            submitted = self._conn.execute(
+                "SELECT COUNT(*) FROM replicas WHERE status = 'submitted'"
+            ).fetchone()[0]
+            verified = self._conn.execute(
+                """
+                SELECT COUNT(*) FROM work_units
+                WHERE status = 'verified' AND IFNULL(archived, 0) = 0
+                """
+            ).fetchone()[0]
+            mismatches = self._conn.execute(
+                "SELECT COUNT(*) FROM quorum_events WHERE kind = 'quorum_mismatch'"
+            ).fetchone()[0]
+            causes = [
+                row["cause_id"]
+                for row in self._conn.execute(
+                    """
+                    SELECT DISTINCT cause_id FROM volunteers
+                    WHERE cause_id IS NOT NULL AND cause_id != ''
+                    UNION
+                    SELECT DISTINCT cause_id FROM work_units
+                    WHERE IFNULL(archived, 0) = 0
+                    ORDER BY cause_id
+                    """
+                )
+            ]
+        return {
+            "devices": devices,
+            "online": online,
+            "offline": max(0, devices - online),
+            "live_leases": live_leases,
+            "submitted": submitted,
+            "verified": verified,
+            "mismatches": mismatches,
+            "causes": causes,
+            "online_window_sec": active_window_sec,
+            "generated_at": now,
+        }
+
+    def admin_list_clients(
+        self,
+        *,
+        online: bool | None = None,
+        cause_id: str = "",
+        lane: str = "",
+        page: int = 1,
+        page_size: int = 50,
+        active_window_sec: int = 300,
+    ) -> dict[str, Any]:
+        now = time.time()
+        cutoff = now - active_window_sec
+        page = max(1, int(page))
+        page_size = min(100, max(1, int(page_size)))
+        cause_id = (cause_id or "").strip()
+        lane = (lane or "").strip().lower()
+        with self._lock:
+            self._expire_leases(now)
+            self._conn.commit()
+            rows = self._conn.execute(
+                """
+                SELECT device_id, contributor_id, cause_id, capabilities_json,
+                       registered_at, last_seen
+                FROM volunteers
+                ORDER BY last_seen DESC, device_id ASC
+                """
+            ).fetchall()
+            clients = [self._admin_client_row(row, now, cutoff) for row in rows]
+        if online is True:
+            clients = [row for row in clients if row["online"]]
+        elif online is False:
+            clients = [row for row in clients if not row["online"]]
+        if cause_id:
+            clients = [row for row in clients if row["cause_id"] == cause_id]
+        if lane:
+            clients = [row for row in clients if (row["lane"] or "unknown") == lane]
+        total = len(clients)
+        start = (page - 1) * page_size
+        page_rows = clients[start : start + page_size]
+        return {
+            "page": page,
+            "page_size": page_size,
+            "total": total,
+            "clients": page_rows,
+            "summary": self.admin_summary(active_window_sec),
+        }
+
+    def admin_client_detail(
+        self,
+        device_id: str,
+        *,
+        result_limit: int = 25,
+        event_limit: int = 50,
+        active_window_sec: int = 300,
+    ) -> dict[str, Any]:
+        device_id = (device_id or "").strip()
+        if not device_id:
+            raise CoordinatorError(400, "device_id is required")
+        now = time.time()
+        cutoff = now - active_window_sec
+        result_limit = min(100, max(1, int(result_limit)))
+        event_limit = min(200, max(1, int(event_limit)))
+        with self._lock:
+            self._expire_leases(now)
+            self._conn.commit()
+            volunteer = self._conn.execute(
+                """
+                SELECT device_id, contributor_id, cause_id, capabilities_json,
+                       registered_at, last_seen
+                FROM volunteers WHERE device_id = ?
+                """,
+                (device_id,),
+            ).fetchone()
+            if volunteer is None:
+                raise CoordinatorError(404, "unknown device")
+            client = self._admin_client_row(volunteer, now, cutoff)
+            leases = self._admin_live_leases_locked(device_id=device_id)
+            results = self._conn.execute(
+                """
+                SELECT r.work_unit_id, r.slot, r.status, r.result_sha256, r.compute_lane,
+                       r.compute_ms, r.submitted_at, u.cause_id, u.status AS unit_status,
+                       u.verified_sha256, u.payload_json, IFNULL(u.archived, 0) AS archived
+                FROM replicas r
+                JOIN work_units u ON u.work_unit_id = r.work_unit_id
+                WHERE r.device_id = ? AND r.status = 'submitted'
+                ORDER BY r.submitted_at DESC, r.replica_id DESC
+                LIMIT ?
+                """,
+                (device_id, result_limit),
+            ).fetchall()
+            unit_ids = {
+                row["work_unit_id"]
+                for row in self._conn.execute(
+                    "SELECT DISTINCT work_unit_id FROM replicas WHERE device_id = ?",
+                    (device_id,),
+                )
+            }
+            for lease in leases:
+                unit_ids.add(lease["work_unit_id"])
+            events = []
+            event_rows = self._conn.execute(
+                """
+                SELECT work_unit_id, kind, detail_json, created_at
+                FROM quorum_events
+                ORDER BY created_at DESC, event_id DESC
+                LIMIT ?
+                """,
+                (max(event_limit * 20, 400),),
+            ).fetchall()
+            for row in event_rows:
+                detail = _safe_json_object(row["detail_json"])
+                if detail.get("device_id") == device_id:
+                    unit_ids.add(row["work_unit_id"])
+                devices = detail.get("devices")
+                if isinstance(devices, list) and device_id in devices:
+                    unit_ids.add(row["work_unit_id"])
+            for row in event_rows:
+                detail = _safe_json_object(row["detail_json"])
+                if not _event_involves_device(row["kind"], detail, device_id, unit_ids):
+                    continue
+                events.append(
+                    {
+                        "work_unit_id": row["work_unit_id"],
+                        "kind": row["kind"],
+                        "created_at": row["created_at"],
+                        "detail": _admin_event_detail(detail),
+                    }
+                )
+                if len(events) >= event_limit:
+                    break
+        recent_results = []
+        for row in results:
+            payload = _safe_json_object(row["payload_json"])
+            digest = row["result_sha256"]
+            verified_sha = row["verified_sha256"]
+            recent_results.append(
+                {
+                    "work_unit_id": row["work_unit_id"],
+                    "cause_id": row["cause_id"],
+                    "tier": record_tier(payload) if payload else None,
+                    "slot": row["slot"],
+                    "result_sha256": digest,
+                    "compute_lane": row["compute_lane"] or "unknown",
+                    "compute_ms": row["compute_ms"],
+                    "submitted_at": row["submitted_at"],
+                    "unit_status": row["unit_status"],
+                    "archived": bool(row["archived"]),
+                    "matched_verified": bool(
+                        digest and verified_sha and digest == verified_sha
+                    ),
+                }
+            )
+        return {
+            "client": client,
+            "live_leases": leases,
+            "recent_results": recent_results,
+            "quorum_history": events,
+        }
+
+    def admin_live_leases(self, cause_id: str = "") -> dict[str, Any]:
+        now = time.time()
+        cause_id = (cause_id or "").strip()
+        with self._lock:
+            self._expire_leases(now)
+            self._conn.commit()
+            leases = self._admin_live_leases_locked(cause_id=cause_id)
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for lease in leases:
+            grouped.setdefault(lease["cause_id"], []).append(lease)
+        causes = [
+            {"cause_id": key, "leases": grouped[key], "live_leases": len(grouped[key])}
+            for key in sorted(grouped)
+        ]
+        return {
+            "cause_id": cause_id or None,
+            "live_leases": len(leases),
+            "causes": causes,
+            "generated_at": now,
+        }
+
+    def _admin_client_row(
+        self, volunteer: sqlite3.Row, now: float, cutoff: float
+    ) -> dict[str, Any]:
+        device_id = volunteer["device_id"]
+        last_seen = float(volunteer["last_seen"] or 0)
+        lane_row = self._conn.execute(
+            """
+            SELECT compute_lane FROM replicas
+            WHERE device_id = ? AND submitted_at IS NOT NULL
+            ORDER BY submitted_at DESC, replica_id DESC
+            LIMIT 1
+            """,
+            (device_id,),
+        ).fetchone()
+        lane = (lane_row["compute_lane"] if lane_row and lane_row["compute_lane"] else "") or "unknown"
+        current = self._conn.execute(
+            """
+            SELECT r.work_unit_id, r.slot, r.lease_expires_at, u.cause_id, u.payload_json
+            FROM replicas r
+            JOIN work_units u ON u.work_unit_id = r.work_unit_id
+            WHERE r.device_id = ? AND r.status = 'leased'
+            ORDER BY r.lease_expires_at DESC, r.replica_id DESC
+            """,
+            (device_id,),
+        ).fetchall()
+        current_unit = current[0] if current else None
+        payload = _safe_json_object(current_unit["payload_json"]) if current_unit else {}
+        submitted_count = self._conn.execute(
+            "SELECT COUNT(*) FROM replicas WHERE device_id = ? AND status = 'submitted'",
+            (device_id,),
+        ).fetchone()[0]
+        verified_count = self._conn.execute(
+            """
+            SELECT COUNT(*) FROM replicas r
+            JOIN work_units u ON u.work_unit_id = r.work_unit_id
+            WHERE r.device_id = ? AND r.status = 'submitted'
+              AND u.status = 'verified'
+              AND r.result_sha256 IS NOT NULL
+              AND r.result_sha256 = u.verified_sha256
+            """,
+            (device_id,),
+        ).fetchone()[0]
+        mismatch_count = 0
+        mismatch_rows = self._conn.execute(
+            """
+            SELECT e.detail_json
+            FROM quorum_events e
+            JOIN replicas r ON r.work_unit_id = e.work_unit_id
+            WHERE e.kind = 'quorum_mismatch' AND r.device_id = ?
+            """,
+            (device_id,),
+        ).fetchall()
+        seen_mismatch: set[str] = set()
+        for row in mismatch_rows:
+            detail = _safe_json_object(row["detail_json"])
+            devices = detail.get("devices") if isinstance(detail.get("devices"), list) else []
+            key = row["detail_json"]
+            if device_id in devices and key not in seen_mismatch:
+                seen_mismatch.add(key)
+                mismatch_count += 1
+        return {
+            "device_id": device_id,
+            "contributor_id": volunteer["contributor_id"],
+            "cause_id": volunteer["cause_id"],
+            "lane": lane,
+            "version": "unknown",
+            "registered_at": volunteer["registered_at"],
+            "last_seen": last_seen,
+            "online": last_seen >= cutoff,
+            "current_work_unit_id": current_unit["work_unit_id"] if current_unit else None,
+            "current_cause_id": current_unit["cause_id"] if current_unit else None,
+            "current_tier": record_tier(payload) if current_unit else None,
+            "current_lease_count": len(current),
+            "current_lease_expires_at": current_unit["lease_expires_at"] if current_unit else None,
+            "submitted_count": submitted_count,
+            "verified_count": verified_count,
+            "mismatch_count": mismatch_count,
+            "generated_at": now,
+        }
+
+    def _admin_live_leases_locked(
+        self, cause_id: str = "", device_id: str = ""
+    ) -> list[dict[str, Any]]:
+        clauses = ["r.status = 'leased'"]
+        params: list[Any] = []
+        if cause_id:
+            clauses.append("u.cause_id = ?")
+            params.append(cause_id)
+        if device_id:
+            clauses.append("r.device_id = ?")
+            params.append(device_id)
+        rows = self._conn.execute(
+            f"""
+            SELECT r.replica_id, r.work_unit_id, r.slot, r.device_id, r.contributor_id,
+                   r.lease_expires_at, u.cause_id, u.payload_json
+            FROM replicas r
+            JOIN work_units u ON u.work_unit_id = r.work_unit_id
+            WHERE {' AND '.join(clauses)}
+            ORDER BY u.cause_id ASC, r.lease_expires_at ASC, r.work_unit_id ASC, r.slot ASC
+            """,
+            params,
+        ).fetchall()
+        leases = []
+        for row in rows:
+            payload = _safe_json_object(row["payload_json"])
+            started_at = self._lease_started_at(
+                row["work_unit_id"], row["device_id"], row["replica_id"]
+            )
+            leases.append(
+                {
+                    "device_id": row["device_id"],
+                    "contributor_id": row["contributor_id"],
+                    "work_unit_id": row["work_unit_id"],
+                    "cause_id": row["cause_id"],
+                    "tier": record_tier(payload) if payload else None,
+                    "slot": row["slot"],
+                    "started_at": started_at,
+                    "expires_at": row["lease_expires_at"],
+                }
+            )
+        return leases
+
+    def _lease_started_at(
+        self, work_unit_id: str, device_id: str | None, replica_id: int
+    ) -> float | None:
+        rows = self._conn.execute(
+            """
+            SELECT kind, detail_json, created_at
+            FROM quorum_events
+            WHERE work_unit_id = ? AND kind IN ('leased', 'lease_renewed')
+            ORDER BY event_id DESC
+            """,
+            (work_unit_id,),
+        ).fetchall()
+        started = None
+        for row in rows:
+            detail = _safe_json_object(row["detail_json"])
+            if device_id and detail.get("device_id") not in (None, device_id):
+                continue
+            if detail.get("replica_id") not in (None, replica_id) and row["kind"] == "lease_renewed":
+                if detail.get("replica_id") != replica_id:
+                    continue
+            if row["kind"] == "leased":
+                started = row["created_at"]
+                break
+        if started is not None:
+            return started
+        replica = self._conn.execute(
+            "SELECT lease_expires_at FROM replicas WHERE replica_id = ?",
+            (replica_id,),
+        ).fetchone()
+        if replica and replica["lease_expires_at"] is not None:
+            return float(replica["lease_expires_at"]) - float(self.lease_ttl_sec)
+        return None
+
 
 def _require(body: dict[str, Any], key: str) -> str:
     value = body.get(key)
     if value is None or str(value).strip() == "":
         raise CoordinatorError(400, f"{key} is required")
     return str(value).strip()
+
+
+def _safe_json_object(raw: str | None) -> dict[str, Any]:
+    if not raw:
+        return {}
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _admin_event_detail(detail: dict[str, Any]) -> dict[str, Any]:
+    cleaned = {}
+    for key, value in detail.items():
+        lowered = str(key).lower()
+        if "ip" == lowered or lowered.endswith("_ip") or "address" in lowered:
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+def _event_involves_device(
+    kind: str, detail: dict[str, Any], device_id: str, unit_ids: set[str]
+) -> bool:
+    if detail.get("device_id") == device_id:
+        return True
+    devices = detail.get("devices")
+    if isinstance(devices, list) and device_id in devices:
+        return True
+    # Match/verify events are unit-scoped; include them when this device worked the unit.
+    if kind in ("quorum_match", "tiebreak_match", "quarantine", "bundle_superseded"):
+        return True
+    return False

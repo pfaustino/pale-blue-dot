@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pale Blue Dot admin</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f4f1ea;
+      --ink: #1c2430;
+      --muted: #5c6773;
+      --card: #fff;
+      --line: #d9d2c5;
+      --accent: #1f4e79;
+      --ok: #1f7a4d;
+      --warn: #9a5b00;
+      --bad: #9b2c2c;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 15px/1.45 "Segoe UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+    }
+    header, main { max-width: 1180px; margin: 0 auto; padding: 20px; }
+    header { padding-bottom: 0; }
+    h1 { margin: 0 0 6px; font-size: 1.6rem; }
+    h2 { margin: 0 0 12px; font-size: 1.15rem; }
+    p { margin: 0 0 12px; }
+    .muted { color: var(--muted); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 16px;
+      margin: 16px 0;
+    }
+    .summary {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 10px;
+    }
+    .stat { background: #f8f5ef; border-radius: 10px; padding: 10px 12px; }
+    .stat strong { display: block; font-size: 1.35rem; }
+    label { display: block; font-weight: 600; margin-bottom: 6px; }
+    input, select, button {
+      font: inherit;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--line);
+    }
+    button {
+      background: var(--accent);
+      color: #fff;
+      border-color: var(--accent);
+      cursor: pointer;
+    }
+    button.secondary { background: #fff; color: var(--ink); }
+    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+    .row > div { min-width: 140px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+    th { font-size: 0.82rem; color: var(--muted); font-weight: 600; }
+    tr.clickable { cursor: pointer; }
+    tr.clickable:hover { background: #f8f5ef; }
+    .online { color: var(--ok); font-weight: 600; }
+    .offline { color: var(--muted); }
+    .error { color: var(--bad); }
+    .hidden { display: none; }
+    .pill { display: inline-block; padding: 1px 8px; border-radius: 999px; background: #eef3f8; }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.9em; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Coordinator admin</h1>
+    <p class="muted">See which devices are online and what work each one is doing. This page is read-only.</p>
+  </header>
+  <main>
+    <section id="auth-card" class="card">
+      <h2>Admin token</h2>
+      <p class="muted">The token stays in this tab only. It is not stored in the browser or placed in the address bar.</p>
+      <form id="auth-form" class="row">
+        <div style="flex:1; min-width: 240px;">
+          <label for="token">PBD_ADMIN_TOKEN</label>
+          <input id="token" name="token" type="password" autocomplete="off" spellcheck="false">
+        </div>
+        <button type="submit">Open dashboard</button>
+      </form>
+      <p id="auth-error" class="error hidden"></p>
+    </section>
+
+    <section id="dashboard" class="hidden">
+      <div class="card">
+        <div class="row" style="justify-content: space-between;">
+          <h2>Summary</h2>
+          <div class="row">
+            <span id="refresh-status" class="muted">Waiting for first refresh</span>
+            <button type="button" class="secondary" id="lock-btn">Lock</button>
+          </div>
+        </div>
+        <div id="summary" class="summary"></div>
+      </div>
+
+      <div class="card">
+        <h2>Devices</h2>
+        <form id="filters" class="row">
+          <div>
+            <label for="filter-online">Status</label>
+            <select id="filter-online">
+              <option value="">All devices</option>
+              <option value="1">Online</option>
+              <option value="0">Offline</option>
+            </select>
+          </div>
+          <div>
+            <label for="filter-cause">Cause</label>
+            <select id="filter-cause">
+              <option value="">All causes</option>
+            </select>
+          </div>
+          <div>
+            <label for="filter-lane">Lane</label>
+            <select id="filter-lane">
+              <option value="">All lanes</option>
+              <option value="cpu">CPU</option>
+              <option value="gpu">GPU</option>
+              <option value="unknown">Unknown</option>
+            </select>
+          </div>
+          <button type="submit">Apply filters</button>
+        </form>
+        <div style="overflow-x:auto; margin-top: 12px;">
+          <table>
+            <thead>
+              <tr>
+                <th>Device</th>
+                <th>Lane</th>
+                <th>Version</th>
+                <th>Last seen</th>
+                <th>Status</th>
+                <th>Current work</th>
+                <th>Submitted</th>
+                <th>Verified</th>
+                <th>Mismatches</th>
+              </tr>
+            </thead>
+            <tbody id="clients-body"></tbody>
+          </table>
+        </div>
+        <div class="row" style="margin-top: 12px;">
+          <button type="button" class="secondary" id="prev-page">Previous</button>
+          <span id="page-status" class="muted"></span>
+          <button type="button" class="secondary" id="next-page">Next</button>
+        </div>
+      </div>
+
+      <div class="card" id="detail-card">
+        <h2>Device detail</h2>
+        <p id="detail-empty" class="muted">Select a device to see recent results and quorum history.</p>
+        <div id="detail-body" class="hidden"></div>
+      </div>
+
+      <div class="card">
+        <h2>Live leases by cause</h2>
+        <div id="leases-body"></div>
+      </div>
+    </section>
+  </main>
+  <script>
+    (function () {
+      var token = "";
+      var page = 1;
+      var pageSize = 25;
+      var selectedDevice = "";
+      var pollTimer = null;
+      var knownCauses = [];
+
+      var authCard = document.getElementById("auth-card");
+      var dashboard = document.getElementById("dashboard");
+      var authError = document.getElementById("auth-error");
+      var tokenInput = document.getElementById("token");
+
+      function setText(node, value) {
+        node.textContent = value == null ? "" : String(value);
+      }
+
+      function el(tag, text, className) {
+        var node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text != null) node.textContent = String(text);
+        return node;
+      }
+
+      function formatTime(value) {
+        if (value == null || value === "") return "—";
+        var date = new Date(Number(value) * 1000);
+        if (isNaN(date.getTime())) return "—";
+        return date.toLocaleString();
+      }
+
+      function showError(message) {
+        authError.classList.remove("hidden");
+        setText(authError, message);
+      }
+
+      function clearError() {
+        authError.classList.add("hidden");
+        setText(authError, "");
+      }
+
+      function authHeaders() {
+        return { "Authorization": "Bearer " + token, "Accept": "application/json" };
+      }
+
+      function api(path) {
+        return fetch(path, { headers: authHeaders(), cache: "no-store" }).then(function (resp) {
+          return resp.json().then(function (body) {
+            return { status: resp.status, body: body };
+          }).catch(function () {
+            return { status: resp.status, body: { error: "invalid response" } };
+          });
+        });
+      }
+
+      function lockDashboard() {
+        token = "";
+        selectedDevice = "";
+        tokenInput.value = "";
+        dashboard.classList.add("hidden");
+        authCard.classList.remove("hidden");
+        stopPolling();
+      }
+
+      function currentFilters() {
+        var params = new URLSearchParams();
+        params.set("page", String(page));
+        params.set("page_size", String(pageSize));
+        var online = document.getElementById("filter-online").value;
+        var cause = document.getElementById("filter-cause").value;
+        var lane = document.getElementById("filter-lane").value;
+        if (online) params.set("online", online);
+        if (cause) params.set("cause", cause);
+        if (lane) params.set("lane", lane);
+        return params.toString();
+      }
+
+      function fillCauseFilter(causes) {
+        var select = document.getElementById("filter-cause");
+        var current = select.value;
+        var next = (causes || []).slice();
+        if (next.join("|") === knownCauses.join("|")) return;
+        knownCauses = next;
+        while (select.options.length > 1) select.remove(1);
+        next.forEach(function (cause) {
+          var option = document.createElement("option");
+          option.value = cause;
+          option.textContent = cause;
+          select.appendChild(option);
+        });
+        select.value = current;
+      }
+
+      function renderSummary(summary) {
+        var root = document.getElementById("summary");
+        root.replaceChildren();
+        var items = [
+          ["Devices", summary.devices],
+          ["Online", summary.online],
+          ["Offline", summary.offline],
+          ["Live leases", summary.live_leases],
+          ["Submitted results", summary.submitted],
+          ["Verified units", summary.verified],
+          ["Mismatches", summary.mismatches]
+        ];
+        items.forEach(function (item) {
+          var box = el("div", null, "stat");
+          box.appendChild(el("span", item[0], "muted"));
+          box.appendChild(el("strong", item[1] == null ? "0" : item[1]));
+          root.appendChild(box);
+        });
+        fillCauseFilter(summary.causes || []);
+      }
+
+      function renderClients(payload) {
+        var body = document.getElementById("clients-body");
+        body.replaceChildren();
+        var clients = payload.clients || [];
+        if (!clients.length) {
+          var empty = document.createElement("tr");
+          var cell = el("td", "No devices match these filters.");
+          cell.colSpan = 9;
+          empty.appendChild(cell);
+          body.appendChild(empty);
+        }
+        clients.forEach(function (client) {
+          var row = document.createElement("tr");
+          row.className = "clickable";
+          row.addEventListener("click", function () {
+            selectedDevice = client.device_id;
+            loadDetail();
+          });
+          var work = "Idle";
+          if (client.current_work_unit_id) {
+            work = client.current_work_unit_id;
+            if (client.current_cause_id) work += " · " + client.current_cause_id;
+            if (client.current_tier != null) work += " · tier " + client.current_tier;
+            if (client.current_lease_count > 1) work += " · " + client.current_lease_count + " leases";
+          } else if (client.cause_id) {
+            work = "Idle · " + client.cause_id;
+          }
+          var values = [
+            client.device_id,
+            client.lane || "unknown",
+            client.version || "unknown",
+            formatTime(client.last_seen),
+            client.online ? "Online" : "Offline",
+            work,
+            client.submitted_count,
+            client.verified_count,
+            client.mismatch_count
+          ];
+          values.forEach(function (value, index) {
+            var cell = el("td", value);
+            if (index === 4) cell.className = client.online ? "online" : "offline";
+            row.appendChild(cell);
+          });
+          body.appendChild(row);
+        });
+        var total = payload.total || 0;
+        var pages = Math.max(1, Math.ceil(total / pageSize));
+        setText(document.getElementById("page-status"), "Page " + page + " of " + pages + " · " + total + " devices");
+        document.getElementById("prev-page").disabled = page <= 1;
+        document.getElementById("next-page").disabled = page >= pages;
+      }
+
+      function renderDetail(payload) {
+        var empty = document.getElementById("detail-empty");
+        var body = document.getElementById("detail-body");
+        empty.classList.add("hidden");
+        body.classList.remove("hidden");
+        body.replaceChildren();
+        var client = payload.client || {};
+        var heading = el("p");
+        heading.appendChild(el("strong", client.device_id || ""));
+        heading.appendChild(document.createTextNode(" · " + (client.online ? "Online" : "Offline")));
+        heading.appendChild(document.createTextNode(" · last seen " + formatTime(client.last_seen)));
+        body.appendChild(heading);
+        body.appendChild(el("p", "Cause: " + (client.cause_id || "none") + " · Lane: " + (client.lane || "unknown") + " · Version: " + (client.version || "unknown"), "muted"));
+
+        body.appendChild(el("h3", "Live leases"));
+        var leases = payload.live_leases || [];
+        if (!leases.length) {
+          body.appendChild(el("p", "This device has no live lease.", "muted"));
+        } else {
+          var leaseList = document.createElement("ul");
+          leases.forEach(function (lease) {
+            leaseList.appendChild(el(
+              "li",
+              lease.work_unit_id + " · " + lease.cause_id + " · tier " + (lease.tier == null ? "?" : lease.tier) +
+                " · started " + formatTime(lease.started_at) + " · expires " + formatTime(lease.expires_at)
+            ));
+          });
+          body.appendChild(leaseList);
+        }
+
+        body.appendChild(el("h3", "Recent results"));
+        var results = payload.recent_results || [];
+        if (!results.length) {
+          body.appendChild(el("p", "No submitted results yet.", "muted"));
+        } else {
+          var resultTable = document.createElement("table");
+          var resultHead = document.createElement("tr");
+          ["Work unit", "Cause", "Lane", "Submitted", "Unit status", "Verified"].forEach(function (label) {
+            resultHead.appendChild(el("th", label));
+          });
+          resultTable.appendChild(resultHead);
+          results.forEach(function (row) {
+            var tr = document.createElement("tr");
+            [row.work_unit_id, row.cause_id, row.compute_lane, formatTime(row.submitted_at), row.unit_status, row.matched_verified ? "Yes" : "No"].forEach(function (value) {
+              tr.appendChild(el("td", value));
+            });
+            resultTable.appendChild(tr);
+          });
+          body.appendChild(resultTable);
+        }
+
+        body.appendChild(el("h3", "Quorum history"));
+        var events = payload.quorum_history || [];
+        if (!events.length) {
+          body.appendChild(el("p", "No quorum events for this device yet.", "muted"));
+        } else {
+          var eventList = document.createElement("ul");
+          events.forEach(function (event) {
+            eventList.appendChild(el("li", formatTime(event.created_at) + " · " + event.kind + " · " + event.work_unit_id));
+          });
+          body.appendChild(eventList);
+        }
+      }
+
+      function renderLeases(payload) {
+        var root = document.getElementById("leases-body");
+        root.replaceChildren();
+        var causes = payload.causes || [];
+        if (!causes.length) {
+          root.appendChild(el("p", "No live leases right now.", "muted"));
+          return;
+        }
+        causes.forEach(function (group) {
+          root.appendChild(el("h3", group.cause_id + " · " + group.live_leases + " live"));
+          var table = document.createElement("table");
+          var head = document.createElement("tr");
+          ["Device", "Work unit", "Tier", "Started", "Expires"].forEach(function (label) {
+            head.appendChild(el("th", label));
+          });
+          table.appendChild(head);
+          (group.leases || []).forEach(function (lease) {
+            var tr = document.createElement("tr");
+            [lease.device_id, lease.work_unit_id, lease.tier == null ? "—" : lease.tier, formatTime(lease.started_at), formatTime(lease.expires_at)].forEach(function (value) {
+              tr.appendChild(el("td", value));
+            });
+            table.appendChild(tr);
+          });
+          root.appendChild(table);
+        });
+      }
+
+      function handleAuthFailure(result) {
+        if (result.status === 401 || result.status === 403) {
+          lockDashboard();
+          showError("That token was not accepted.");
+          return true;
+        }
+        if (result.status === 429) {
+          showError("Too many failed attempts. Wait a minute and try again.");
+          return true;
+        }
+        if (result.status === 503) {
+          showError("Admin access is not configured on this coordinator.");
+          return true;
+        }
+        return false;
+      }
+
+      function loadDetail() {
+        if (!selectedDevice || !token) return Promise.resolve();
+        return api("/admin/api/clients/" + encodeURIComponent(selectedDevice)).then(function (result) {
+          if (handleAuthFailure(result)) return;
+          if (result.status !== 200) {
+            setText(document.getElementById("detail-empty"), result.body.error || "Could not load device detail.");
+            document.getElementById("detail-empty").classList.remove("hidden");
+            document.getElementById("detail-body").classList.add("hidden");
+            return;
+          }
+          renderDetail(result.body);
+        });
+      }
+
+      function refresh() {
+        if (!token) return Promise.resolve();
+        setText(document.getElementById("refresh-status"), "Refreshing…");
+        return Promise.all([
+          api("/admin/api/clients?" + currentFilters()),
+          api("/admin/api/leases")
+        ]).then(function (results) {
+          if (handleAuthFailure(results[0]) || handleAuthFailure(results[1])) return;
+          if (results[0].status !== 200) {
+            setText(document.getElementById("refresh-status"), results[0].body.error || "Could not load devices.");
+            return;
+          }
+          renderSummary(results[0].body.summary || {});
+          renderClients(results[0].body);
+          if (results[1].status === 200) renderLeases(results[1].body);
+          setText(document.getElementById("refresh-status"), "Updated " + new Date().toLocaleTimeString());
+          return loadDetail();
+        }).catch(function () {
+          setText(document.getElementById("refresh-status"), "Refresh failed.");
+        });
+      }
+
+      function startPolling() {
+        stopPolling();
+        pollTimer = window.setInterval(function () {
+          if (document.visibilityState === "visible") refresh();
+        }, 10000);
+      }
+
+      function stopPolling() {
+        if (pollTimer) {
+          window.clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      }
+
+      document.getElementById("auth-form").addEventListener("submit", function (event) {
+        event.preventDefault();
+        clearError();
+        token = tokenInput.value.trim();
+        tokenInput.value = "";
+        if (!token) {
+          showError("Enter the admin token.");
+          return;
+        }
+        refresh().then(function () {
+          if (!token) return;
+          authCard.classList.add("hidden");
+          dashboard.classList.remove("hidden");
+          startPolling();
+        });
+      });
+
+      document.getElementById("filters").addEventListener("submit", function (event) {
+        event.preventDefault();
+        page = 1;
+        refresh();
+      });
+      document.getElementById("prev-page").addEventListener("click", function () {
+        if (page > 1) {
+          page -= 1;
+          refresh();
+        }
+      });
+      document.getElementById("next-page").addEventListener("click", function () {
+        page += 1;
+        refresh();
+      });
+      document.getElementById("lock-btn").addEventListener("click", lockDashboard);
+      document.addEventListener("visibilitychange", function () {
+        if (document.visibilityState === "visible" && token) refresh();
+      });
+    })();
+  </script>
+</body>
+</html>
