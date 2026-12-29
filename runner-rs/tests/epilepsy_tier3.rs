@@ -3,10 +3,15 @@ mod common;
 
 use pale_blue_dot_rs::catalog::tier_mission;
 use pale_blue_dot_rs::coordinator::{is_download_failure, Coordinator};
+use pale_blue_dot_rs::datasets::fetch_to_path;
 use pale_blue_dot_rs::jobs::{epilepsy_edf_url, is_chbmit_slice};
 use pale_blue_dot_rs::ledger::Ledger;
 use serde_json::json;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::thread;
+use std::time::Duration;
 
 #[test]
 fn tier3_slice_url_uses_openneuro_instead_of_chbmit() {
@@ -55,11 +60,39 @@ fn download_failures_are_detected_and_mismatches_are_not() {
         "HTTP 404 Not Found for https://physionet.org/files/chbmit/1.0.0/ds005873/sub-005_ses-01_task-szMonitoring_run-24_eeg.edf"
     ));
     assert!(is_download_failure("dataset URL missing for recording.edf"));
+    assert!(is_download_failure("error decoding response body"));
+    assert!(is_download_failure(
+        "error decoding response body for https://s3.amazonaws.com/openneuro.org/example.edf: error decoding response body"
+    ));
     assert!(!is_download_failure("compute/verify SHA-256 mismatch"));
     assert!(!is_download_failure("result hash mismatch"));
     assert!(!is_download_failure("GPU kernel timed out"));
     assert!(!is_download_failure("database connection failed"));
     assert!(!is_download_failure("lease expired"));
+}
+
+#[test]
+fn truncated_dataset_download_is_a_retryable_decode_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\nabc",
+            );
+            thread::sleep(Duration::from_millis(200));
+        }
+    });
+    let dest = std::env::temp_dir().join(format!("pbd-truncated-{}.edf", addr.port()));
+    let err = fetch_to_path(&format!("http://{addr}/slice.edf"), &dest).unwrap_err();
+    let message = err.to_string();
+    assert!(
+        is_download_failure(&message),
+        "truncated download should be retryable: {message}"
+    );
+    let _ = fs::remove_file(dest);
 }
 
 #[test]

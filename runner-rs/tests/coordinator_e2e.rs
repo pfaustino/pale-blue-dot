@@ -252,6 +252,135 @@ fn two_rust_runners_reach_coordinator_quorum() {
 }
 
 #[test]
+fn leftover_local_unit_confirms_coordinator_lease_before_submit() {
+    let _guard = e2e_guard();
+    let repo = common::repo_root();
+    let boinc_pilot = repo.join("boinc-pilot");
+    let coord_dir = common::temp_data();
+    let runner = common::temp_data();
+    let coord_port = free_port();
+    let port = free_port();
+    let coord_url = format!("http://127.0.0.1:{coord_port}");
+
+    let mut coord_cmd = Command::new(python_bin());
+    coord_cmd
+        .current_dir(&boinc_pilot)
+        .env("PYTHONPATH", &boinc_pilot)
+        .env("PBD_DATA_DIR", coord_dir.path())
+        .env("PORT", coord_port.to_string())
+        .env("PBD_BIND", "127.0.0.1")
+        .env("PBD_OFFLINE", "1")
+        .env("PBD_LEASE_TTL_SEC", "120")
+        .args(["-m", "coordinator"]);
+    let _coord = spawn_logged(coord_cmd, &coord_dir.path().join("coordinator.log"));
+    assert!(
+        wait_http(&format!("{coord_url}/health"), Duration::from_secs(20)),
+        "coordinator did not start: {}",
+        fs::read_to_string(coord_dir.path().join("coordinator.log")).unwrap_or_default()
+    );
+
+    let client = reqwest::blocking::Client::new();
+    let stats: Value = client
+        .get(format!("{coord_url}/api/boinc/stats"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let leftover: Value = client
+        .get(format!("{coord_url}/api/boinc/unit/lung-cancer-t1-0001"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let state = json!({
+        "units": [{
+            "unitId": "lung-cancer-t1-0001",
+            "experimentId": "lung-cancer",
+            "researchCause": "lung-cancer",
+            "status": "queued",
+            "seed": leftover["payload"]["seed"],
+            "slice": leftover["payload"]["slice"],
+            "remote": true,
+            "bundleSha256": stats["bundle_sha256"],
+            "bundleGeneration": stats["bundle_generation"],
+            "leaseTtlSec": 120
+        }],
+        "researchCause": "lung-cancer",
+        "continuous": true,
+        "preference": "cpu",
+        "bundleSha256": stats["bundle_sha256"],
+        "bundleGeneration": stats["bundle_generation"]
+    });
+    fs::write(
+        runner.path().join("state.json"),
+        serde_json::to_string_pretty(&state).unwrap(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_pale-blue-dot-rs");
+    let mut cmd = Command::new(bin);
+    cmd.args(["run", "--port", &port.to_string(), "--host", "127.0.0.1"])
+        .env("PBD_DATA_DIR", runner.path())
+        .env("PBD_BOINC_SERVER_URL", &coord_url)
+        .env("PBD_DEVICE_ID", "leftover-device")
+        .env("PBD_CONTRIBUTOR_ID", "contrib-leftover")
+        .env("PBD_OFFLINE", "1")
+        .env("PBD_FIXTURE_DIR", repo.join("runner").join("fixtures"))
+        .env("PBD_RESEARCH_CAUSE", "lung-cancer")
+        .env("PBD_COMPUTE_LANE", "cpu")
+        .env("PBD_CONTINUOUS", "1")
+        .env("PBD_DASHBOARD_DIR", repo.join("runner-rs").join("public"));
+    let _runner = spawn_logged(cmd, &runner.path().join("runner.log"));
+    assert!(wait_http(
+        &format!("http://127.0.0.1:{port}/api/status"),
+        Duration::from_secs(20)
+    ));
+
+    let start = Instant::now();
+    let mut submitted = false;
+    let mut status = Value::Null;
+    while start.elapsed() < Duration::from_secs(30) {
+        if let Ok(resp) = client
+            .get(format!("http://127.0.0.1:{port}/api/status"))
+            .send()
+        {
+            if let Ok(body) = resp.json::<Value>() {
+                status = body;
+                let logs = status["coordinatorLogs"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let dropped = logs.iter().any(|row| {
+                    row.as_str()
+                        .unwrap_or("")
+                        .contains("dropped after bundle change")
+                });
+                assert!(!dropped, "leftover unit was dropped after a 409: {status}");
+            }
+        }
+        if let Ok(unit) = client
+            .get(format!("{coord_url}/api/boinc/unit/lung-cancer-t1-0000"))
+            .send()
+            .and_then(|r| r.json::<Value>())
+        {
+            let replicas = unit["replicas"].as_array().cloned().unwrap_or_default();
+            if replicas.iter().any(|row| {
+                row["device_id"] == "leftover-device" && row["status"] == "submitted"
+            }) {
+                submitted = true;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        submitted,
+        "runner computed a leftover local unit without taking the coordinator lease: {status}\n{}",
+        fs::read_to_string(runner.path().join("runner.log")).unwrap_or_default()
+    );
+}
+
+#[test]
 fn two_rust_runners_reach_epilepsy_quorum_on_live_catalog() {
     let _guard = e2e_guard();
     let repo = common::repo_root();

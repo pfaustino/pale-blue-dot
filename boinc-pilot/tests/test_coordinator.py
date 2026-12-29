@@ -442,6 +442,35 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(status, 200, again)
         self.assertNotEqual(again["work_unit_id"], lease["work_unit_id"])
 
+    def test_second_device_pairs_onto_waiting_replica_after_first_moves_on(self) -> None:
+        self.register("dev-a", "contrib-a", "lung-cancer")
+        self.register("dev-b", "contrib-b", "lung-cancer")
+        status, lease_a = self.lease("dev-a", "lung-cancer")
+        self.assertEqual(status, 200, lease_a)
+        status, submitted = self.submit(lease_a, DUMMY_A, "contrib-a")
+        self.assertEqual(status, 200, submitted)
+        status, lease_a_next = self.lease("dev-a", "lung-cancer")
+        self.assertEqual(status, 200, lease_a_next)
+        self.assertNotEqual(lease_a_next["work_unit_id"], lease_a["work_unit_id"])
+        status, lease_b = self.lease("dev-b", "lung-cancer")
+        self.assertEqual(status, 200, lease_b)
+        self.assertEqual(lease_b["work_unit_id"], lease_a["work_unit_id"])
+        self.assertNotEqual(lease_b["replica_slot"], lease_a["replica_slot"])
+        status, verified = self.submit(lease_b, DUMMY_A, "contrib-b")
+        self.assertEqual(status, 200, verified)
+        self.assertEqual(verified["status"], "verified")
+
+    def test_expired_lease_without_submit_reopens_unit(self) -> None:
+        self.register("dev-a", "contrib-a", "climate-oceans")
+        status, lease = self.lease("dev-a", "climate-oceans")
+        self.assertEqual(status, 200, lease)
+        time.sleep(1.2)
+        status, unit = self.client.request("GET", f"/api/boinc/unit/{lease['work_unit_id']}")
+        self.assertEqual(status, 200, unit)
+        self.assertEqual(unit["status"], "open")
+        self.assertEqual(unit["submitted"], 0)
+        self.assertTrue(all(row["status"] == "available" for row in unit["replicas"]))
+
     def test_repeat_lease_returns_existing_unit_lease(self) -> None:
         self.register("dev-a", "contrib-a", "lung-cancer")
         self.register("dev-b", "contrib-b", "lung-cancer")

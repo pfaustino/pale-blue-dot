@@ -60,6 +60,8 @@ struct Inner {
     quorum_cursor: usize,
     consecutive_download_failures: u32,
     update_hold: bool,
+    last_heartbeat_ms: u64,
+    leased_unit_id: Option<String>,
 }
 
 impl Coordinator {
@@ -99,6 +101,8 @@ impl Coordinator {
             quorum_cursor: 0,
             consecutive_download_failures: 0,
             update_hold: false,
+            last_heartbeat_ms: 0,
+            leased_unit_id: None,
         };
         inner.load_state();
         inner.remember_configured_coordinator();
@@ -307,6 +311,7 @@ impl Coordinator {
                         inner.research_cause = normalize_cause(&inner.research_cause);
                     }
                     inner.sync_remote()?;
+                    inner.heartbeat_remote();
                     inner.sync_generation_from_coordinator();
                     inner.drop_stale_remote_units();
                     if inner.remote.is_none() && inner.units.is_empty() {
@@ -338,13 +343,12 @@ impl Coordinator {
             return Ok(());
         }
         if inner.download_retry_waiting() {
+            inner.renew_pending_remote_lease();
             inner.coordinator_status = inner.download_retry_message();
             return Ok(());
         }
         if inner.remote.is_some() {
-            if inner.next_assignment().is_none() {
-                inner.lease_remote_unit()?;
-            }
+            inner.align_remote_assignment()?;
         } else if inner.next_assignment().is_none() && inner.continuous {
             inner.advance_continuous()?;
         }
@@ -598,6 +602,64 @@ impl Inner {
         Ok(())
     }
 
+    fn heartbeat_remote(&mut self) {
+        let Some(client) = self.remote.clone() else {
+            return;
+        };
+        if !self.coordinator_connected {
+            return;
+        }
+        let now = now_ms();
+        if self.last_heartbeat_ms != 0 && now.saturating_sub(self.last_heartbeat_ms) < 30_000 {
+            return;
+        }
+        let cause = self.research_cause.clone();
+        if client.register(&cause, false).is_ok() {
+            self.last_heartbeat_ms = now;
+        }
+    }
+
+    fn renew_pending_remote_lease(&mut self) {
+        let Some(client) = self.remote.clone() else {
+            return;
+        };
+        let Some(unit_id) = self.units.iter().find_map(|unit| {
+            if unit.get("researchCause").and_then(|v| v.as_str()) != Some(self.research_cause.as_str())
+            {
+                return None;
+            }
+            if unit.get("status").and_then(|v| v.as_str()) != Some("queued") {
+                return None;
+            }
+            if unit.get("retryAfterMs").and_then(|v| v.as_u64()).is_none() {
+                return None;
+            }
+            unit.get("unitId")
+                .and_then(|v| v.as_str())
+                .map(|id| id.to_string())
+        }) else {
+            return;
+        };
+        let _ = client.renew(&unit_id);
+    }
+
+    fn align_remote_assignment(&mut self) -> Result<()> {
+        if !self.coordinator_connected {
+            return Ok(());
+        }
+        if self.download_retry_pending() {
+            self.renew_pending_remote_lease();
+            return Ok(());
+        }
+        if self.next_assignment().is_some_and(|(_, role)| role == "verify") {
+            return Ok(());
+        }
+        // Always confirm the coordinator lease before computing a remote unit.
+        // Local leftovers from an earlier stacked lease must not be submitted
+        // without an active lease.
+        self.lease_remote_unit()
+    }
+
     fn sync_remote(&mut self) -> Result<()> {
         let Some(url) = coordinator_base() else {
             self.remote = None;
@@ -771,17 +833,6 @@ impl Inner {
         if self.download_retry_pending() {
             return Ok(());
         }
-        if self.units.iter().any(|u| {
-            Self::is_remote(u)
-                && self.current_generation_unit(u)
-                && u.get("researchCause").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
-                && matches!(
-                    u.get("status").and_then(|v| v.as_str()),
-                    Some("queued" | "assigned")
-                )
-        }) {
-            return Ok(());
-        }
         // Keep working a remote unit that failed locally instead of abandoning
         // the coordinator lease and asking for a different unit.
         if let Some(index) = self.units.iter().position(|u| {
@@ -793,11 +844,11 @@ impl Inner {
         }) {
             self.units[index]["status"] = json!("queued");
             self.save()?;
-            return Ok(());
         }
         let cause = self.research_cause.clone();
         match client.lease(&cause, &self.bundle_sha256, self.bundle_generation) {
             Ok(lease) => {
+                self.leased_unit_id = Some(lease.work_unit_id.clone());
                 if (!lease.bundle_sha256.is_empty()
                     && !self.bundle_sha256.is_empty()
                     && lease.bundle_sha256 != self.bundle_sha256)
@@ -917,6 +968,7 @@ impl Inner {
                 }
             }
             Err(RemoteError::NoWork(message)) => {
+                self.leased_unit_id = None;
                 self.coordinator_status =
                     format!("Connected. No work is available right now for this cause. {message}");
                 self.verification_status =
@@ -1654,10 +1706,24 @@ impl Inner {
             self.coordinator_schedules(u)
                 && u.get("status").and_then(|v| v.as_str()) == Some("queued")
                 && !unit_retry_waiting(u)
+                && self.remote_unit_is_leased(u)
         }) {
             return Some((i, "compute".into()));
         }
         None
+    }
+
+    fn remote_unit_is_leased(&self, unit: &Value) -> bool {
+        if self.remote.is_none() || !Self::is_remote(unit) {
+            return true;
+        }
+        match (
+            self.leased_unit_id.as_deref(),
+            unit.get("unitId").and_then(|v| v.as_str()),
+        ) {
+            (Some(leased), Some(unit_id)) => leased == unit_id,
+            _ => false,
+        }
     }
 
     fn begin_execute(&mut self, index: usize, role: &str) -> Result<AssignedJob> {
@@ -1823,21 +1889,32 @@ impl Inner {
                                     self.verification_status =
                                         "This result is waiting for a second independent device to compute the same work unit.".into();
                                 }
+                                self.leased_unit_id = None;
                             }
                             Err(err) => {
                                 let message = err.to_string();
                                 if message.contains("bundle changed")
                                     || message.contains("bundle mismatch")
                                     || message.contains("bundle_sha256 is required")
-                                    || message.contains("no active lease")
                                 {
                                     self.units.remove(index);
+                                    self.leased_unit_id = None;
                                     self.coordinator_status =
                                         "The coordinator published a new workload bundle. This device will reload it and lease fresh work.".into();
                                     self.push_log(&format!(
                                         "{unit_id} dropped after bundle change: {message}"
                                     ));
                                     self.save()?;
+                                } else if message.contains("no active lease") {
+                                    self.recover_submit_without_lease(
+                                        index,
+                                        &unit_id,
+                                        &digest,
+                                        &lane,
+                                        elapsed,
+                                        summary,
+                                        job.bundle_generation,
+                                    )?;
                                 } else {
                                     self.units[index]["status"] = json!("queued");
                                     self.coordinator_status =
@@ -1917,6 +1994,86 @@ impl Inner {
         }
         self.active = None;
         self.save()?;
+        Ok(())
+    }
+
+    fn recover_submit_without_lease(
+        &mut self,
+        index: usize,
+        unit_id: &str,
+        digest: &str,
+        lane: &str,
+        elapsed: u64,
+        summary: &str,
+        bundle_generation: u64,
+    ) -> Result<()> {
+        let Some(client) = self.remote.clone() else {
+            self.units[index]["status"] = json!("queued");
+            return Ok(());
+        };
+        self.push_log(&format!(
+            "{unit_id} submit lost its lease; requesting the coordinator lease again"
+        ));
+        match client.lease(
+            &self.research_cause,
+            &self.bundle_sha256,
+            self.bundle_generation,
+        ) {
+            Ok(lease) if lease.work_unit_id == unit_id => {
+                self.leased_unit_id = Some(unit_id.to_string());
+                match client.submit(
+                    unit_id,
+                    digest,
+                    lane,
+                    elapsed,
+                    summary,
+                    &self.bundle_sha256,
+                    bundle_generation,
+                ) {
+                    Ok(outcome) => {
+                        self.leased_unit_id = None;
+                        if outcome.status == "verified" {
+                            self.units[index]["status"] = json!("unverified");
+                            self.mark_remote_verified(
+                                index,
+                                outcome.result_sha256.as_deref().unwrap_or(digest),
+                            )?;
+                        } else {
+                            self.units[index]["status"] = json!("awaiting_quorum");
+                            self.verification_status =
+                                "This result is waiting for a second independent device to compute the same work unit.".into();
+                        }
+                    }
+                    Err(err) => {
+                        self.units[index]["status"] = json!("queued");
+                        self.coordinator_status = format!("Could not submit the result: {err}");
+                        self.push_log(&format!("{unit_id} submit failed after re-lease: {err}"));
+                    }
+                }
+            }
+            Ok(lease) => {
+                self.leased_unit_id = Some(lease.work_unit_id.clone());
+                if let Ok(status) = client.unit_status(unit_id) {
+                    if status.get("status").and_then(|v| v.as_str()) == Some("verified") {
+                        let verified = status
+                            .get("verified_sha256")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(digest);
+                        self.mark_remote_verified(index, verified)?;
+                        return Ok(());
+                    }
+                }
+                self.units[index]["status"] = json!("queued");
+                self.coordinator_status = format!(
+                    "The coordinator leased {} instead of {unit_id}. This device will compute the leased unit.",
+                    lease.work_unit_id
+                );
+            }
+            Err(err) => {
+                self.units[index]["status"] = json!("queued");
+                self.coordinator_status = format!("Could not renew the lease for {unit_id}: {err}");
+            }
+        }
         Ok(())
     }
 
@@ -2429,6 +2586,10 @@ pub fn is_download_failure(error: &str) -> bool {
         || lower.contains("failed to fetch")
         || lower.contains("dataset url missing")
         || lower.contains("error sending request")
+        || lower.contains("error decoding response body")
+        || lower.contains("operation timed out")
+        || lower.contains("request timed out")
+        || lower.contains("deadline has elapsed")
         || lower.contains("missing a download url")
         || (lower.contains("physionet.org/files/chbmit")
             && (lower.contains("ds00") || lower.contains("nm00") || lower.contains("siena")))
