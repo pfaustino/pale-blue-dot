@@ -40,19 +40,21 @@ the same health check in the dashboard.
 | `PBD_UPSTREAM_MANIFEST_URL` | empty | Optional upstream manifest to merge into `GET /boinc-manifest.json`. |
 | `PBD_PUBLIC_BASE_URL` | empty | Public URL written into the manifest. If empty, the request Host is used. |
 | `PBD_LEASE_TTL_SEC` | `120` | Seconds before an unfinished lease returns to the queue. |
+| `PBD_LEASE_AUDIT_SEC` | `60` | How often the coordinator audits live leases and refreshes the in-memory lease metrics. |
+| `PBD_LEASE_AUDIT_MAX_PER_DEVICE` | `2` | Warn when one device holds more than this many active leases at once. |
 | `PBD_BUNDLE_REFRESH_SEC` | `60` | How often a release-backed coordinator checks `pilot-latest` for a new bundle. No Railway change is required. |
 | `PBD_ADMIN_TOKEN` | empty | Shared secret for the read-only admin dashboard. If unset, `/admin/api/*` returns 503. |
 
 ### What the coordinator serves
 
-- `GET /health` — Railway health check.
+- `GET /health` — Railway health check. Also reports in-memory `live_leases`, `active_leases_per_device_avg`, and `active_leases_per_device_max` without taking the store lock.
 - `GET /boinc-manifest.json` — workload URL, SHA-256, causes, endpoints.
 - `GET /workloads/pale-blue-dot-workloads.zip` — runtime bundle.
 - `GET /workloads/pale-blue-dot-workloads.zip.sha256` — checksum.
 - `POST /api/boinc/register` — `device_id`, `contributor_id`, capabilities, optional `cause_id`.
-- `POST /api/boinc/lease` — next unit for `causeId`. Stay-on-cause is strict. Two replicas of one unit go to two different `device_id`s. The runner must send `bundle_sha256` for the workload bundle it actually loaded.
-- `POST /api/boinc/submit` — result hash. Two matching hashes verify the unit. A mismatch opens a third tie-breaker replica. `bundle_sha256` must match the loaded bundle.
-- `GET /api/boinc/stats` — active volunteers, verified units, quorum pass rate, per-cause progress, recent verified results.
+- `POST /api/boinc/lease` — next unit for `causeId`. Stay-on-cause is strict. Two replicas of one unit go to two different `device_id`s. A device holds at most one live lease; a repeat request returns and renews that lease. The runner must send `bundle_sha256` for the workload bundle it actually loaded.
+- `POST /api/boinc/submit` — result hash. An accepted submit releases the lease immediately. Two matching hashes verify the unit. A mismatch opens a third tie-breaker replica. `bundle_sha256` must match the loaded bundle.
+- `GET /api/boinc/stats` — active volunteers, verified units, quorum pass rate, per-cause progress, recent verified results, and live-lease metrics (`live_leases`, average and max active leases per device).
 - `GET /admin` — read-only admin page. The page asks for `PBD_ADMIN_TOKEN` and keeps it in memory only.
 - `GET /admin/api/clients` — paginated device list. Optional filters: `online`, `cause`, `lane`, `page`, `page_size`. Requires `Authorization: Bearer $PBD_ADMIN_TOKEN`.
 - `GET /admin/api/clients/{device_id}` — one device, recent results, and quorum history. Same bearer token.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import time
@@ -39,6 +40,8 @@ from coordinator.workloads import (
     unit_labels,
 )
 
+LOGGER = logging.getLogger("pbd.coordinator")
+
 
 class CoordinatorApp:
     def __init__(
@@ -51,6 +54,8 @@ class CoordinatorApp:
         release_manifest_url_override: str = "",
         release_bundle_url_override: str = "",
         force_release_bundle: bool = False,
+        lease_audit_interval_sec: float | None = None,
+        lease_audit_max_per_device: int | None = None,
     ):
         self.data_dir = data_dir
         self.public_base_url = public_base_url.rstrip("/")
@@ -64,6 +69,18 @@ class CoordinatorApp:
         self._bundle_lock = threading.RLock()
         self._refresh_stop = threading.Event()
         self._refresh_thread: threading.Thread | None = None
+        self.lease_audit_interval_sec = (
+            float(lease_audit_interval_sec)
+            if lease_audit_interval_sec is not None
+            else _env_float("PBD_LEASE_AUDIT_SEC", 0.0)
+        )
+        self.lease_audit_max_per_device = (
+            int(lease_audit_max_per_device)
+            if lease_audit_max_per_device is not None
+            else _env_int("PBD_LEASE_AUDIT_MAX_PER_DEVICE", 2)
+        )
+        self._audit_stop = threading.Event()
+        self._audit_thread: threading.Thread | None = None
         previous_disk_sha = self._previous_disk_sha(data_dir)
         previous_zip = data_dir / BUNDLE_NAME
         previous_fingerprints = (
@@ -100,6 +117,9 @@ class CoordinatorApp:
         )
         if self.refresh_interval_sec > 0:
             self.start_bundle_refresh()
+        self.store.refresh_lease_metrics()
+        if self.lease_audit_interval_sec > 0:
+            self.start_lease_audit()
 
     def _previous_disk_sha(self, data_dir: Path) -> str:
         sha_path = data_dir / f"{BUNDLE_NAME}.sha256"
@@ -256,11 +276,50 @@ class CoordinatorApp:
             manifest["bundle_generation"] = self.store.generation
             return self.zip_sha256, self.zip_bytes, manifest
 
+    def start_lease_audit(self) -> None:
+        if self._audit_thread is not None:
+            return
+        self._audit_stop.clear()
+        self._audit_thread = threading.Thread(
+            target=self._audit_loop, name="lease-audit", daemon=True
+        )
+        self._audit_thread.start()
+
+    def _audit_loop(self) -> None:
+        while not self._audit_stop.wait(self.lease_audit_interval_sec):
+            try:
+                self.run_lease_audit()
+            except Exception as exc:  # noqa: BLE001 - audit must not take down the coordinator
+                LOGGER.warning("lease audit failed: %s", exc)
+
+    def run_lease_audit(self) -> dict[str, Any]:
+        report = self.store.audit_leases(self.lease_audit_max_per_device)
+        LOGGER.info(
+            "lease audit: live_leases=%s devices=%s avg=%.2f max=%s threshold=%s",
+            report["live_leases"],
+            report["devices_with_leases"],
+            report["active_leases_per_device_avg"],
+            report["active_leases_per_device_max"],
+            report["threshold"],
+        )
+        for offender in report["offenders"]:
+            LOGGER.warning(
+                "lease audit WARNING: device %s holds %s active leases (threshold %s)",
+                offender["device_id"],
+                offender["active_leases"],
+                report["threshold"],
+            )
+        return report
+
     def close(self) -> None:
         self._refresh_stop.set()
+        self._audit_stop.set()
         if self._refresh_thread is not None:
             self._refresh_thread.join(timeout=2)
             self._refresh_thread = None
+        if self._audit_thread is not None:
+            self._audit_thread.join(timeout=2)
+            self._audit_thread = None
         self.planner.close()
         self.store.close()
 
@@ -480,11 +539,15 @@ def make_handler(app: CoordinatorApp):
                 if path == "/health":
                     # Keep the Railway probe independent of catalog expansion and
                     # of lease/stats work that may hold the bundle or store lock.
+                    metrics = app.store.lease_metrics_snapshot()
                     health = {
                         "ok": True,
                         "service": "pbd-boinc-coordinator",
                         "catalog_expanding": bool(app.store.catalog_expanding),
                         "catalog_ready": bool(app.store.catalog_ready),
+                        "live_leases": metrics["live_leases"],
+                        "active_leases_per_device_avg": metrics["active_leases_per_device_avg"],
+                        "active_leases_per_device_max": metrics["active_leases_per_device_max"],
                     }
                     self._json(200, health)
                     return
@@ -590,6 +653,26 @@ def serve(host: str, port: int, app: CoordinatorApp) -> ThreadingHTTPServer:
     return server
 
 
+def _env_float(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
 def app_from_env() -> CoordinatorApp:
     data_dir = Path(os.environ.get("PBD_DATA_DIR") or "/data")
     try:
@@ -609,4 +692,6 @@ def app_from_env() -> CoordinatorApp:
         public_base_url=os.environ.get("PBD_PUBLIC_BASE_URL") or "",
         upstream_manifest_url=os.environ.get("PBD_UPSTREAM_MANIFEST_URL") or "",
         refresh_interval_sec=refresh_interval,
+        lease_audit_interval_sec=_env_float("PBD_LEASE_AUDIT_SEC", 60.0),
+        lease_audit_max_per_device=_env_int("PBD_LEASE_AUDIT_MAX_PER_DEVICE", 2),
     )

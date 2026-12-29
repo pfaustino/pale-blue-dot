@@ -252,6 +252,36 @@ class AdminDashboardTests(unittest.TestCase):
         self.assertIn("lease_renewed", kinds)
         self.assertIn("lease_expired", kinds)
 
+    def test_submit_drops_lease_from_admin_views(self) -> None:
+        self.register("dev-a", "contrib-a", "lung-cancer")
+        lease = self.lease("dev-a", "lung-cancer")
+        status, live, _headers = self.admin("/admin/api/leases")
+        self.assertEqual(status, 200, live)
+        self.assertEqual(live["live_leases"], 1)
+        status, clients, _headers = self.admin("/admin/api/clients")
+        row = next(item for item in clients["clients"] if item["device_id"] == "dev-a")
+        self.assertEqual(row["current_lease_count"], 1)
+        self.submit(lease, DUMMY_A, "contrib-a")
+        status, live, _headers = self.admin("/admin/api/leases")
+        self.assertEqual(status, 200, live)
+        self.assertEqual(live["live_leases"], 0)
+        status, clients, _headers = self.admin("/admin/api/clients")
+        row = next(item for item in clients["clients"] if item["device_id"] == "dev-a")
+        self.assertEqual(row["current_lease_count"], 0)
+        self.assertIsNone(row["current_work_unit_id"])
+        status, detail, _headers = self.admin("/admin/api/clients/dev-a")
+        self.assertEqual(status, 200, detail)
+        self.assertEqual(detail["live_leases"], [])
+        replica = self.app.store._conn.execute(
+            """
+            SELECT status, lease_expires_at FROM replicas
+            WHERE work_unit_id = ? AND device_id = 'dev-a'
+            """,
+            (lease["work_unit_id"],),
+        ).fetchone()
+        self.assertEqual(replica["status"], "submitted")
+        self.assertIsNone(replica["lease_expires_at"])
+
     def test_matches_and_mismatches_appear_on_device_rows(self) -> None:
         self.register("dev-a", "contrib-a", "alzheimers")
         self.register("dev-b", "contrib-b", "alzheimers")
