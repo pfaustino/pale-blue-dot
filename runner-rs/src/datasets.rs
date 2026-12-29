@@ -2,8 +2,11 @@ use crate::canonical::sha256_hex;
 use crate::paths::{ensure_dir, fixture_path};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
-use std::fs;
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct DatasetFile {
@@ -12,19 +15,27 @@ pub struct DatasetFile {
     pub url: Option<String>,
 }
 
-pub fn fetch_buffer(url: &str) -> Result<Vec<u8>> {
-    let client = reqwest::blocking::Client::builder()
+fn fetch_client(timeout: Duration) -> Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder()
         .user_agent("PaleBlueDotRunner/0.1")
-        .timeout(std::time::Duration::from_secs(120))
+        .connect_timeout(Duration::from_secs(30))
+        .timeout(timeout)
         .redirect(reqwest::redirect::Policy::limited(8))
-        .build()?;
+        .build()?)
+}
+
+pub fn fetch_buffer(url: &str) -> Result<Vec<u8>> {
+    let client = fetch_client(Duration::from_secs(120))?;
     let mut last_err = None;
     for attempt in 0..5 {
         match client.get(url).send() {
             Ok(response) => {
                 let status = response.status();
                 if status.is_success() {
-                    return Ok(response.bytes()?.to_vec());
+                    return match response.bytes() {
+                        Ok(bytes) => Ok(bytes.to_vec()),
+                        Err(err) => Err(anyhow!("error decoding response body for {url}: {err}")),
+                    };
                 }
                 let retryable = status.is_server_error() || status.as_u16() == 429;
                 last_err = Some(anyhow!("HTTP {} for {url}", status));
@@ -33,7 +44,58 @@ pub fn fetch_buffer(url: &str) -> Result<Vec<u8>> {
                 }
             }
             Err(err) => {
-                last_err = Some(anyhow!(err));
+                last_err = Some(anyhow!("error sending request for {url}: {err}"));
+                if attempt == 4 {
+                    break;
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400 * 2u64.pow(attempt)));
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("failed to fetch {url}")))
+}
+
+pub fn fetch_to_path(url: &str, dest: &Path) -> Result<String> {
+    // Dataset files can be multi-gigabyte EEG recordings. Stream them to disk
+    // and allow a long transfer window instead of buffering the whole body.
+    let client = fetch_client(Duration::from_secs(30 * 60))?;
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match client.get(url).send() {
+            Ok(mut response) => {
+                let status = response.status();
+                if status.is_success() {
+                    let tmp = dest.with_extension("part");
+                    let mut file = File::create(&tmp)?;
+                    let mut hasher = Sha256::new();
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        let n = match response.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(n) => n,
+                            Err(err) => {
+                                let _ = fs::remove_file(&tmp);
+                                return Err(anyhow!(
+                                    "error decoding response body for {url}: {err}"
+                                ));
+                            }
+                        };
+                        hasher.update(&buf[..n]);
+                        file.write_all(&buf[..n])?;
+                    }
+                    file.flush()?;
+                    drop(file);
+                    fs::rename(&tmp, dest)?;
+                    return Ok(hex::encode(hasher.finalize()));
+                }
+                let retryable = status.is_server_error() || status.as_u16() == 429;
+                last_err = Some(anyhow!("HTTP {} for {url}", status));
+                if !retryable || attempt == 4 {
+                    break;
+                }
+            }
+            Err(err) => {
+                last_err = Some(anyhow!("error sending request for {url}: {err}"));
                 if attempt == 4 {
                     break;
                 }
@@ -90,14 +152,13 @@ pub fn get_dataset(
         });
     }
     let url = url.ok_or_else(|| anyhow!("dataset URL missing for {file_name}"))?;
-    let buf = fetch_buffer(url)?;
-    let digest = sha256_hex(&buf);
+    let digest = fetch_to_path(url, &dest)?;
     if let Some(expected) = expected_sha256 {
         if digest != expected {
+            let _ = fs::remove_file(&dest);
             return Err(anyhow!("SHA-256 mismatch for {file_name}: got {digest}"));
         }
     }
-    fs::write(&dest, &buf)?;
     write_manifest(&cause_dir, file_name, url, &digest)?;
     Ok(DatasetFile {
         path: dest,

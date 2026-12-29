@@ -616,6 +616,7 @@ class Store:
             """,
             (now,),
         ).fetchall()
+        touched: set[str] = set()
         for row in expired:
             self._conn.execute(
                 """
@@ -631,6 +632,41 @@ class Store:
                 "lease_expired",
                 {"device_id": row["device_id"], "replica_id": row["replica_id"]},
                 now,
+            )
+            touched.add(str(row["work_unit_id"]))
+        for work_unit_id in touched:
+            self._refresh_unit_lease_status_locked(work_unit_id)
+
+    def _refresh_unit_lease_status_locked(self, work_unit_id: str) -> None:
+        unit = self._conn.execute(
+            """
+            SELECT status FROM work_units
+            WHERE work_unit_id = ? AND IFNULL(archived, 0) = 0
+            """,
+            (work_unit_id,),
+        ).fetchone()
+        if unit is None:
+            return
+        current = str(unit["status"] or "")
+        if current in ("verified", "quarantine", "tiebreak"):
+            return
+        counts = self._conn.execute(
+            """
+            SELECT
+                SUM(CASE WHEN status = 'submitted' THEN 1 ELSE 0 END) AS submitted,
+                SUM(CASE WHEN status = 'leased' THEN 1 ELSE 0 END) AS leased
+            FROM replicas
+            WHERE work_unit_id = ?
+            """,
+            (work_unit_id,),
+        ).fetchone()
+        submitted = int(counts["submitted"] or 0)
+        leased = int(counts["leased"] or 0)
+        next_status = "leased" if submitted or leased else "open"
+        if next_status != current:
+            self._conn.execute(
+                "UPDATE work_units SET status = ? WHERE work_unit_id = ?",
+                (next_status, work_unit_id),
             )
 
     def _event(self, work_unit_id: str, kind: str, detail: dict, now: float) -> None:
@@ -1279,6 +1315,40 @@ class Store:
         }
 
     def _find_lease_unit_locked(self, cause_id: str, device_id: str) -> sqlite3.Row | None:
+        # Pair first: a second device should take a unit that already has one
+        # submitted replica, even if a previous lease expired and left the unit
+        # marked open. Then finish leased/tiebreak work, then open units.
+        row = self._conn.execute(
+            """
+            SELECT work_unit_id, payload_json, cause_id
+            FROM work_units
+            WHERE cause_id = ?
+              AND archived = 0
+              AND status IN ('open', 'leased', 'tiebreak')
+              AND EXISTS (
+                SELECT 1 FROM replicas submitted
+                WHERE submitted.work_unit_id = work_units.work_unit_id
+                  AND submitted.status = 'submitted'
+                  AND IFNULL(submitted.device_id, '') != ?
+              )
+              AND EXISTS (
+                SELECT 1 FROM replicas r
+                WHERE r.work_unit_id = work_units.work_unit_id
+                  AND r.status = 'available'
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM replicas other
+                WHERE other.work_unit_id = work_units.work_unit_id
+                  AND other.device_id = ?
+                  AND other.status IN ('leased', 'submitted')
+              )
+            ORDER BY created_at ASC, work_unit_id ASC
+            LIMIT 1
+            """,
+            (cause_id, device_id, device_id),
+        ).fetchone()
+        if row is not None:
+            return row
         for statuses in (("leased", "tiebreak"), ("open",)):
             placeholders = ",".join("?" for _ in statuses)
             row = self._conn.execute(

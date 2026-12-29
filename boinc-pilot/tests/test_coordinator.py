@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from coordinator.app import CoordinatorApp, serve  # noqa: E402
-from coordinator.catalog import sweep_chunk  # noqa: E402
+from coordinator.catalog import fetch_text, sweep_chunk  # noqa: E402
 from coordinator.planner import CatalogPlanner  # noqa: E402
 from coordinator.store import Store  # noqa: E402
 from coordinator.workloads import CAUSE_IDS, sha256_file, unit_labels, units_for_tier  # noqa: E402
@@ -442,6 +442,35 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(status, 200, again)
         self.assertNotEqual(again["work_unit_id"], lease["work_unit_id"])
 
+    def test_second_device_pairs_onto_waiting_replica_after_first_moves_on(self) -> None:
+        self.register("dev-a", "contrib-a", "lung-cancer")
+        self.register("dev-b", "contrib-b", "lung-cancer")
+        status, lease_a = self.lease("dev-a", "lung-cancer")
+        self.assertEqual(status, 200, lease_a)
+        status, submitted = self.submit(lease_a, DUMMY_A, "contrib-a")
+        self.assertEqual(status, 200, submitted)
+        status, lease_a_next = self.lease("dev-a", "lung-cancer")
+        self.assertEqual(status, 200, lease_a_next)
+        self.assertNotEqual(lease_a_next["work_unit_id"], lease_a["work_unit_id"])
+        status, lease_b = self.lease("dev-b", "lung-cancer")
+        self.assertEqual(status, 200, lease_b)
+        self.assertEqual(lease_b["work_unit_id"], lease_a["work_unit_id"])
+        self.assertNotEqual(lease_b["replica_slot"], lease_a["replica_slot"])
+        status, verified = self.submit(lease_b, DUMMY_A, "contrib-b")
+        self.assertEqual(status, 200, verified)
+        self.assertEqual(verified["status"], "verified")
+
+    def test_expired_lease_without_submit_reopens_unit(self) -> None:
+        self.register("dev-a", "contrib-a", "climate-oceans")
+        status, lease = self.lease("dev-a", "climate-oceans")
+        self.assertEqual(status, 200, lease)
+        time.sleep(1.2)
+        status, unit = self.client.request("GET", f"/api/boinc/unit/{lease['work_unit_id']}")
+        self.assertEqual(status, 200, unit)
+        self.assertEqual(unit["status"], "open")
+        self.assertEqual(unit["submitted"], 0)
+        self.assertTrue(all(row["status"] == "available" for row in unit["replicas"]))
+
     def test_repeat_lease_returns_existing_unit_lease(self) -> None:
         self.register("dev-a", "contrib-a", "lung-cancer")
         self.register("dev-b", "contrib-b", "lung-cancer")
@@ -769,6 +798,34 @@ class OnlineCoordinatorTests(unittest.TestCase):
             app.close()
             tmp.cleanup()
             os.environ["PBD_OFFLINE"] = "1"
+
+
+class CatalogFetchBudgetTests(unittest.TestCase):
+    def test_hung_catalog_fetch_fails_within_budget(self) -> None:
+        class HangHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                time.sleep(5)
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A003
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), HangHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        started = time.time()
+        try:
+            with self.assertRaises(RuntimeError):
+                fetch_text(
+                    f"http://{host}:{port}/hang",
+                    timeout=30,
+                    attempts=5,
+                    budget_sec=1.5,
+                )
+            self.assertLess(time.time() - started, 4.0)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 def _rewrite_bundle(src_zip: Path, dest_dir: Path, slice_id: str) -> tuple[Path, Path, str]:
