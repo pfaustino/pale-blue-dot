@@ -34,10 +34,10 @@ class Store:
         self.db_path = self.data_dir / "coordinator.sqlite"
         self.ledger_path = self.data_dir / "verified.jsonl"
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._stats_cache: dict[str, Any] | None = None
+        self._stats_cache_at = 0.0
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=5)
+        self._configure_connection()
         self._init_schema()
         if units is None:
             units = seed_units_from_project(project) if project is not None else []
@@ -57,45 +57,26 @@ class Store:
         with self._lock:
             self._expire_leases(now)
             self._conn.commit()
-            row = self._conn.execute(
-                """
-                SELECT 1
-                FROM replicas r
-                JOIN work_units u ON u.work_unit_id = r.work_unit_id
-                WHERE u.cause_id = ?
-                  AND IFNULL(u.archived, 0) = 0
-                  AND u.status IN ('open', 'leased', 'tiebreak')
-                  AND r.status = 'available'
-                  AND NOT EXISTS (
-                    SELECT 1 FROM replicas other
-                    WHERE other.work_unit_id = r.work_unit_id
-                      AND other.device_id = ?
-                      AND other.status IN ('leased', 'submitted')
-                  )
-                LIMIT 1
-                """,
-                (cause_id, device_id),
-            ).fetchone()
+            row = self._find_lease_unit_locked(cause_id, device_id)
         return row is not None
 
     def materialized_counts(self) -> dict[str, dict[int, int]]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT cause_id, payload_json FROM work_units WHERE IFNULL(archived, 0) = 0"
+                """
+                SELECT cause_id, CAST(json_extract(payload_json, '$.tier') AS INTEGER) AS tier, COUNT(*) AS n
+                FROM work_units
+                WHERE archived = 0
+                GROUP BY cause_id, tier
+                """
             ).fetchall()
         counts: dict[str, dict[int, int]] = {}
         for row in rows:
-            try:
-                payload = json.loads(row["payload_json"])
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(payload, dict):
-                continue
-            tier = int(payload.get("tier") or 0)
+            tier = int(row["tier"] or 0)
             if tier <= 0:
                 continue
             cause_counts = counts.setdefault(row["cause_id"], {})
-            cause_counts[tier] = cause_counts.get(tier, 0) + 1
+            cause_counts[tier] = int(row["n"])
         return counts
 
     def add_units(self, units: list[dict[str, Any]]) -> int:
@@ -104,6 +85,17 @@ class Store:
             self._seed_if_empty(units)
             after = self._conn.execute("SELECT COUNT(*) FROM work_units").fetchone()[0]
         return after - before
+
+    def _invalidate_stats_cache(self) -> None:
+        self._stats_cache = None
+        self._stats_cache_at = 0.0
+
+    def _configure_connection(self) -> None:
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.execute("PRAGMA synchronous=NORMAL")
 
     def close(self) -> None:
         with self._lock:
@@ -127,10 +119,8 @@ class Store:
                 extra = Path(str(self.db_path) + suffix)
                 if extra.exists():
                     extra.unlink()
-            self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
-            self._conn.row_factory = sqlite3.Row
-            self._conn.execute("PRAGMA journal_mode=WAL")
-            self._conn.execute("PRAGMA foreign_keys=ON")
+            self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=5)
+            self._configure_connection()
             self.bundle_sha256 = self._meta_get("bundle_sha256")
             try:
                 self.generation = int(self._meta_get("generation") or "0")
@@ -226,8 +216,16 @@ class Store:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_replicas_device_submitted ON replicas(device_id, submitted_at)"
         )
+        # The broad (status, lease_expires_at) index makes SQLite scan every
+        # available replica for the old lease query. Keep a partial index for
+        # live leases only, and drop the harmful one if a previous build created it.
+        self._conn.execute("DROP INDEX IF EXISTS idx_replicas_status_expires")
         self._conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_replicas_status_expires ON replicas(status, lease_expires_at)"
+            """
+            CREATE INDEX IF NOT EXISTS idx_replicas_leased_expires
+            ON replicas(lease_expires_at)
+            WHERE status = 'leased'
+            """
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_volunteers_last_seen ON volunteers(last_seen)"
@@ -240,6 +238,20 @@ class Store:
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_quorum_events_kind_created ON quorum_events(kind, created_at)"
+        )
+        # Lease selection walks units by cause. Without these, SQLite can scan
+        # every available replica and sort the result while holding the store lock.
+        self._conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_work_units_cause_status_created
+            ON work_units(cause_id, archived, status, created_at, work_unit_id)
+            """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_replicas_unit_status ON replicas(work_unit_id, status)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_work_units_archived_status ON work_units(archived, status)"
         )
 
     def _meta_get(self, key: str) -> str:
@@ -574,15 +586,13 @@ class Store:
                 self._reseed()
                 count = 0
         now = time.time()
-        existing = {
-            row["work_unit_id"]
-            for row in self._conn.execute(
-                "SELECT work_unit_id FROM work_units WHERE IFNULL(archived, 0) = 0"
-            ).fetchall()
-        }
         added = 0
         for unit in units:
-            if unit["work_unit_id"] in existing:
+            exists = self._conn.execute(
+                "SELECT 1 FROM work_units WHERE work_unit_id = ?",
+                (unit["work_unit_id"],),
+            ).fetchone()
+            if exists:
                 continue
             self._insert_unit(unit, now)
             added += 1
@@ -632,6 +642,7 @@ class Store:
         cause_id = body.get("cause_id") or body.get("causeId")
         now = time.time()
         with self._lock:
+            self._invalidate_stats_cache()
             existing = self._conn.execute(
                 "SELECT cause_id FROM volunteers WHERE device_id = ?", (device_id,)
             ).fetchone()
@@ -705,6 +716,7 @@ class Store:
             raise CoordinatorError(400, "causeId is required")
         now = time.time()
         with self._lock:
+            self._invalidate_stats_cache()
             self._require_client_bundle(body)
             self._expire_leases(now)
             volunteer = self._conn.execute(
@@ -730,30 +742,7 @@ class Store:
                 )
 
             # Prefer a unit that already has one submitted replica from another device.
-            candidate = self._conn.execute(
-                """
-                SELECT r.replica_id, r.work_unit_id, r.slot, u.payload_json, u.cause_id
-                FROM replicas r
-                JOIN work_units u ON u.work_unit_id = r.work_unit_id
-                WHERE u.cause_id = ?
-                  AND IFNULL(u.archived, 0) = 0
-                  AND u.status IN ('open', 'leased', 'tiebreak')
-                  AND r.status = 'available'
-                  AND NOT EXISTS (
-                    SELECT 1 FROM replicas other
-                    WHERE other.work_unit_id = r.work_unit_id
-                      AND other.device_id = ?
-                      AND other.status IN ('leased', 'submitted')
-                  )
-                ORDER BY (
-                    SELECT COUNT(*) FROM replicas s
-                    WHERE s.work_unit_id = r.work_unit_id
-                      AND s.status IN ('leased', 'submitted')
-                ) DESC, u.created_at ASC, r.work_unit_id ASC, r.slot ASC
-                LIMIT 1
-                """,
-                (cause_id, device_id),
-            ).fetchone()
+            candidate = self._find_lease_candidate_locked(cause_id, device_id)
             if candidate is None:
                 self._conn.commit()
                 raise CoordinatorError(404, f"no work available for cause {cause_id}")
@@ -801,6 +790,7 @@ class Store:
         device_id = _require(body, "device_id")
         now = time.time()
         with self._lock:
+            self._invalidate_stats_cache()
             self._expire_leases(now)
             replica = self._conn.execute(
                 """
@@ -892,6 +882,7 @@ class Store:
         summary = body.get("summary") or ""
         now = time.time()
         with self._lock:
+            self._invalidate_stats_cache()
             self._require_client_bundle(body)
             self._expire_leases(now)
             replica = self._conn.execute(
@@ -1077,6 +1068,15 @@ class Store:
     def stats(self, active_window_sec: int = 300) -> dict[str, Any]:
         now = time.time()
         with self._lock:
+            cached = self._stats_cache
+            if (
+                cached is not None
+                and cached.get("active_window_sec") == active_window_sec
+                and now - self._stats_cache_at < 2.0
+            ):
+                payload = dict(cached)
+                payload.pop("active_window_sec", None)
+                return payload
             self._expire_leases(now)
             self._conn.commit()
             active = self._conn.execute(
@@ -1125,7 +1125,7 @@ class Store:
                 for line in lines[-10:]:
                     if line.strip():
                         recent.append(json.loads(line))
-        return {
+        result = {
             "active_volunteers": active,
             "registered_volunteers": volunteers,
             "verified_work_units": verified,
@@ -1141,6 +1141,65 @@ class Store:
             "catalog_expanding": self.catalog_expanding,
             "catalog_ready": self.catalog_ready,
             "catalog_error": self.catalog_error,
+        }
+        cached = dict(result)
+        cached["active_window_sec"] = active_window_sec
+        self._stats_cache = cached
+        self._stats_cache_at = now
+        return result
+
+    def _find_lease_unit_locked(self, cause_id: str, device_id: str) -> sqlite3.Row | None:
+        for statuses in (("leased", "tiebreak"), ("open",)):
+            placeholders = ",".join("?" for _ in statuses)
+            row = self._conn.execute(
+                f"""
+                SELECT work_unit_id, payload_json, cause_id
+                FROM work_units
+                WHERE cause_id = ?
+                  AND archived = 0
+                  AND status IN ({placeholders})
+                  AND EXISTS (
+                    SELECT 1 FROM replicas r
+                    WHERE r.work_unit_id = work_units.work_unit_id
+                      AND r.status = 'available'
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM replicas other
+                    WHERE other.work_unit_id = work_units.work_unit_id
+                      AND other.device_id = ?
+                      AND other.status IN ('leased', 'submitted')
+                  )
+                ORDER BY created_at ASC, work_unit_id ASC
+                LIMIT 1
+                """,
+                (cause_id, *statuses, device_id),
+            ).fetchone()
+            if row is not None:
+                return row
+        return None
+
+    def _find_lease_candidate_locked(self, cause_id: str, device_id: str) -> dict[str, Any] | None:
+        unit = self._find_lease_unit_locked(cause_id, device_id)
+        if unit is None:
+            return None
+        replica = self._conn.execute(
+            """
+            SELECT replica_id, slot
+            FROM replicas
+            WHERE work_unit_id = ? AND status = 'available'
+            ORDER BY slot ASC
+            LIMIT 1
+            """,
+            (unit["work_unit_id"],),
+        ).fetchone()
+        if replica is None:
+            return None
+        return {
+            "replica_id": replica["replica_id"],
+            "work_unit_id": unit["work_unit_id"],
+            "slot": replica["slot"],
+            "payload_json": unit["payload_json"],
+            "cause_id": unit["cause_id"],
         }
 
     def ledger_records(self) -> list[dict[str, Any]]:

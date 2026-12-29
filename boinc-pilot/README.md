@@ -82,6 +82,11 @@ A device is online when `last_seen` is within 300 seconds, matching
 `GET /api/boinc/stats`. The runner does not yet report a version or commit, so
 the dashboard shows version as unknown.
 
+On startup the coordinator also drops `idx_replicas_status_expires` if that
+index is present and creates the lease-selection indexes. That migration is
+idempotent and does not require a manual production step. `GET /health` does
+not take the bundle lock or touch SQLite.
+
 When the Railway image cannot pack locally, the coordinator downloads the
 `pilot-latest` manifest and zip at startup and then polls that release in the
 background. A refresh is adopted only when the zip SHA-256 matches the
