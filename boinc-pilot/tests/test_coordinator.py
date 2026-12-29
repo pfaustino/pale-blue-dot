@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from coordinator.app import CoordinatorApp, serve  # noqa: E402
-from coordinator.catalog import sweep_chunk  # noqa: E402
+from coordinator.catalog import fetch_text, sweep_chunk  # noqa: E402
 from coordinator.planner import CatalogPlanner  # noqa: E402
 from coordinator.store import Store  # noqa: E402
 from coordinator.workloads import CAUSE_IDS, sha256_file, unit_labels, units_for_tier  # noqa: E402
@@ -798,6 +798,34 @@ class OnlineCoordinatorTests(unittest.TestCase):
             app.close()
             tmp.cleanup()
             os.environ["PBD_OFFLINE"] = "1"
+
+
+class CatalogFetchBudgetTests(unittest.TestCase):
+    def test_hung_catalog_fetch_fails_within_budget(self) -> None:
+        class HangHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                time.sleep(5)
+
+            def log_message(self, format: str, *args) -> None:  # noqa: A003
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), HangHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        host, port = server.server_address
+        started = time.time()
+        try:
+            with self.assertRaises(RuntimeError):
+                fetch_text(
+                    f"http://{host}:{port}/hang",
+                    timeout=30,
+                    attempts=5,
+                    budget_sec=1.5,
+                )
+            self.assertLess(time.time() - started, 4.0)
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 def _rewrite_bundle(src_zip: Path, dest_dir: Path, slice_id: str) -> tuple[Path, Path, str]:

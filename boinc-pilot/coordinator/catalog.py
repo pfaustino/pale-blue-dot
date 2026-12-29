@@ -17,15 +17,32 @@ _FETCH_CACHE: dict[str, bytes] = {}
 _CHEMBL_CACHE: dict[str, list[dict[str, Any]]] = {}
 
 
-def fetch_bytes(url: str, timeout: int = 120, attempts: int = 5) -> bytes:
+def fetch_bytes(
+    url: str,
+    timeout: int = 120,
+    attempts: int = 5,
+    budget_sec: float | None = 90,
+) -> bytes:
+    """Fetch a catalog URL without letting one hung upstream outlast catalog startup.
+
+    A single URL used to retry for timeout * attempts, which can exceed the
+    300 s live-catalog wait while catalog_error is still empty. Cap the whole
+    call so counting can fail, record the error, and retry.
+    """
     cached = _FETCH_CACHE.get(url)
     if cached is not None:
         return cached
     last_error: Exception | None = None
+    deadline = None if budget_sec is None else time.time() + max(1.0, float(budget_sec))
     for attempt in range(attempts):
+        if deadline is not None and time.time() >= deadline:
+            break
         try:
+            req_timeout = float(timeout)
+            if deadline is not None:
+                req_timeout = max(1.0, min(req_timeout, deadline - time.time()))
             req = urllib.request.Request(url, headers={"User-Agent": "PaleBlueDotCoordinator/1"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                 payload = resp.read()
                 _FETCH_CACHE[url] = payload
                 return payload
@@ -33,12 +50,23 @@ def fetch_bytes(url: str, timeout: int = 120, attempts: int = 5) -> bytes:
             last_error = exc
             if attempt == attempts - 1:
                 break
-            time.sleep(1.5 * (2 ** attempt))
+            delay = 1.5 * (2 ** attempt)
+            if deadline is not None:
+                delay = min(delay, max(0.0, deadline - time.time()))
+            if delay > 0:
+                time.sleep(delay)
     raise RuntimeError(f"failed to fetch catalog {url}: {last_error}")
 
 
-def fetch_text(url: str, timeout: int = 60, attempts: int = 5) -> str:
-    return fetch_bytes(url, timeout=timeout, attempts=attempts).decode("utf-8", errors="replace")
+def fetch_text(
+    url: str,
+    timeout: int = 60,
+    attempts: int = 5,
+    budget_sec: float | None = 90,
+) -> str:
+    return fetch_bytes(
+        url, timeout=timeout, attempts=attempts, budget_sec=budget_sec
+    ).decode("utf-8", errors="replace")
 
 
 def _excluded(path: str, spec: dict[str, Any] | None = None) -> bool:
