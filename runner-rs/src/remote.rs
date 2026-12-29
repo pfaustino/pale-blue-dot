@@ -479,6 +479,7 @@ impl LeaseGuard {
         let flag = stop.clone();
         let interval = Duration::from_secs((ttl_sec / 3).max(5).min(40));
         let handle = thread::spawn(move || {
+            let _ = client.renew(&work_unit_id);
             let mut waited = Duration::from_secs(0);
             while !flag.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_millis(200));
@@ -488,7 +489,9 @@ impl LeaseGuard {
                 }
                 if waited >= interval {
                     waited = Duration::from_secs(0);
-                    let _ = client.renew(&work_unit_id);
+                    if let Err(err) = client.renew(&work_unit_id) {
+                        eprintln!("lease renew failed for {work_unit_id}: {err}");
+                    }
                 }
             }
         });

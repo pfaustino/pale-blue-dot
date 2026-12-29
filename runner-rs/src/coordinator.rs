@@ -161,7 +161,36 @@ impl Coordinator {
         }
         let mut inner = self.inner.lock().unwrap();
         inner.apply_quorum_updates(updates)?;
+        drop(inner);
+        // tick() is blocked inside a long download or compute, so the quorum
+        // thread is what keeps the coordinator lease and last_seen fresh.
+        self.renew_active_remote_lease();
         Ok(())
+    }
+
+    fn renew_active_remote_lease(&self) {
+        let snapshot = {
+            let Ok(inner) = self.inner.try_lock() else {
+                return;
+            };
+            let Some(active) = inner.active.as_ref() else {
+                return;
+            };
+            if active.get("role").and_then(|v| v.as_str()) != Some("compute") {
+                return;
+            }
+            let Some(unit_id) = active
+                .get("unitId")
+                .and_then(|v| v.as_str())
+                .map(|id| id.to_string())
+            else {
+                return;
+            };
+            inner.remote.clone().map(|client| (client, unit_id))
+        };
+        if let Some((client, unit_id)) = snapshot {
+            let _ = client.renew(&unit_id);
+        }
     }
 
     pub fn set_research_cause(&self, cause_id: &str) -> Result<Value> {
@@ -617,6 +646,9 @@ impl Inner {
         if client.register(&cause, false).is_ok() {
             self.last_heartbeat_ms = now;
         }
+        if let Some(unit_id) = self.leased_unit_id.clone() {
+            let _ = client.renew(&unit_id);
+        }
     }
 
     fn renew_pending_remote_lease(&mut self) {
@@ -647,7 +679,7 @@ impl Inner {
         if !self.coordinator_connected {
             return Ok(());
         }
-        if self.download_retry_pending() {
+        if self.download_retry_waiting() {
             self.renew_pending_remote_lease();
             return Ok(());
         }
@@ -830,7 +862,7 @@ impl Inner {
         if !self.coordinator_connected {
             return Ok(());
         }
-        if self.download_retry_pending() {
+        if self.download_retry_waiting() {
             return Ok(());
         }
         // Keep working a remote unit that failed locally instead of abandoning
@@ -1133,7 +1165,25 @@ impl Inner {
             }
         }
         self.recover_interrupted_units();
+        self.clear_expired_download_retries();
         let _ = self.requeue_download_failures();
+    }
+
+    fn clear_expired_download_retries(&mut self) {
+        let now = now_ms();
+        let mut changed = false;
+        for unit in &mut self.units {
+            let Some(when) = unit.get("retryAfterMs").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            if when <= now {
+                unit["retryAfterMs"] = Value::Null;
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.save();
+        }
     }
 
     fn save(&self) -> Result<()> {
@@ -1747,6 +1797,11 @@ impl Inner {
         } else {
             "assigned"
         });
+        // The retry delay has elapsed and this attempt is starting. Leaving
+        // retryAfterMs set would keep downloadRetry active after a restart.
+        if role == "compute" {
+            self.units[index]["retryAfterMs"] = Value::Null;
+        }
         let gpu_guard = global_gpu();
         let gpu_available = gpu_guard.as_ref().map(|g| g.available).unwrap_or(false);
         let gpu_name = gpu_guard.as_ref().map(|g| g.adapter_name.clone());
@@ -2133,11 +2188,7 @@ impl Inner {
     }
 
     fn download_retry_pending(&self) -> bool {
-        self.units.iter().any(|unit| {
-            unit.get("researchCause").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
-                && unit.get("retryAfterMs").and_then(|v| v.as_u64()).is_some()
-                && unit.get("status").and_then(|v| v.as_str()) == Some("queued")
-        })
+        self.download_retry_waiting()
     }
 
     fn download_retry_waiting(&self) -> bool {
@@ -2195,6 +2246,7 @@ impl Inner {
     fn requeue_download_failures(&mut self) -> Result<()> {
         let mut changed = false;
         let mut keep = Vec::new();
+        let mut restored_ids = Vec::new();
         let units = std::mem::take(&mut self.units);
         for unit in units {
             let status = unit.get("status").and_then(|v| v.as_str()).unwrap_or("");
@@ -2236,19 +2288,31 @@ impl Inner {
                     "researchCause": unit.get("researchCause"),
                 }),
             )?;
-            self.push_log(&format!("{unit_id} requeued after download failure"));
             changed = true;
-            if Self::is_remote(&unit) {
-                // Drop the local copy so the coordinator can lease the same unit again.
-                continue;
-            }
+            restored_ids.push(unit_id);
+            // Keep the local copy. Dropping the whole remote queue on startup
+            // left nothing to retry, and an expired retryAfterMs then blocked
+            // the next coordinator lease.
             let mut restored = unit;
             restored["status"] = json!("queued");
+            restored["retryAfterMs"] = Value::Null;
+            restored["quarantineReason"] = Value::Null;
+            restored["quarantineError"] = Value::Null;
             keep.push(restored);
         }
         self.units = keep;
         if changed {
-            self.consecutive_download_failures = 0;
+            if restored_ids.len() == 1 {
+                self.push_log(&format!(
+                    "{} restored after download failure; the next lease will retry it",
+                    restored_ids[0]
+                ));
+            } else {
+                self.push_log(&format!(
+                    "{} units restored after download failure; downloads will be retried after the coordinator lease",
+                    restored_ids.len()
+                ));
+            }
             self.save()?;
         }
         Ok(())
