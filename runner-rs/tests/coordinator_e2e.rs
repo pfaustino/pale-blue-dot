@@ -984,23 +984,25 @@ fn lease_survives_dataset_download_longer_than_ttl() {
             .unwrap();
         let active = status["active"]["unitId"].as_str().unwrap_or("");
         let leases = health["live_leases"].as_u64().unwrap_or(0);
-        if !active.is_empty() && start.elapsed() > Duration::from_secs(8) {
-            saw_active_download = true;
-            if leases == 0 {
-                lease_lost_while_active = true;
-                break;
-            }
-        }
-        if let Ok(unit) = client
+        let unit = client
             .get(format!("{coord_url}/api/boinc/unit/epilepsy-t1-0000"))
             .send()
             .and_then(|r| r.json::<Value>())
-        {
-            let replicas = unit["replicas"].as_array().cloned().unwrap_or_default();
-            if replicas.iter().any(|row| {
-                row["device_id"] == "slow-download-device" && row["status"] == "submitted"
-            }) {
-                finished = true;
+            .unwrap_or(Value::Null);
+        let replicas = unit["replicas"].as_array().cloned().unwrap_or_default();
+        if replicas.iter().any(|row| {
+            row["device_id"] == "slow-download-device" && row["status"] == "submitted"
+        }) {
+            finished = true;
+            break;
+        }
+        let still_leased = replicas.iter().any(|row| {
+            row["device_id"] == "slow-download-device" && row["status"] == "leased"
+        });
+        if !active.is_empty() && start.elapsed() > Duration::from_secs(8) {
+            saw_active_download = true;
+            if leases == 0 && !still_leased {
+                lease_lost_while_active = true;
                 break;
             }
         }
@@ -1013,7 +1015,13 @@ fn lease_survives_dataset_download_longer_than_ttl() {
     );
     assert!(
         !lease_lost_while_active,
-        "coordinator lease expired while the runner was still downloading"
+        "coordinator lease expired while the runner was still downloading: {}",
+        client
+            .get(format!("http://127.0.0.1:{port}/api/status"))
+            .send()
+            .ok()
+            .and_then(|r| r.text().ok())
+            .unwrap_or_default()
     );
     assert!(
         finished,

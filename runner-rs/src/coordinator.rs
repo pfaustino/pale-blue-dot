@@ -141,9 +141,34 @@ impl Coordinator {
     }
 
     pub fn heartbeat_tick(&self) {
-        let mut inner = self.inner.lock().unwrap();
-        inner.heartbeat_remote();
-        drop(inner);
+        let snapshot = {
+            let inner = self.inner.lock().unwrap();
+            if !inner.coordinator_connected {
+                None
+            } else {
+                inner.remote.clone().map(|client| {
+                    (
+                        client,
+                        inner.research_cause.clone(),
+                        inner.leased_unit_id.clone(),
+                        inner.last_heartbeat_ms,
+                    )
+                })
+            }
+        };
+        if let Some((client, cause, leased, last_heartbeat_ms)) = snapshot {
+            let now = now_ms();
+            if last_heartbeat_ms == 0 || now.saturating_sub(last_heartbeat_ms) >= 30_000 {
+                if client.register(&cause, false).is_ok() {
+                    if let Ok(mut inner) = self.inner.lock() {
+                        inner.last_heartbeat_ms = now;
+                    }
+                }
+            }
+            if let Some(unit_id) = leased {
+                let _ = client.renew(&unit_id);
+            }
+        }
         self.renew_active_remote_lease();
     }
 
@@ -691,13 +716,14 @@ impl Inner {
             return;
         }
         let now = now_ms();
-        if self.last_heartbeat_ms != 0 && now.saturating_sub(self.last_heartbeat_ms) < 30_000 {
-            return;
+        if self.last_heartbeat_ms == 0 || now.saturating_sub(self.last_heartbeat_ms) >= 30_000 {
+            let cause = self.research_cause.clone();
+            if client.register(&cause, false).is_ok() {
+                self.last_heartbeat_ms = now;
+            }
         }
-        let cause = self.research_cause.clone();
-        if client.register(&cause, false).is_ok() {
-            self.last_heartbeat_ms = now;
-        }
+        // Register is throttled, but a held lease still has to be renewed on
+        // every heartbeat. Returning early used to skip that renew.
         if let Some(unit_id) = self.leased_unit_id.clone() {
             let _ = client.renew(&unit_id);
         }
