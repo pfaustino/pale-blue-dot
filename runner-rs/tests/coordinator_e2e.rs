@@ -984,23 +984,25 @@ fn lease_survives_dataset_download_longer_than_ttl() {
             .unwrap();
         let active = status["active"]["unitId"].as_str().unwrap_or("");
         let leases = health["live_leases"].as_u64().unwrap_or(0);
-        if !active.is_empty() && start.elapsed() > Duration::from_secs(8) {
-            saw_active_download = true;
-            if leases == 0 {
-                lease_lost_while_active = true;
-                break;
-            }
-        }
-        if let Ok(unit) = client
+        let unit = client
             .get(format!("{coord_url}/api/boinc/unit/epilepsy-t1-0000"))
             .send()
             .and_then(|r| r.json::<Value>())
-        {
-            let replicas = unit["replicas"].as_array().cloned().unwrap_or_default();
-            if replicas.iter().any(|row| {
-                row["device_id"] == "slow-download-device" && row["status"] == "submitted"
-            }) {
-                finished = true;
+            .unwrap_or(Value::Null);
+        let replicas = unit["replicas"].as_array().cloned().unwrap_or_default();
+        if replicas.iter().any(|row| {
+            row["device_id"] == "slow-download-device" && row["status"] == "submitted"
+        }) {
+            finished = true;
+            break;
+        }
+        let still_leased = replicas.iter().any(|row| {
+            row["device_id"] == "slow-download-device" && row["status"] == "leased"
+        });
+        if !active.is_empty() && start.elapsed() > Duration::from_secs(8) {
+            saw_active_download = true;
+            if leases == 0 && !still_leased {
+                lease_lost_while_active = true;
                 break;
             }
         }
@@ -1013,7 +1015,13 @@ fn lease_survives_dataset_download_longer_than_ttl() {
     );
     assert!(
         !lease_lost_while_active,
-        "coordinator lease expired while the runner was still downloading"
+        "coordinator lease expired while the runner was still downloading: {}",
+        client
+            .get(format!("http://127.0.0.1:{port}/api/status"))
+            .send()
+            .ok()
+            .and_then(|r| r.text().ok())
+            .unwrap_or_default()
     );
     assert!(
         finished,
@@ -1024,6 +1032,182 @@ fn lease_survives_dataset_download_longer_than_ttl() {
             .ok()
             .and_then(|r| r.text().ok())
             .unwrap_or_default()
+    );
+}
+
+#[test]
+fn timed_out_download_releases_the_lease_and_heartbeats_continue() {
+    let _guard = e2e_guard();
+    let repo = common::repo_root();
+    let boinc_pilot = repo.join("boinc-pilot");
+    let coord_dir = common::temp_data();
+    let runner = common::temp_data();
+    let coord_port = free_port();
+    let port = free_port();
+    let file_port = free_port();
+    let coord_url = format!("http://127.0.0.1:{coord_port}");
+
+    let fixture = repo.join("runner/fixtures/epilepsy/chb01_03.edf");
+    let payload = fs::read(&fixture).unwrap();
+    let listener = TcpListener::bind(format!("127.0.0.1:{file_port}")).unwrap();
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                payload.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            for chunk in payload.chunks(128) {
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+                thread::sleep(Duration::from_millis(250));
+            }
+        }
+    });
+
+    let mut coord_cmd = Command::new(python_bin());
+    coord_cmd
+        .current_dir(&boinc_pilot)
+        .env("PYTHONPATH", &boinc_pilot)
+        .env("PBD_DATA_DIR", coord_dir.path())
+        .env("PORT", coord_port.to_string())
+        .env("PBD_BIND", "127.0.0.1")
+        .env("PBD_OFFLINE", "1")
+        .env("PBD_LEASE_TTL_SEC", "30")
+        .args(["-m", "coordinator"]);
+    let _coord = spawn_logged(coord_cmd, &coord_dir.path().join("coordinator.log"));
+    assert!(wait_http(
+        &format!("{coord_url}/health"),
+        Duration::from_secs(20)
+    ));
+
+    let db = coord_dir.path().join("coordinator.sqlite");
+    let patch = format!(
+        "import json, sqlite3\n\
+         con = sqlite3.connect(r'{db}')\n\
+         rows = con.execute(\"SELECT work_unit_id, payload_json FROM work_units WHERE cause_id='epilepsy'\").fetchall()\n\
+         for uid, payload in rows:\n\
+         \tp = json.loads(payload)\n\
+         \tsl = p.get('slice') or {{}}\n\
+         \tsl['url'] = 'http://127.0.0.1:{file_port}/slow.edf'\n\
+         \tsl['file'] = 'chb01/chb01_99.edf'\n\
+         \tsl['id'] = 'chb01/chb01_99.edf'\n\
+         \tp['slice'] = sl\n\
+         \tcon.execute('UPDATE work_units SET payload_json=? WHERE work_unit_id=?', (json.dumps(p), uid))\n\
+         con.commit()\n",
+        db = db.display(),
+        file_port = file_port
+    );
+    assert!(Command::new(python_bin())
+        .args(["-c", &patch])
+        .status()
+        .unwrap()
+        .success());
+
+    let summary_dir = runner.path().join("datasets").join("epilepsy");
+    fs::create_dir_all(&summary_dir).unwrap();
+    fs::copy(
+        repo.join("runner/fixtures/epilepsy/chb01-summary.txt"),
+        summary_dir.join("chbmit__chb01-summary.txt"),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_pale-blue-dot-rs");
+    let mut cmd = Command::new(bin);
+    cmd.args(["run", "--port", &port.to_string(), "--host", "127.0.0.1"])
+        .env("PBD_DATA_DIR", runner.path())
+        .env("PBD_BOINC_SERVER_URL", &coord_url)
+        .env("PBD_DEVICE_ID", "timeout-device")
+        .env("PBD_CONTRIBUTOR_ID", "contrib-timeout")
+        .env_remove("PBD_OFFLINE")
+        .env("PBD_RESEARCH_CAUSE", "epilepsy")
+        .env("PBD_COMPUTE_LANE", "cpu")
+        .env("PBD_CONTINUOUS", "1")
+        .env("PBD_UNIT_TIMEOUT_SEC", "4")
+        .env("PBD_DASHBOARD_DIR", repo.join("runner-rs").join("public"));
+    let _runner = spawn_logged(cmd, &runner.path().join("runner.log"));
+    assert!(wait_http(
+        &format!("http://127.0.0.1:{port}/api/status"),
+        Duration::from_secs(30)
+    ));
+
+    let client = reqwest::blocking::Client::new();
+    let start = Instant::now();
+    let mut timed_out = false;
+    let mut status = Value::Null;
+    while start.elapsed() < Duration::from_secs(25) {
+        if let Ok(body) = client
+            .get(format!("http://127.0.0.1:{port}/api/status"))
+            .send()
+            .and_then(|r| r.json::<Value>())
+        {
+            status = body;
+            let logs = status["coordinatorLogs"].as_array().cloned().unwrap_or_default();
+            timed_out = logs.iter().any(|row| {
+                row["line"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("timed out; released the lease")
+            });
+            if timed_out {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(200));
+    }
+    assert!(timed_out, "runner did not abandon the timed-out unit: {status}");
+
+    let seen_before: f64 = {
+        let output = Command::new(python_bin())
+            .args([
+                "-c",
+                &format!(
+                    "import sqlite3; con=sqlite3.connect(r'{}'); print(con.execute(\"SELECT last_seen FROM volunteers WHERE device_id='timeout-device'\").fetchone()[0])",
+                    db.display()
+                ),
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().parse().unwrap()
+    };
+    thread::sleep(Duration::from_secs(16));
+    let seen_after: f64 = {
+        let output = Command::new(python_bin())
+            .args([
+                "-c",
+                &format!(
+                    "import sqlite3; con=sqlite3.connect(r'{}'); print(con.execute(\"SELECT last_seen FROM volunteers WHERE device_id='timeout-device'\").fetchone()[0])",
+                    db.display()
+                ),
+            ])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().parse().unwrap()
+    };
+    assert!(
+        seen_after > seen_before,
+        "heartbeat did not advance last_seen while the runner kept working: {seen_before} -> {seen_after}"
+    );
+
+    let unit: Value = client
+        .get(format!("{coord_url}/api/boinc/unit/epilepsy-t1-0000"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let still_held = unit["replicas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["device_id"] == "timeout-device" && row["status"] == "leased");
+    assert!(
+        !still_held,
+        "timed-out unit stayed leased by the runner: {unit}"
     );
 }
 

@@ -838,6 +838,73 @@ class Store:
                 candidate, device_id, volunteer["contributor_id"], expires
             )
 
+    def fail(self, body: dict[str, Any]) -> dict[str, Any]:
+        work_unit_id = _require(body, "work_unit_id")
+        device_id = _require(body, "device_id")
+        reason = str(body.get("reason") or "timeout")
+        now = time.time()
+        with self._lock:
+            self._invalidate_stats_cache()
+            self._expire_leases(now)
+            replica = self._conn.execute(
+                """
+                SELECT * FROM replicas
+                WHERE work_unit_id = ? AND device_id = ? AND status = 'leased'
+                """,
+                (work_unit_id, device_id),
+            ).fetchone()
+            if replica is None:
+                raise CoordinatorError(409, "no active lease for this device and work unit")
+            self._conn.execute(
+                """
+                UPDATE replicas
+                SET status = 'available', device_id = NULL, contributor_id = NULL,
+                    lease_expires_at = NULL
+                WHERE replica_id = ?
+                """,
+                (replica["replica_id"],),
+            )
+            self._event(
+                work_unit_id,
+                "unit_failed",
+                {"device_id": device_id, "reason": reason, "replica_id": replica["replica_id"]},
+                now,
+            )
+            failures = self._conn.execute(
+                """
+                SELECT COUNT(*) FROM quorum_events
+                WHERE work_unit_id = ? AND kind = 'unit_failed'
+                """,
+                (work_unit_id,),
+            ).fetchone()[0]
+            poisoned = int(failures) >= 2
+            if poisoned:
+                self._conn.execute(
+                    "UPDATE work_units SET status = 'quarantine' WHERE work_unit_id = ?",
+                    (work_unit_id,),
+                )
+                self._event(
+                    work_unit_id,
+                    "poisoned",
+                    {"failures": int(failures), "reason": reason},
+                    now,
+                )
+            else:
+                self._refresh_unit_lease_status_locked(work_unit_id)
+            self._conn.execute(
+                "UPDATE volunteers SET last_seen = ? WHERE device_id = ?",
+                (now, device_id),
+            )
+            self._conn.commit()
+            self._refresh_lease_metrics_locked(now)
+            return {
+                "work_unit_id": work_unit_id,
+                "device_id": device_id,
+                "status": "quarantine" if poisoned else "released",
+                "failures": int(failures),
+                "poisoned": poisoned,
+            }
+
     def renew(self, body: dict[str, Any]) -> dict[str, Any]:
         work_unit_id = _require(body, "work_unit_id")
         device_id = _require(body, "device_id")
@@ -1342,10 +1409,16 @@ class Store:
                   AND other.device_id = ?
                   AND other.status IN ('leased', 'submitted')
               )
+              AND NOT EXISTS (
+                SELECT 1 FROM quorum_events failed
+                WHERE failed.work_unit_id = work_units.work_unit_id
+                  AND failed.kind = 'unit_failed'
+                  AND json_extract(failed.detail_json, '$.device_id') = ?
+              )
             ORDER BY created_at ASC, work_unit_id ASC
             LIMIT 1
             """,
-            (cause_id, device_id, device_id),
+            (cause_id, device_id, device_id, device_id),
         ).fetchone()
         if row is not None:
             return row
@@ -1369,10 +1442,16 @@ class Store:
                       AND other.device_id = ?
                       AND other.status IN ('leased', 'submitted')
                   )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM quorum_events failed
+                    WHERE failed.work_unit_id = work_units.work_unit_id
+                      AND failed.kind = 'unit_failed'
+                      AND json_extract(failed.detail_json, '$.device_id') = ?
+                  )
                 ORDER BY created_at ASC, work_unit_id ASC
                 LIMIT 1
                 """,
-                (cause_id, *statuses, device_id),
+                (cause_id, *statuses, device_id, device_id),
             ).fetchone()
             if row is not None:
                 return row

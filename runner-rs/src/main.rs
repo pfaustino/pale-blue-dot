@@ -107,6 +107,11 @@ async fn main() -> anyhow::Result<()> {
                 }
                 std::thread::sleep(Duration::from_millis(1500));
             });
+            let heartbeat = coordinator.clone();
+            std::thread::spawn(move || loop {
+                heartbeat.heartbeat_tick();
+                std::thread::sleep(Duration::from_secs(15));
+            });
             let updater = UpdateController::new(data_dir.clone(), coordinator.clone());
             updater.spawn_background();
             println!("Pale Blue Dot Runner (Rust)");

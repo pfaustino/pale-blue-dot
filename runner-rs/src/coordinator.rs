@@ -140,6 +140,38 @@ impl Coordinator {
             .unwrap_or_else(|_| json!({}))
     }
 
+    pub fn heartbeat_tick(&self) {
+        let snapshot = {
+            let inner = self.inner.lock().unwrap();
+            if !inner.coordinator_connected {
+                None
+            } else {
+                inner.remote.clone().map(|client| {
+                    (
+                        client,
+                        inner.research_cause.clone(),
+                        inner.leased_unit_id.clone(),
+                        inner.last_heartbeat_ms,
+                    )
+                })
+            }
+        };
+        if let Some((client, cause, leased, last_heartbeat_ms)) = snapshot {
+            let now = now_ms();
+            if last_heartbeat_ms == 0 || now.saturating_sub(last_heartbeat_ms) >= 30_000 {
+                if client.register(&cause, false).is_ok() {
+                    if let Ok(mut inner) = self.inner.lock() {
+                        inner.last_heartbeat_ms = now;
+                    }
+                }
+            }
+            if let Some(unit_id) = leased {
+                let _ = client.renew(&unit_id);
+            }
+        }
+        self.renew_active_remote_lease();
+    }
+
     pub fn refresh_quorum(&self) -> Result<()> {
         self.refresh_quorum_batch(24)
     }
@@ -384,34 +416,59 @@ impl Coordinator {
         let Some((index, role)) = inner.next_assignment() else {
             return Ok(());
         };
-        let job = inner.begin_execute(index, &role)?;
+        let mut job = inner.begin_execute(index, &role)?;
+        let lease_guard = job.take_lease_guard();
         drop(inner);
-        let computed = Self::run_assigned_job(&job);
+        let computed = Self::run_assigned_job_with_timeout(&job);
         let mut inner = self.inner.lock().unwrap();
+        if computed.as_ref().err().map(|err| err.to_string().contains("unit timed out")).unwrap_or(false) {
+            inner.abandon_timed_out_unit(&job)?;
+            drop(inner);
+            drop(lease_guard);
+            return Ok(());
+        }
         inner.finish_execute(index, &role, job, computed)?;
+        drop(inner);
+        drop(lease_guard);
         Ok(())
+    }
+
+    fn run_assigned_job_with_timeout(job: &AssignedJob) -> Result<Value> {
+        let timeout = unit_timeout();
+        let job_for_thread = job.clone_for_worker();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Self::run_assigned_job(&job_for_thread)
+            }))
+            .unwrap_or_else(|_| Err(anyhow!("compute panicked")));
+            let _ = tx.send(result);
+        });
+        match rx.recv_timeout(timeout) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(anyhow!(
+                "unit timed out after {}s",
+                timeout.as_secs()
+            )),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                Err(anyhow!("compute worker stopped before returning a result"))
+            }
+        }
     }
 
     fn run_assigned_job(job: &AssignedJob) -> Result<Value> {
         let prepared = prepare_job(&job.cause, &job.unit, &job.data_dir)?;
         let output_vals = if job.use_gpu {
-            let project_dir = job
-                .project_dir
-                .clone()
-                .ok_or_else(|| anyhow!("project dir missing"))?;
-            let (source, _) = read_shader(&project_dir, &prepared.shader_id)?;
-            let mut gpu = global_gpu();
-            let gpu = gpu.as_mut().ok_or_else(|| anyhow!("GPU missing"))?;
-            let bytes = gpu.run(
-                &prepared.shader_id,
-                &source,
-                &bytes_from_i32(&prepared.input),
-                prepared.output_length * 4,
-                [prepared.workgroup_count, 1, 1],
-                Some(&params_bytes(&prepared.params)),
-                Some(&prepared.resident_key),
-            )?;
-            i32_from_bytes(&bytes)
+            match Self::run_gpu_job(job, &prepared) {
+                Ok(values) => values,
+                Err(err) => {
+                    eprintln!(
+                        "GPU compute failed for {}; falling back to CPU: {err}",
+                        job.unit_id
+                    );
+                    kernels::run_kernel(&prepared.shader_id, &prepared.input, &prepared.params)?
+                }
+            }
         } else {
             kernels::run_kernel(&prepared.shader_id, &prepared.input, &prepared.params)?
         };
@@ -419,6 +476,26 @@ impl Coordinator {
             return Err(anyhow!("kernel output size mismatch"));
         }
         finish_job(&job.cause, &prepared.prepared, &output_vals)
+    }
+
+    fn run_gpu_job(job: &AssignedJob, prepared: &crate::jobs::PreparedJob) -> Result<Vec<i32>> {
+        let project_dir = job
+            .project_dir
+            .clone()
+            .ok_or_else(|| anyhow!("project dir missing"))?;
+        let (source, _) = read_shader(&project_dir, &prepared.shader_id)?;
+        let mut gpu = global_gpu();
+        let gpu = gpu.as_mut().ok_or_else(|| anyhow!("GPU missing"))?;
+        let bytes = gpu.run(
+            &prepared.shader_id,
+            &source,
+            &bytes_from_i32(&prepared.input),
+            prepared.output_length * 4,
+            [prepared.workgroup_count, 1, 1],
+            Some(&params_bytes(&prepared.params)),
+            Some(&prepared.resident_key),
+        )?;
+        Ok(i32_from_bytes(&bytes))
     }
 }
 
@@ -639,13 +716,14 @@ impl Inner {
             return;
         }
         let now = now_ms();
-        if self.last_heartbeat_ms != 0 && now.saturating_sub(self.last_heartbeat_ms) < 30_000 {
-            return;
+        if self.last_heartbeat_ms == 0 || now.saturating_sub(self.last_heartbeat_ms) >= 30_000 {
+            let cause = self.research_cause.clone();
+            if client.register(&cause, false).is_ok() {
+                self.last_heartbeat_ms = now;
+            }
         }
-        let cause = self.research_cause.clone();
-        if client.register(&cause, false).is_ok() {
-            self.last_heartbeat_ms = now;
-        }
+        // Register is throttled, but a held lease still has to be renewed on
+        // every heartbeat. Returning early used to skip that renew.
         if let Some(unit_id) = self.leased_unit_id.clone() {
             let _ = client.renew(&unit_id);
         }
@@ -1850,8 +1928,31 @@ impl Inner {
             lane,
             gpu_name: if use_gpu { gpu_name } else { None },
             started,
-            _lease_guard: lease_guard,
+            lease_guard,
         })
+    }
+
+    fn abandon_timed_out_unit(&mut self, job: &AssignedJob) -> Result<()> {
+        let unit_id = job.unit_id.clone();
+        if let Some(index) = self.units.iter().position(|unit| {
+            unit.get("unitId").and_then(|v| v.as_str()) == Some(unit_id.as_str())
+        }) {
+            self.units[index]["status"] = json!("abandoned");
+            self.units[index]["abandonReason"] = json!("timeout");
+        }
+        if let Some(client) = self.remote.clone() {
+            if let Err(err) = client.fail(&unit_id, "timeout") {
+                self.push_log(&format!("{unit_id} timeout could not be reported: {err}"));
+            }
+        }
+        self.leased_unit_id = None;
+        self.active = None;
+        self.coordinator_status = format!(
+            "{unit_id} timed out and was released so this device can take other work."
+        );
+        self.push_log(&format!("{unit_id} timed out; released the lease and moved on"));
+        self.save()?;
+        Ok(())
     }
 
     fn finish_execute(
@@ -1873,7 +1974,7 @@ impl Inner {
                     && Self::unit_generation(unit).unwrap_or(0) == job.bundle_generation
             })
             .unwrap_or(index);
-        let remote_lease = job._lease_guard;
+        let remote_lease = job.lease_guard;
         match result {
             Ok(output) => {
                 let digest = hash_result(&output);
@@ -2783,7 +2884,38 @@ struct AssignedJob {
     lane: String,
     gpu_name: Option<String>,
     started: u64,
-    _lease_guard: Option<LeaseGuard>,
+    lease_guard: Option<LeaseGuard>,
+}
+
+impl AssignedJob {
+    fn take_lease_guard(&mut self) -> Option<LeaseGuard> {
+        self.lease_guard.take()
+    }
+
+    fn clone_for_worker(&self) -> Self {
+        Self {
+            unit: self.unit.clone(),
+            cause: self.cause.clone(),
+            unit_id: self.unit_id.clone(),
+            bundle_generation: self.bundle_generation,
+            data_dir: self.data_dir.clone(),
+            project_dir: self.project_dir.clone(),
+            use_gpu: self.use_gpu,
+            lane: self.lane.clone(),
+            gpu_name: self.gpu_name.clone(),
+            started: self.started,
+            lease_guard: None,
+        }
+    }
+}
+
+fn unit_timeout() -> std::time::Duration {
+    let secs = std::env::var("PBD_UNIT_TIMEOUT_SEC")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(45 * 60);
+    std::time::Duration::from_secs(secs)
 }
 
 fn params_bytes(params: &[u32; 8]) -> Vec<u8> {

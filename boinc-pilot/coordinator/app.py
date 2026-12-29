@@ -639,6 +639,11 @@ def make_handler(app: CoordinatorApp):
                         submitted = app.store.submit(body)
                     self._json(200, submitted)
                     return
+                if path == "/api/boinc/fail":
+                    with app._bundle_lock:
+                        failed = app.store.fail(body)
+                    self._json(200, failed)
+                    return
                 self._json(404, {"error": "not found"})
             except CoordinatorError as exc:
                 self._json(exc.status, {"error": exc.message})

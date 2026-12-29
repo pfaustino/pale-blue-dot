@@ -74,18 +74,27 @@ impl GpuCompute {
                 .await);
         let adapter = adapter.ok_or_else(|| anyhow!("no GPU adapter"))?;
         let info = adapter.get_info();
+        let adapter_limits = adapter.limits();
+        // downlevel_defaults caps storage bindings at 128 MiB. A capped Siena
+        // slice such as PN07-1.edf packs to about 148 MiB, and binding that
+        // buffer panics the worker. Ask for the adapter's own buffer limits.
+        let mut required_limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter_limits.clone());
+        required_limits.max_buffer_size = adapter_limits.max_buffer_size;
+        required_limits.max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size;
+        required_limits.max_compute_workgroups_per_dimension =
+            adapter_limits.max_compute_workgroups_per_dimension;
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("pale-blue-dot"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                    required_limits,
                     memory_hints: wgpu::MemoryHints::Performance,
                 },
                 None,
             )
             .await?;
-        let max_buffer = device.limits().max_buffer_size as usize;
+        let max_buffer = device.limits().max_storage_buffer_binding_size as usize;
         Ok(Self {
             adapter_name: if info.name.is_empty() {
                 format!("{:?}", info.backend)
@@ -116,6 +125,15 @@ impl GpuCompute {
         }
         let device = self.device.as_ref().unwrap();
         let queue = self.queue.as_ref().unwrap();
+        let binding_limit = device.limits().max_storage_buffer_binding_size as usize;
+        if input.len() > binding_limit || output_bytes > binding_limit {
+            return Err(anyhow!(
+                "GPU buffer {} bytes exceeds the {} byte storage binding limit",
+                input.len().max(output_bytes),
+                binding_limit
+            ));
+        }
+        device.push_error_scope(wgpu::ErrorFilter::Validation);
         let source_hash = sha256_hex(source.as_bytes());
         if self.pipelines.get(shader_id, &source_hash).is_none() {
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -143,9 +161,19 @@ impl GpuCompute {
                 contents: if input.is_empty() { &[0, 0, 0, 0] } else { input },
                 usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
             });
-            self.resident.remember(&key, buffer, input.len());
+            if self.resident.remember(&key, buffer, input.len()).is_none() {
+                let _ = pollster::block_on(device.pop_error_scope());
+                return Err(anyhow!(
+                    "GPU resident cache cannot hold a {} byte input buffer",
+                    input.len()
+                ));
+            }
         }
-        let input_buffer = &self.resident.get(&key).unwrap().buffer;
+        let Some(input_entry) = self.resident.get(&key) else {
+            let _ = pollster::block_on(device.pop_error_scope());
+            return Err(anyhow!("GPU resident buffer was evicted before dispatch"));
+        };
+        let input_buffer = &input_entry.buffer;
         let output_size = output_bytes.max(4) as u64;
         let output_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("output"),
@@ -211,6 +239,9 @@ impl GpuCompute {
             let _ = tx.send(result);
         });
         device.poll(wgpu::Maintain::Wait);
+        if let Some(err) = pollster::block_on(device.pop_error_scope()) {
+            return Err(anyhow!("GPU validation failed: {err}"));
+        }
         rx.recv()??;
         let mapped = slice.get_mapped_range();
         let bytes = mapped[..output_bytes.min(mapped.len())].to_vec();

@@ -460,6 +460,62 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(status, 200, verified)
         self.assertEqual(verified["status"], "verified")
 
+    def test_timeout_releases_lease_and_second_timeout_poisons_unit(self) -> None:
+        self.register("dev-a", "contrib-a", "lung-cancer")
+        self.register("dev-b", "contrib-b", "lung-cancer")
+        status, lease_a = self.lease("dev-a", "lung-cancer")
+        self.assertEqual(status, 200, lease_a)
+        status, failed = self.client.request(
+            "POST",
+            "/api/boinc/fail",
+            {
+                "work_unit_id": lease_a["work_unit_id"],
+                "device_id": "dev-a",
+                "reason": "timeout",
+            },
+        )
+        self.assertEqual(status, 200, failed)
+        self.assertFalse(failed["poisoned"])
+        status, unit = self.client.request("GET", f"/api/boinc/unit/{lease_a['work_unit_id']}")
+        self.assertEqual(status, 200, unit)
+        self.assertTrue(all(row["status"] != "leased" or row["device_id"] != "dev-a" for row in unit["replicas"]))
+        status, lease_again = self.lease("dev-a", "lung-cancer")
+        self.assertEqual(status, 200, lease_again)
+        self.assertNotEqual(lease_again["work_unit_id"], lease_a["work_unit_id"])
+        target = lease_a["work_unit_id"]
+        lease_b = None
+        for _ in range(8):
+            status, candidate = self.lease("dev-b", "lung-cancer")
+            self.assertEqual(status, 200, candidate)
+            if candidate["work_unit_id"] == target:
+                lease_b = candidate
+                break
+            status, released = self.client.request(
+                "POST",
+                "/api/boinc/fail",
+                {
+                    "work_unit_id": candidate["work_unit_id"],
+                    "device_id": "dev-b",
+                    "reason": "skip",
+                },
+            )
+            self.assertEqual(status, 200, released)
+        self.assertIsNotNone(lease_b, "second device never received the timed-out unit")
+        status, failed_b = self.client.request(
+            "POST",
+            "/api/boinc/fail",
+            {
+                "work_unit_id": target,
+                "device_id": "dev-b",
+                "reason": "timeout",
+            },
+        )
+        self.assertEqual(status, 200, failed_b)
+        self.assertTrue(failed_b["poisoned"])
+        status, poisoned = self.client.request("GET", f"/api/boinc/unit/{lease_a['work_unit_id']}")
+        self.assertEqual(status, 200, poisoned)
+        self.assertEqual(poisoned["status"], "quarantine")
+
     def test_expired_lease_without_submit_reopens_unit(self) -> None:
         self.register("dev-a", "contrib-a", "climate-oceans")
         status, lease = self.lease("dev-a", "climate-oceans")

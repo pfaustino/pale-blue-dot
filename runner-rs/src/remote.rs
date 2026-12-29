@@ -454,6 +454,20 @@ impl RemoteClient {
         })
     }
 
+    pub fn fail(&self, work_unit_id: &str, reason: &str) -> Result<Value, RemoteError> {
+        let body = json!({
+            "work_unit_id": work_unit_id,
+            "device_id": self.identity.device_id,
+            "reason": reason,
+        });
+        request_json(
+            "POST",
+            &format!("{}/api/boinc/fail", self.base),
+            Some(&body),
+        )
+        .map(|(_, v)| v)
+    }
+
     pub fn unit_status(&self, work_unit_id: &str) -> Result<Value, RemoteError> {
         request_json(
             "GET",
