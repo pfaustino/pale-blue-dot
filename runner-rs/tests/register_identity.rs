@@ -1,20 +1,21 @@
 use pale_blue_dot_rs::remote::{
-    compute_lane_for_preference, machine_hostname, register_payload, runner_commit, DeviceIdentity,
+    compute_lane_for_preference, hostname_from_sources, register_payload_with_hostname,
+    runner_commit, DeviceIdentity,
 };
 
 #[test]
 fn register_payload_includes_hostname_commit_and_lane() {
-    std::env::set_var("COMPUTERNAME", "MSI-LABTOP");
     let identity = DeviceIdentity {
         device_id: "pbd-test".into(),
         contributor_id: "contrib-test".into(),
     };
-    let payload = register_payload(
+    let payload = register_payload_with_hostname(
         &identity,
         "epilepsy",
         false,
         Some("wgpu"),
         Some("NVIDIA GeForce RTX 4060 Laptop GPU"),
+        "MSI-LABTOP",
     );
     assert_eq!(payload["hostname"], "MSI-LABTOP");
     assert_eq!(payload["lane"], "wgpu");
@@ -35,7 +36,18 @@ fn cpu_preference_reports_local_cpu_lane() {
 }
 
 #[test]
-fn hostname_falls_back_when_computername_is_set() {
-    std::env::set_var("COMPUTERNAME", "VERIFY-BOX");
-    assert_eq!(machine_hostname(), "VERIFY-BOX");
+fn hostname_prefers_computername_then_hostname_then_etc() {
+    assert_eq!(
+        hostname_from_sources(Some("VERIFY-BOX"), Some("ignored"), Some("also-ignored")),
+        "VERIFY-BOX"
+    );
+    assert_eq!(
+        hostname_from_sources(Some("  "), Some("HOST-NAME"), None),
+        "HOST-NAME"
+    );
+    assert_eq!(
+        hostname_from_sources(None, None, Some("etc-host\n")),
+        "etc-host"
+    );
+    assert_eq!(hostname_from_sources(None, None, None), "unknown");
 }

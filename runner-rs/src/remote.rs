@@ -543,17 +543,20 @@ pub fn runner_commit() -> String {
 }
 
 pub fn machine_hostname() -> String {
-    for key in ["COMPUTERNAME", "HOSTNAME"] {
-        if let Ok(value) = std::env::var(key) {
-            let trimmed = value.trim();
-            if !trimmed.is_empty() {
-                return trimmed.to_string();
-            }
-        }
-    }
-    if let Ok(value) = fs::read_to_string("/etc/hostname") {
-        let trimmed = value.trim();
-        if !trimmed.is_empty() {
+    hostname_from_sources(
+        std::env::var("COMPUTERNAME").ok().as_deref(),
+        std::env::var("HOSTNAME").ok().as_deref(),
+        fs::read_to_string("/etc/hostname").ok().as_deref(),
+    )
+}
+
+pub fn hostname_from_sources(
+    computername: Option<&str>,
+    hostname: Option<&str>,
+    etc_hostname: Option<&str>,
+) -> String {
+    for value in [computername, hostname, etc_hostname] {
+        if let Some(trimmed) = value.map(str::trim).filter(|item| !item.is_empty()) {
             return trimmed.to_string();
         }
     }
@@ -582,13 +585,36 @@ pub fn register_payload(
     lane: Option<&str>,
     gpu_name: Option<&str>,
 ) -> Value {
+    register_payload_with_hostname(
+        identity,
+        cause_id,
+        allow_cause_switch,
+        lane,
+        gpu_name,
+        &machine_hostname(),
+    )
+}
+
+pub fn register_payload_with_hostname(
+    identity: &DeviceIdentity,
+    cause_id: &str,
+    allow_cause_switch: bool,
+    lane: Option<&str>,
+    gpu_name: Option<&str>,
+    hostname: &str,
+) -> Value {
     let (default_lane, default_gpu) = default_compute_lane();
     let lane = lane.unwrap_or(default_lane.as_str());
     let gpu_name = gpu_name
         .map(str::to_string)
         .or(default_gpu)
         .filter(|value| !value.trim().is_empty());
-    let hostname = machine_hostname();
+    let hostname = hostname.trim();
+    let hostname = if hostname.is_empty() {
+        "unknown"
+    } else {
+        hostname
+    };
     let commit = runner_commit();
     json!({
         "device_id": identity.device_id,
