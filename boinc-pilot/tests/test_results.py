@@ -329,6 +329,123 @@ class ResultStoreTests(unittest.TestCase):
             migrated.close()
             self.app.store = Store(Path(self.tmp.name), lease_ttl_sec=2, units=[])
 
+    def test_cross_tier_hash_collision_requeues_units_without_stored_results(self) -> None:
+        data = result_bytes("tier-two")
+        stored_id = self.verify_pair("epilepsy", data, upload=True)
+        digest = result_digest(data)
+        missing_id = "epilepsy-t1-collision"
+        now = 1.0
+        self.app.store._conn.execute(
+            """
+            INSERT INTO work_units (
+                work_unit_id, cause_id, payload_json, status, created_at,
+                bundle_sha256, archived, verified_sha256
+            ) VALUES (?, 'epilepsy', ?, 'verified', ?, ?, 0, ?)
+            """,
+            (
+                missing_id,
+                json.dumps(
+                    {
+                        "tier": 1,
+                        "slice_id": "shared-slice",
+                        "slice": {"id": "shared-slice", "tier": 1},
+                    }
+                ),
+                now,
+                self.app.zip_sha256,
+                digest,
+            ),
+        )
+        stored_payload = json.loads(
+            self.app.store._conn.execute(
+                "SELECT payload_json FROM work_units WHERE work_unit_id = ?",
+                (stored_id,),
+            ).fetchone()[0]
+        )
+        slice_id = stored_payload.get("slice_id") or stored_payload.get("slice", {}).get("id")
+        self.app.store._conn.execute(
+            "UPDATE work_units SET payload_json = ? WHERE work_unit_id = ?",
+            (
+                json.dumps(
+                    {
+                        **stored_payload,
+                        "tier": 2,
+                        "slice_id": "shared-slice",
+                        "slice": {**(stored_payload.get("slice") or {}), "id": "shared-slice", "tier": 2},
+                    }
+                ),
+                stored_id,
+            ),
+        )
+        self.app.store._conn.commit()
+        repaired = self.app.store.repair_cross_tier_hash_collisions()
+        self.assertIn(missing_id, repaired["requeued"])
+        self.assertNotIn(stored_id, repaired["requeued"])
+        status, unit = self.client.request("GET", f"/api/boinc/unit/{missing_id}")
+        self.assertEqual(status, 200, unit)
+        self.assertEqual(unit["status"], "open")
+        status, kept = self.client.request("GET", f"/api/results/{stored_id}")
+        self.assertEqual(status, 200, kept)
+        self.assertEqual(slice_id, stored_payload.get("slice_id") or stored_payload.get("slice", {}).get("id"))
+
+    def test_backfilled_rows_recover_compute_lanes_from_ledger(self) -> None:
+        data = result_bytes("lanes")
+        work_unit_id = self.verify_pair("parkinsons", data, upload=False)
+        status, uploaded = self.client.request(
+            "POST",
+            "/api/boinc/result",
+            {
+                "work_unit_id": work_unit_id,
+                "result_sha256": result_digest(data),
+                "result_gzip_b64": gzip_b64(data),
+            },
+        )
+        self.assertEqual(status, 200, uploaded)
+        self.app.store._conn.execute(
+            "UPDATE replicas SET compute_lane = NULL WHERE work_unit_id = ?",
+            (work_unit_id,),
+        )
+        self.app.store._conn.commit()
+        status, public = self.client.request("GET", f"/api/results/{work_unit_id}")
+        self.assertEqual(status, 200, public)
+        self.assertEqual(public["compute_lanes"], ["cpu"])
+        self.assertNotIn("unknown", public["compute_lanes"])
+        self.assertFalse(contains_pii(public))
+
+    def test_result_upload_rate_limit_returns_429(self) -> None:
+        from coordinator.results import RateLimiter
+
+        self.app.result_upload_limiter = RateLimiter(1)
+        data = result_bytes("limit-a")
+        work_unit_id = self.verify_pair("climate-oceans", data, upload=False)
+        body = {
+            "work_unit_id": work_unit_id,
+            "result_sha256": result_digest(data),
+            "result_gzip_b64": gzip_b64(data),
+        }
+        status, first = self.client.request("POST", "/api/boinc/result", body)
+        self.assertEqual(status, 200, first)
+        other = result_bytes("limit-b")
+        other_id = None
+        self.register("dev-c", "contrib-c", "climate-oceans")
+        self.register("dev-d", "contrib-d", "climate-oceans")
+        lease_c = self.lease("dev-c", "climate-oceans")
+        lease_d = self.lease("dev-d", "climate-oceans")
+        digest = result_digest(other)
+        self.submit(lease_c, digest, "contrib-c")
+        self.submit(lease_d, digest, "contrib-d")
+        other_id = lease_c["work_unit_id"]
+        status, limited = self.client.request(
+            "POST",
+            "/api/boinc/result",
+            {
+                "work_unit_id": other_id,
+                "result_sha256": digest,
+                "result_gzip_b64": gzip_b64(other),
+            },
+        )
+        self.assertEqual(status, 429, limited)
+
 
 if __name__ == "__main__":
     unittest.main()

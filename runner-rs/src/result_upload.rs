@@ -1,6 +1,8 @@
 //! Upload verified result documents to the coordinator.
 
-use crate::canonical::{canonical_stringify, hash_result, sha256_hex};
+use crate::canonical::{
+    canonical_stringify, canonical_stringify_js, hash_result, hash_result_js, sha256_hex,
+};
 use anyhow::{anyhow, Result};
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -17,6 +19,14 @@ pub fn canonical_result_bytes(output: &Value) -> Vec<u8> {
         obj.remove("sha256");
     }
     canonical_stringify(&clone).into_bytes()
+}
+
+pub fn canonical_result_bytes_js(output: &Value) -> Vec<u8> {
+    let mut clone = output.clone();
+    if let Some(obj) = clone.as_object_mut() {
+        obj.remove("sha256");
+    }
+    canonical_stringify_js(&clone).into_bytes()
 }
 
 pub fn gzip_bytes(data: &[u8]) -> Result<Vec<u8>> {
@@ -60,6 +70,26 @@ pub fn encode_b64(data: &[u8]) -> String {
 pub fn prepare_upload(output: &Value) -> Result<(String, Vec<u8>)> {
     let digest = hash_result(output);
     let bytes = canonical_result_bytes(output);
+    finish_prepare(digest, bytes)
+}
+
+pub fn prepare_upload_matching(output: &Value, expected: &str) -> Result<(String, Vec<u8>)> {
+    let rust_bytes = canonical_result_bytes(output);
+    let rust_digest = hash_result(output);
+    if rust_digest == expected && sha256_hex(&rust_bytes) == expected {
+        return finish_prepare(rust_digest, rust_bytes);
+    }
+    let js_bytes = canonical_result_bytes_js(output);
+    let js_digest = hash_result_js(output);
+    if js_digest == expected && sha256_hex(&js_bytes) == expected {
+        return finish_prepare(js_digest, js_bytes);
+    }
+    Err(anyhow!(
+        "local result hash does not match verified_sha256 {expected}"
+    ))
+}
+
+fn finish_prepare(digest: String, bytes: Vec<u8>) -> Result<(String, Vec<u8>)> {
     if sha256_hex(&bytes) != digest {
         return Err(anyhow!("canonical result bytes do not match the result SHA-256"));
     }
@@ -71,6 +101,26 @@ pub fn prepare_upload(output: &Value) -> Result<(String, Vec<u8>)> {
         ));
     }
     Ok((digest, bytes))
+}
+
+pub fn load_backfill_cursor(data_dir: &Path) -> usize {
+    let path = data_dir.join("results-backfill.json");
+    let Ok(text) = fs::read_to_string(path) else {
+        return 0;
+    };
+    serde_json::from_str::<Value>(&text)
+        .ok()
+        .and_then(|value| value.get("cursor").and_then(|v| v.as_u64()))
+        .unwrap_or(0) as usize
+}
+
+pub fn save_backfill_cursor(data_dir: &Path, cursor: usize) -> Result<()> {
+    let path = data_dir.join("results-backfill.json");
+    fs::write(
+        path,
+        serde_json::to_string(&serde_json::json!({ "cursor": cursor }))?,
+    )?;
+    Ok(())
 }
 
 pub fn load_result_file(path: &Path) -> Result<Value> {
@@ -152,6 +202,36 @@ mod tests {
         let listed = list_local_results(dir.path());
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].0, "epilepsy-t1-0001");
+    }
+
+    #[test]
+    fn js_canonical_bytes_match_node_number_form() {
+        let output = json!({"stepSec": 2.0, "tiny": 0.000009, "sha256": "ignored"});
+        let bytes = canonical_result_bytes_js(&output);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("0.000009"), "{text}");
+        assert_eq!(hash_result_js(&output), sha256_hex(text.as_bytes()));
+    }
+
+    #[test]
+    fn matching_upload_accepts_js_or_rust_canonical_form() {
+        let output = json!({"stepSec": 2.0, "summary": "ok"});
+        let rust = hash_result(&output);
+        let js = hash_result_js(&output);
+        let (digest, _) = prepare_upload_matching(&output, &rust).unwrap();
+        assert_eq!(digest, rust);
+        if js != rust {
+            let (digest, _) = prepare_upload_matching(&output, &js).unwrap();
+            assert_eq!(digest, js);
+        }
+        assert!(prepare_upload_matching(&output, &("ab".repeat(32))).is_err());
+    }
+
+    #[test]
+    fn backfill_cursor_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        save_backfill_cursor(dir.path(), 17).unwrap();
+        assert_eq!(load_backfill_cursor(dir.path()), 17);
     }
 
     #[test]

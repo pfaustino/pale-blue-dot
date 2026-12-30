@@ -53,7 +53,7 @@ class Store:
         self.catalog_expanding = False
         self.catalog_ready = True
         self.catalog_error = None
-        self._carried_verified: dict[tuple[str, str], str] = {}
+        self._carried_verified: dict[tuple[str, str, str], str] = {}
         self._load_carried_verified()
         self._previous_fingerprints: dict[str, str] = {}
         self._next_fingerprints: dict[str, str] = {}
@@ -563,24 +563,29 @@ class Store:
         except json.JSONDecodeError:
             self._carried_verified = {}
             return
-        carried: dict[tuple[str, str], str] = {}
+        carried: dict[tuple[str, str, str], str] = {}
         if isinstance(payload, dict):
             for key, digest in payload.items():
-                if not isinstance(key, str) or "\t" not in key:
+                if not isinstance(key, str) or not isinstance(digest, str) or not digest:
                     continue
-                cause_id, slice_id = key.split("\t", 1)
-                if cause_id and slice_id and isinstance(digest, str) and digest:
-                    carried[(cause_id, slice_id)] = digest
+                parts = key.split("\t")
+                # Legacy keys were cause\tslice and mixed tiers that reused slice ids.
+                # Ignore those entries so a later generation cannot copy the wrong hash.
+                if len(parts) != 3:
+                    continue
+                cause_id, tier, slice_id = parts
+                if cause_id and tier and slice_id:
+                    carried[(cause_id, tier, slice_id)] = digest
         self._carried_verified = carried
 
     def _save_carried_verified_locked(self) -> None:
         encoded = {
-            f"{cause_id}\t{slice_id}": digest
-            for (cause_id, slice_id), digest in self._carried_verified.items()
+            f"{cause_id}\t{tier}\t{slice_id}": digest
+            for (cause_id, tier, slice_id), digest in self._carried_verified.items()
         }
         self._meta_set("carried_verified", json.dumps(encoded, sort_keys=True))
 
-    def _verified_progress_locked(self) -> dict[tuple[str, str], str]:
+    def _verified_progress_locked(self) -> dict[tuple[str, str, str], str]:
         rows = self._conn.execute(
             """
             SELECT cause_id, payload_json, verified_sha256
@@ -588,7 +593,7 @@ class Store:
             WHERE status = 'verified' AND IFNULL(verified_sha256, '') != ''
             """
         ).fetchall()
-        carried: dict[tuple[str, str], str] = dict(self._carried_verified)
+        carried: dict[tuple[str, str, str], str] = dict(self._carried_verified)
         for row in rows:
             try:
                 payload = json.loads(row["payload_json"])
@@ -600,8 +605,9 @@ class Store:
             slice_id = str(payload.get("slice_id") or slice_obj.get("id") or "")
             digest = str(row["verified_sha256"] or "")
             cause_id = str(row["cause_id"])
+            tier = str(record_tier(payload) or payload.get("tier") or 1)
             if slice_id and digest and self._computation_unchanged(cause_id):
-                carried[(cause_id, slice_id)] = digest
+                carried[(cause_id, tier, slice_id)] = digest
         return carried
 
     def _insert_unit(self, unit: dict[str, Any], now: float) -> None:
@@ -609,9 +615,10 @@ class Store:
         slice_obj = payload.get("slice") if isinstance(payload.get("slice"), dict) else {}
         slice_id = str(payload.get("slice_id") or slice_obj.get("id") or "")
         cause_id = str(unit["cause_id"])
+        tier = str(record_tier(payload) or payload.get("tier") or 1)
         carried_sha = ""
         if self._computation_unchanged(cause_id):
-            carried_sha = self._carried_verified.get((cause_id, slice_id), "")
+            carried_sha = self._carried_verified.get((cause_id, tier, slice_id), "")
         status = "verified" if carried_sha else "open"
         self._conn.execute(
             """
@@ -2292,17 +2299,148 @@ class Store:
             """,
             (work_unit_id, digest),
         ).fetchall()
-        lanes = []
-        seen: set[str] = set()
-        for row in rows:
-            lane = str(row["compute_lane"] or "").strip() or "unknown"
-            if lane not in seen:
-                seen.add(lane)
-                lanes.append(lane)
+        lanes = self._collect_lanes(rows)
+        if not lanes:
+            archived = self._conn.execute(
+                """
+                SELECT compute_lane FROM replicas
+                WHERE (work_unit_id = ? OR work_unit_id LIKE ?)
+                  AND status = 'submitted' AND result_sha256 = ?
+                ORDER BY slot ASC
+                """,
+                (work_unit_id, f"archived:%:{work_unit_id}", digest),
+            ).fetchall()
+            lanes = self._collect_lanes(archived)
+        if not lanes:
+            lanes = self._ledger_lanes(work_unit_id, digest)
+        if not lanes:
+            lanes = ["unknown"]
         agreeing = len(rows)
         if agreeing == 0:
             agreeing = 2
         return agreeing, lanes
+
+    def _collect_lanes(self, rows: list[sqlite3.Row]) -> list[str]:
+        lanes: list[str] = []
+        seen: set[str] = set()
+        for row in rows:
+            lane = str(row["compute_lane"] or "").strip()
+            if not lane or lane == "unknown":
+                continue
+            if lane not in seen:
+                seen.add(lane)
+                lanes.append(lane)
+        return lanes
+
+    def _ledger_lanes(self, work_unit_id: str, digest: str) -> list[str]:
+        if not self.ledger_path.exists():
+            return []
+        lanes: list[str] = []
+        seen: set[str] = set()
+        try:
+            lines = self.ledger_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return []
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            if str(record.get("work_unit_id") or "") != work_unit_id:
+                continue
+            if digest and str(record.get("result_sha256") or "") != digest:
+                continue
+            replicas = record.get("replicas") if isinstance(record.get("replicas"), list) else []
+            for replica in replicas:
+                if not isinstance(replica, dict):
+                    continue
+                lane = str(replica.get("compute_lane") or "").strip()
+                if lane and lane != "unknown" and lane not in seen:
+                    seen.add(lane)
+                    lanes.append(lane)
+        return lanes
+
+    def repair_cross_tier_hash_collisions(self) -> dict[str, Any]:
+        """Requeue verified units whose hash was copied from another tier.
+
+        Epilepsy tier 1 and tier 2 reuse slice ids such as chb01/chb01_03.edf.
+        Older carry-over keyed only by cause+slice, so one tier's verified hash
+        was copied onto the other. Result documents include tier-specific slice
+        labels, so identical hashes across tiers mean at least one unit is wrong.
+        Only units that still lack a stored result are requeued.
+        """
+        now = time.time()
+        requeued: list[str] = []
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT work_unit_id, cause_id, payload_json, verified_sha256
+                FROM work_units
+                WHERE status = 'verified'
+                  AND IFNULL(archived, 0) = 0
+                  AND IFNULL(verified_sha256, '') != ''
+                """
+            ).fetchall()
+            grouped: dict[tuple[str, str, str], list[sqlite3.Row]] = {}
+            for row in rows:
+                payload = _safe_json_object(row["payload_json"])
+                slice_obj = payload.get("slice") if isinstance(payload.get("slice"), dict) else {}
+                slice_id = str(payload.get("slice_id") or slice_obj.get("id") or "")
+                digest = str(row["verified_sha256"] or "")
+                if not slice_id or not digest:
+                    continue
+                grouped.setdefault((str(row["cause_id"]), slice_id, digest), []).append(row)
+            for (_cause, _slice, _digest), members in grouped.items():
+                tiers = set()
+                for row in members:
+                    payload = _safe_json_object(row["payload_json"])
+                    tiers.add(str(record_tier(payload) or payload.get("tier") or 1))
+                if len(tiers) < 2:
+                    continue
+                for row in members:
+                    work_unit_id = str(row["work_unit_id"])
+                    if self._verified_result_exists_locked(work_unit_id):
+                        continue
+                    self._requeue_missing_result_locked(work_unit_id, now)
+                    requeued.append(work_unit_id)
+            if requeued:
+                self._invalidate_stats_cache()
+                self._conn.commit()
+        return {"requeued": requeued, "count": len(requeued)}
+
+    def _requeue_missing_result_locked(self, work_unit_id: str, now: float) -> None:
+        self._conn.execute(
+            """
+            UPDATE work_units
+            SET status = 'open', verified_sha256 = NULL
+            WHERE work_unit_id = ? AND status = 'verified'
+            """,
+            (work_unit_id,),
+        )
+        self._conn.execute(
+            """
+            UPDATE replicas
+            SET status = 'available', device_id = NULL, contributor_id = NULL,
+                result_sha256 = NULL, compute_lane = NULL, compute_ms = NULL,
+                summary = NULL, submitted_at = NULL, lease_expires_at = NULL
+            WHERE work_unit_id = ?
+            """,
+            (work_unit_id,),
+        )
+        self._conn.execute(
+            "DELETE FROM replica_results WHERE work_unit_id = ?",
+            (work_unit_id,),
+        )
+        self._event(
+            work_unit_id,
+            "result_missing_requeued",
+            {"reason": "cross_tier_hash_collision"},
+            now,
+        )
 
     def public_result_record(
         self, work_unit_id: str, include_result: bool = True
