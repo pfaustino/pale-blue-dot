@@ -109,10 +109,14 @@ internal sealed class MainForm : Form
             throw new FileNotFoundException("Bundled pale-blue-dot-rs.exe is missing.");
         }
 
-        var dataDir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "PaleBlueDot",
-            "data");
+        var dataDir = Environment.GetEnvironmentVariable("PBD_DATA_DIR");
+        if (string.IsNullOrWhiteSpace(dataDir))
+        {
+            dataDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "PaleBlueDot",
+                "data");
+        }
         Directory.CreateDirectory(dataDir);
 
         var start = new ProcessStartInfo

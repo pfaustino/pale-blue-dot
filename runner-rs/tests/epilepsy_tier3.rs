@@ -61,6 +61,7 @@ fn download_failures_are_detected_and_mismatches_are_not() {
     ));
     assert!(is_download_failure("dataset URL missing for recording.edf"));
     assert!(is_download_failure("error decoding response body"));
+    assert!(is_download_failure("There is not enough space on the disk (os error 112)"));
     assert!(is_download_failure(
         "error decoding response body for https://s3.amazonaws.com/openneuro.org/example.edf: error decoding response body"
     ));

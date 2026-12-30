@@ -55,4 +55,10 @@ describe("installed runner paths and process launch", () => {
     assert.match(host, /The local runner exited unexpectedly and is restarting/);
     assert.match(host, /updateHandoff \|\| UpdaterIsRunning\(\)/);
   });
+
+  it("lets the desktop host keep PBD_DATA_DIR when the user already set it", () => {
+    const host = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "desktop-host", "MainForm.cs"), "utf8");
+    assert.match(host, /GetEnvironmentVariable\("PBD_DATA_DIR"\)/);
+    assert.match(host, /PaleBlueDot/);
+  });
 });

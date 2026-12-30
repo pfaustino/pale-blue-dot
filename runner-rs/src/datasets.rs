@@ -1,4 +1,5 @@
 use crate::canonical::sha256_hex;
+use crate::dataset_cache::{self, atomic_write, finish_atomic, temp_download_path, FileLock};
 use crate::paths::{ensure_dir, fixture_path};
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -65,7 +66,10 @@ pub fn fetch_to_path(url: &str, dest: &Path) -> Result<String> {
             Ok(mut response) => {
                 let status = response.status();
                 if status.is_success() {
-                    let tmp = dest.with_extension("part");
+                    if dest.is_file() {
+                        return sha256_file(dest);
+                    }
+                    let tmp = temp_download_path(dest);
                     let mut file = File::create(&tmp)?;
                     let mut hasher = Sha256::new();
                     let mut buf = [0u8; 64 * 1024];
@@ -81,11 +85,19 @@ pub fn fetch_to_path(url: &str, dest: &Path) -> Result<String> {
                             }
                         };
                         hasher.update(&buf[..n]);
-                        file.write_all(&buf[..n])?;
+                        if let Err(err) = file.write_all(&buf[..n]) {
+                            let _ = fs::remove_file(&tmp);
+                            if dataset_cache::not_enough_space(&err) {
+                                return Err(anyhow!(
+                                    "There is not enough space on the disk while downloading {url}"
+                                ));
+                            }
+                            return Err(err.into());
+                        }
                     }
                     file.flush()?;
                     drop(file);
-                    fs::rename(&tmp, dest)?;
+                    finish_atomic(&tmp, dest)?;
                     return Ok(hex::encode(hasher.finalize()));
                 }
                 let retryable = status.is_server_error() || status.as_u16() == 429;
@@ -106,6 +118,20 @@ pub fn fetch_to_path(url: &str, dest: &Path) -> Result<String> {
     Err(last_err.unwrap_or_else(|| anyhow!("failed to fetch {url}")))
 }
 
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 pub fn is_retryable_http_status(status: u16) -> bool {
     status == 429 || (500..600).contains(&status)
 }
@@ -119,12 +145,16 @@ pub fn get_dataset(
     offline: bool,
     fixture: Option<&Path>,
 ) -> Result<DatasetFile> {
-    let cause_dir = data_dir.join("datasets").join(cause_id);
+    let cache_root = dataset_cache::cache_dir(data_dir);
+    let cause_dir = cache_root.join(cause_id);
     ensure_dir(&cause_dir)?;
     let dest = cause_dir.join(file_name);
+    let _file_lock = FileLock::acquire(&dest)?;
     if dest.is_file() {
-        let digest = sha256_hex(&fs::read(&dest)?);
+        let digest = sha256_file(&dest)?;
         if expected_sha256.map(|e| e == digest).unwrap_or(true) {
+            dataset_cache::touch(&dest);
+            dataset_cache::pin_file(&dest);
             let stored = read_manifest_url(&cause_dir, file_name);
             return Ok(DatasetFile {
                 path: dest,
@@ -132,7 +162,9 @@ pub fn get_dataset(
                 url: stored.or_else(|| url.map(|s| s.to_string())),
             });
         }
+        let _ = fs::remove_file(&dest);
     }
+    dataset_cache::prepare_for_download(data_dir, 0)?;
     if offline {
         let fixture = fixture
             .map(|p| p.to_path_buf())
@@ -141,10 +173,14 @@ pub fn get_dataset(
         if !fixture.is_file() {
             return Err(anyhow!("offline fixture missing for {cause_id} {file_name}"));
         }
-        fs::copy(&fixture, &dest)?;
-        let digest = sha256_hex(&fs::read(&dest)?);
+        let bytes = fs::read(&fixture)?;
+        dataset_cache::prepare_for_download(data_dir, bytes.len() as u64)?;
+        atomic_write(&dest, &bytes)?;
+        let digest = sha256_hex(&bytes);
         let fixture_url = format!("fixture:{}", fixture.file_name().unwrap().to_string_lossy());
         write_manifest(&cause_dir, file_name, &fixture_url, &digest)?;
+        dataset_cache::touch(&dest);
+        dataset_cache::pin_file(&dest);
         return Ok(DatasetFile {
             path: dest,
             sha256: digest,
@@ -160,6 +196,8 @@ pub fn get_dataset(
         }
     }
     write_manifest(&cause_dir, file_name, url, &digest)?;
+    dataset_cache::touch(&dest);
+    dataset_cache::pin_file(&dest);
     Ok(DatasetFile {
         path: dest,
         sha256: digest,
@@ -194,7 +232,12 @@ fn write_manifest(cause_dir: &Path, file_name: &str, url: &str, sha256: &str) ->
         "sha256": sha256,
         "downloadedAt": chrono::Utc::now().to_rfc3339(),
     });
-    fs::write(path, serde_json::to_string_pretty(&manifest)?)?;
+    let tmp = cause_dir.join(format!("manifest.json.tmp.{}", std::process::id()));
+    fs::write(&tmp, serde_json::to_string_pretty(&manifest)?)?;
+    if path.is_file() {
+        let _ = fs::remove_file(&path);
+    }
+    fs::rename(&tmp, &path)?;
     Ok(())
 }
 

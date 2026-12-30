@@ -64,6 +64,28 @@ Useful environment variables match the Node runner: `PBD_DATA_DIR`,
 `PBD_OFFLINE`, `PBD_BOINC_SERVER_URL`, `PBD_BOINC_MANIFEST_URL`,
 `PBD_RESEARCH_CAUSE`, `PBD_COMPUTE_LANE`, `PBD_FIXTURE_DIR`.
 
+Downloaded research datasets are a re-downloadable cache, not installer
+payload. The runner keeps that cache under `PBD_DATASET_CACHE_GB` (default
+20). Least-recently-used files are removed before a download and after each
+unit finishes, except files needed by the active or queued units and files
+another runner on the same machine has marked in use. If one required file is
+larger than the cap, that file is kept and everything else evictable is
+removed. `PBD_DATASET_CACHE_DIR` points the cache at a shared folder so a GPU
+runner and a CPU verifier can reuse one copy; the default remains
+`<dataDir>/datasets`. `PBD_DATASET_MIN_FREE_GB` (default 5) triggers
+aggressive eviction and a dashboard warning when the cache volume is low on
+free space. `/api/status` includes `datasetCache`.
+
+The Windows desktop host still defaults `PBD_DATA_DIR` to
+`%LOCALAPPDATA%\PaleBlueDot\data`. It does not switch the cache to a shared
+folder automatically, because existing installs already store hundreds of
+gigabytes under each runner's data directory and a silent move would
+re-download on a nearly full disk. To share one cache, or to put datasets on
+another drive, set `PBD_DATASET_CACHE_DIR` (for example
+`D:\PaleBlueDot\dataset-cache`) and optionally `PBD_DATA_DIR` before starting
+the runner. The desktop host honors `PBD_DATA_DIR` when that variable is
+already set.
+
 Installed Windows desktop builds (`PBD_INSTALLED=1`) read
 `client-update.json` from the `pilot-latest` GitHub release, compare the
 published commit and installer SHA-256 with the local client, and can apply
