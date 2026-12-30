@@ -671,6 +671,27 @@ fn prepare_epilepsy(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
     let sweep = slice.get("sweepConfig");
     let plan = window_plan(&parsed, &used, sweep);
     let packed = pack_eeg(&used);
+    let channels_used = used.len();
+    // Keep only channel metadata in the prepared JSON. Serializing every raw
+    // sample as a serde_json::Value costs 32 bytes per sample and aborted the
+    // Windows runner on Tier 7 iEEG files such as ds003876 (about 148 channels
+    // at 1 kHz). Detection only needs labels and sample rates.
+    let edf_channels: Vec<Value> = parsed
+        .channels
+        .iter()
+        .map(|c| {
+            json!({
+                "label": c.label,
+                "srate": c.srate,
+                "samplesPerRecord": c.samples_per_record,
+                "sampleCount": c.samples.len(),
+            })
+        })
+        .collect();
+    let duration_sec = parsed.duration_sec;
+    let truncate_reason = parsed.truncate_reason.clone();
+    drop(used);
+    drop(parsed);
     let resident_key = {
         let mut bytes = Vec::with_capacity(packed.len() * 4);
         for v in &packed {
@@ -704,8 +725,8 @@ fn prepare_epilepsy(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
             "summaryName": format!("{case_id}-summary.txt"),
             "annotated": summary.is_some() && chbmit,
             "seizures": seizures.iter().map(|(s,e)| json!({"startSec": s, "endSec": e})).collect::<Vec<_>>(),
-            "durationSec": parsed.duration_sec,
-            "truncateReason": parsed.truncate_reason,
+            "durationSec": duration_sec,
+            "truncateReason": truncate_reason,
             "plan": {
                 "channels": plan.channels,
                 "samples": plan.samples,
@@ -717,8 +738,8 @@ fn prepare_epilepsy(unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
                 "stepSec": plan.step_sec,
                 "thresholdMultiplier": plan.threshold_multiplier,
             },
-            "channelsUsed": used.len(),
-            "edfChannels": parsed.channels.iter().map(|c| json!({"label": c.label, "samples": c.samples, "srate": c.srate, "samplesPerRecord": c.samples_per_record})).collect::<Vec<_>>(),
+            "channelsUsed": channels_used,
+            "edfChannels": edf_channels,
         }),
         input: packed,
     })
@@ -744,7 +765,9 @@ fn finish_epilepsy(prepared: &Value, line_sums: &[i32]) -> Result<Value> {
         .into_iter()
         .map(|c| line_length::EdfChannel {
             label: c["label"].as_str().unwrap_or("").to_string(),
-            samples: c["samples"].as_array().map(|a| a.iter().filter_map(|v| v.as_f64()).collect()).unwrap_or_default(),
+            // Raw samples are no longer stored in prepared JSON. Detection uses
+            // the kernel line sums plus channel labels and sample rates.
+            samples: Vec::new(),
             samples_per_record: c["samplesPerRecord"].as_u64().unwrap_or(0) as usize,
             srate: c["srate"].as_f64().unwrap_or(256.0),
         })

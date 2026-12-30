@@ -116,6 +116,7 @@ impl Coordinator {
             inner: Arc::new(Mutex::new(inner)),
             status_cache: Arc::new(RwLock::new(json!({}))),
         };
+        coordinator.note_supervisor_restart();
         let _ = coordinator.status();
         Ok(coordinator)
     }
@@ -124,25 +125,51 @@ impl Coordinator {
         Self::new(resolve_data_dir())
     }
 
+    fn lock_inner(&self) -> std::sync::MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn note_supervisor_restart(&self) {
+        let data_dir = self.lock_inner().data_dir.clone();
+        if let Some(notice) = read_supervisor_notice(&data_dir) {
+            if let Some(message) = notice.get("message").and_then(|v| v.as_str()) {
+                let mut inner = self.lock_inner();
+                inner.push_log(message);
+                inner.coordinator_status = message.to_string();
+            }
+        }
+    }
+
     pub fn status(&self) -> Value {
         let (wgpu_ready, adapter) = gpu_snapshot();
         let (gpu, gpus) = detect_gpus(adapter.as_deref());
-        if let Ok(inner) = self.inner.try_lock() {
-            let value = inner.status(wgpu_ready, gpu, gpus);
-            if let Ok(mut cache) = self.status_cache.write() {
-                *cache = value.clone();
+        match self.inner.try_lock() {
+            Ok(inner) => {
+                let value = inner.status(wgpu_ready, gpu, gpus);
+                if let Ok(mut cache) = self.status_cache.write() {
+                    *cache = value.clone();
+                }
+                value
             }
-            return value;
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => {
+                let inner = poisoned.into_inner();
+                let value = inner.status(wgpu_ready, gpu, gpus);
+                if let Ok(mut cache) = self.status_cache.write() {
+                    *cache = value.clone();
+                }
+                value
+            }
+            Err(std::sync::TryLockError::WouldBlock) => self
+                .status_cache
+                .read()
+                .map(|cached| cached.clone())
+                .unwrap_or_else(|_| json!({})),
         }
-        self.status_cache
-            .read()
-            .map(|cached| cached.clone())
-            .unwrap_or_else(|_| json!({}))
     }
 
     pub fn heartbeat_tick(&self) {
         let snapshot = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.lock_inner();
             if !inner.coordinator_connected {
                 None
             } else {
@@ -152,14 +179,19 @@ impl Coordinator {
                         inner.research_cause.clone(),
                         inner.leased_unit_id.clone(),
                         inner.last_heartbeat_ms,
+                        inner.preference.clone(),
                     )
                 })
             }
         };
-        if let Some((client, cause, leased, last_heartbeat_ms)) = snapshot {
+        if let Some((client, cause, leased, last_heartbeat_ms, preference)) = snapshot {
             let now = now_ms();
             if last_heartbeat_ms == 0 || now.saturating_sub(last_heartbeat_ms) >= 30_000 {
-                if client.register(&cause, false).is_ok() {
+                let (lane, gpu_name) = crate::remote::compute_lane_for_preference(&preference);
+                if client
+                    .register_with_compute(&cause, false, Some(&lane), gpu_name.as_deref())
+                    .is_ok()
+                {
                     if let Ok(mut inner) = self.inner.lock() {
                         inner.last_heartbeat_ms = now;
                     }
@@ -178,7 +210,7 @@ impl Coordinator {
 
     pub fn refresh_quorum_batch(&self, limit: usize) -> Result<()> {
         let snapshot = {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             inner.quorum_snapshot(limit)
         };
         let Some((client, pending)) = snapshot else {
@@ -191,7 +223,7 @@ impl Coordinator {
                 Err(err) => updates.push((index, unit_id, sha, generation, Err(err.to_string()))),
             }
         }
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         inner.apply_quorum_updates(updates)?;
         drop(inner);
         // tick() is blocked inside a long download or compute, so the quorum
@@ -226,7 +258,7 @@ impl Coordinator {
     }
 
     pub fn set_research_cause(&self, cause_id: &str) -> Result<Value> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         inner.research_cause = normalize_cause(cause_id);
         inner.allow_cause_switch = true;
         inner.registered_cause = None;
@@ -249,16 +281,16 @@ impl Coordinator {
     }
 
     pub fn data_dir(&self) -> PathBuf {
-        self.inner.lock().unwrap().data_dir.clone()
+        self.lock_inner().data_dir.clone()
     }
 
     pub fn has_active_unit(&self) -> bool {
-        self.inner.lock().unwrap().active.is_some()
+        self.lock_inner().active.is_some()
     }
 
     #[doc(hidden)]
     pub fn debug_set_active_unit(&self, active: bool) {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         inner.active = if active {
             Some(json!({"unitId": "update-wait-test"}))
         } else {
@@ -267,27 +299,27 @@ impl Coordinator {
     }
 
     pub fn set_update_hold(&self, hold: bool) {
-        self.inner.lock().unwrap().update_hold = hold;
+        self.lock_inner().update_hold = hold;
     }
 
     pub fn update_hold(&self) -> bool {
-        self.inner.lock().unwrap().update_hold
+        self.lock_inner().update_hold
     }
 
     pub fn pause(&self) -> Value {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         inner.paused = true;
         inner.status_now()
     }
 
     pub fn resume(&self) -> Value {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         inner.paused = false;
         inner.status_now()
     }
 
     pub fn set_continuous(&self, enabled: bool) -> Result<Value> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         inner.continuous = enabled;
         inner.save()?;
         inner
@@ -297,7 +329,7 @@ impl Coordinator {
     }
 
     pub fn set_preference(&self, preference: &str) -> Result<Value> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         inner.preference = match preference {
             "gpu" | "gpu-only" | "gpu_only" => "gpu".into(),
             "cpu" | "cpu-only" | "cpu_only" => "cpu".into(),
@@ -308,17 +340,17 @@ impl Coordinator {
     }
 
     pub fn queue_units(&self, count: usize) -> Result<Value> {
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         let queued = inner.queue_units(count)?;
         Ok(json!({"queued": queued, "status": inner.status_now()}))
     }
 
     pub fn ledger_json(&self) -> Value {
-        self.inner.lock().unwrap().ledger.to_json()
+        self.lock_inner().ledger.to_json()
     }
 
     pub fn ledger_csv(&self) -> String {
-        self.inner.lock().unwrap().ledger.to_csv()
+        self.lock_inner().ledger.to_csv()
     }
 
     pub fn read_result(&self, unit_id: &str) -> Option<Value> {
@@ -335,14 +367,14 @@ impl Coordinator {
     }
 
     pub fn read_shader_source(&self, id: &str) -> Option<String> {
-        let inner = self.inner.lock().unwrap();
+        let inner = self.lock_inner();
         let dir = inner.project_dir.as_ref()?;
         read_shader(dir, id).ok().map(|(src, _)| src)
     }
 
     pub fn tick(&self) -> Result<()> {
         let (paused, update_hold, data_dir) = {
-            let inner = self.inner.lock().unwrap();
+            let inner = self.lock_inner();
             (inner.paused, inner.update_hold, inner.data_dir.clone())
         };
         if paused || update_hold {
@@ -350,7 +382,7 @@ impl Coordinator {
         }
         let bundle = ensure_workload_bundle(&data_dir);
         {
-            let mut inner = self.inner.lock().unwrap();
+            let mut inner = self.lock_inner();
             if inner.paused || inner.update_hold {
                 return Ok(());
             }
@@ -399,7 +431,7 @@ impl Coordinator {
             }
         }
         self.refresh_quorum_batch(8)?;
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         if inner.paused || inner.update_hold {
             return Ok(());
         }
@@ -420,7 +452,7 @@ impl Coordinator {
         let lease_guard = job.take_lease_guard();
         drop(inner);
         let computed = Self::run_assigned_job_with_timeout(&job);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.lock_inner();
         if computed.as_ref().err().map(|err| err.to_string().contains("unit timed out")).unwrap_or(false) {
             inner.abandon_timed_out_unit(&job)?;
             drop(inner);
@@ -484,18 +516,33 @@ impl Coordinator {
             .clone()
             .ok_or_else(|| anyhow!("project dir missing"))?;
         let (source, _) = read_shader(&project_dir, &prepared.shader_id)?;
-        let mut gpu = global_gpu();
-        let gpu = gpu.as_mut().ok_or_else(|| anyhow!("GPU missing"))?;
-        let bytes = gpu.run(
-            &prepared.shader_id,
-            &source,
-            &bytes_from_i32(&prepared.input),
-            prepared.output_length * 4,
-            [prepared.workgroup_count, 1, 1],
-            Some(&params_bytes(&prepared.params)),
-            Some(&prepared.resident_key),
-        )?;
-        Ok(i32_from_bytes(&bytes))
+        let input = bytes_from_i32(&prepared.input);
+        let output_bytes = prepared.output_length * 4;
+        let dispatch = [prepared.workgroup_count, 1, 1];
+        let uniform = params_bytes(&prepared.params);
+        let resident_key = prepared.resident_key.clone();
+        let shader_id = prepared.shader_id.clone();
+        let gpu_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut gpu = global_gpu();
+            let gpu = gpu.as_mut().ok_or_else(|| anyhow!("GPU missing"))?;
+            gpu.run(
+                &shader_id,
+                &source,
+                &input,
+                output_bytes,
+                dispatch,
+                Some(&uniform),
+                Some(&resident_key),
+            )
+        }));
+        match gpu_result {
+            Ok(Ok(bytes)) => Ok(i32_from_bytes(&bytes)),
+            Ok(Err(err)) => Err(err),
+            Err(_) => {
+                crate::gpu::disable_gpu("GPU compute panicked");
+                Err(anyhow!("GPU compute panicked"))
+            }
+        }
     }
 }
 
@@ -718,7 +765,11 @@ impl Inner {
         let now = now_ms();
         if self.last_heartbeat_ms == 0 || now.saturating_sub(self.last_heartbeat_ms) >= 30_000 {
             let cause = self.research_cause.clone();
-            if client.register(&cause, false).is_ok() {
+            let (lane, gpu_name) = crate::remote::compute_lane_for_preference(&self.preference);
+            if client
+                .register_with_compute(&cause, false, Some(&lane), gpu_name.as_deref())
+                .is_ok()
+            {
                 self.last_heartbeat_ms = now;
             }
         }
@@ -804,7 +855,8 @@ impl Inner {
         let needs_register = self.registered_cause.as_deref() != Some(cause.as_str());
         if needs_register {
             let allow_switch = self.allow_cause_switch || self.registered_cause.is_none();
-            match client.register(&cause, allow_switch) {
+            let (lane, gpu_name) = crate::remote::compute_lane_for_preference(&self.preference);
+            match client.register_with_compute(&cause, allow_switch, Some(&lane), gpu_name.as_deref()) {
                 Ok(_) => {
                     self.registered_cause = Some(cause.clone());
                     self.allow_cause_switch = false;
@@ -2558,6 +2610,7 @@ impl Inner {
             "ledgerTip": self.ledger.last_hash(),
             "coordinatorLogs": self.logs.iter().rev().take(40).cloned().collect::<Vec<_>>(),
             "researchLabel": cause.as_ref().map(|c| c.cause.clone()),
+            "recoveryNotice": read_supervisor_notice(&self.data_dir).unwrap_or(Value::Null),
             "mission": {
                 "studyTitle": mission.get("studyTitle").cloned().unwrap_or(Value::Null),
                 "dataset": mission.get("dataset").cloned().unwrap_or(Value::Null),
@@ -2907,6 +2960,22 @@ impl AssignedJob {
             lease_guard: None,
         }
     }
+}
+
+fn read_supervisor_notice(data_dir: &Path) -> Option<Value> {
+    let path = data_dir.join("runner-supervisor.json");
+    let text = fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    let message = value.get("message").and_then(|v| v.as_str()).unwrap_or("");
+    if message.is_empty() {
+        return None;
+    }
+    Some(json!({
+        "message": message,
+        "restarts": value.get("restarts").cloned().unwrap_or(json!(0)),
+        "lastExitCode": value.get("lastExitCode").cloned().unwrap_or(Value::Null),
+        "updatedAt": value.get("updatedAt").cloned().unwrap_or(Value::Null),
+    }))
 }
 
 fn unit_timeout() -> std::time::Duration {

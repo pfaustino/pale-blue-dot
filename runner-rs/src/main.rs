@@ -95,21 +95,32 @@ async fn main() -> anyhow::Result<()> {
             let coordinator = Coordinator::new(data_dir.clone())?;
             let tick = coordinator.clone();
             std::thread::spawn(move || loop {
-                if let Err(err) = tick.tick() {
-                    eprintln!("tick error: {err}");
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tick.tick()));
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => eprintln!("tick error: {err}"),
+                    Err(_) => eprintln!("tick panicked; continuing"),
                 }
                 std::thread::sleep(Duration::from_millis(250));
             });
             let quorum = coordinator.clone();
             std::thread::spawn(move || loop {
-                if let Err(err) = quorum.refresh_quorum() {
-                    eprintln!("quorum error: {err}");
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| quorum.refresh_quorum()));
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => eprintln!("quorum error: {err}"),
+                    Err(_) => eprintln!("quorum panicked; continuing"),
                 }
                 std::thread::sleep(Duration::from_millis(1500));
             });
             let heartbeat = coordinator.clone();
             std::thread::spawn(move || loop {
-                heartbeat.heartbeat_tick();
+                let result =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| heartbeat.heartbeat_tick()));
+                if result.is_err() {
+                    eprintln!("heartbeat panicked; continuing");
+                }
                 std::thread::sleep(Duration::from_secs(15));
             });
             let updater = UpdateController::new(data_dir.clone(), coordinator.clone());

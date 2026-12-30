@@ -206,6 +206,12 @@ class Store:
         replica_cols = self._table_columns("replicas")
         if "bundle_sha256" not in replica_cols:
             self._conn.execute("ALTER TABLE replicas ADD COLUMN bundle_sha256 TEXT NOT NULL DEFAULT ''")
+        # Nullable identity columns are safe on the existing production database.
+        # Older runners omit these fields; existing rows stay readable as unknown.
+        volunteer_cols = self._table_columns("volunteers")
+        for column in ("hostname", "client_version", "client_commit", "compute_lane", "gpu_name"):
+            if column not in volunteer_cols:
+                self._conn.execute(f"ALTER TABLE volunteers ADD COLUMN {column} TEXT")
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS coordinator_meta (
@@ -685,6 +691,14 @@ class Store:
         if not isinstance(capabilities, dict):
             raise CoordinatorError(400, "capabilities must be an object")
         cause_id = body.get("cause_id") or body.get("causeId")
+        hostname = _optional_identity(body, capabilities, "hostname")
+        client_version = _optional_identity(body, capabilities, "version")
+        client_commit = _optional_identity(body, capabilities, "commit") or client_version
+        compute_lane = (
+            _optional_identity(body, capabilities, "lane")
+            or _optional_identity(body, capabilities, "compute_lane")
+        )
+        gpu_name = _optional_identity(body, capabilities, "gpu_name")
         now = time.time()
         with self._lock:
             self._invalidate_stats_cache()
@@ -695,13 +709,19 @@ class Store:
             self._conn.execute(
                 """
                 INSERT INTO volunteers (
-                    device_id, contributor_id, cause_id, capabilities_json, registered_at, last_seen
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    device_id, contributor_id, cause_id, capabilities_json, registered_at, last_seen,
+                    hostname, client_version, client_commit, compute_lane, gpu_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(device_id) DO UPDATE SET
                     contributor_id = excluded.contributor_id,
                     cause_id = COALESCE(excluded.cause_id, volunteers.cause_id),
                     capabilities_json = excluded.capabilities_json,
-                    last_seen = excluded.last_seen
+                    last_seen = excluded.last_seen,
+                    hostname = COALESCE(excluded.hostname, volunteers.hostname),
+                    client_version = COALESCE(excluded.client_version, volunteers.client_version),
+                    client_commit = COALESCE(excluded.client_commit, volunteers.client_commit),
+                    compute_lane = COALESCE(excluded.compute_lane, volunteers.compute_lane),
+                    gpu_name = COALESCE(excluded.gpu_name, volunteers.gpu_name)
                 """,
                 (
                     device_id,
@@ -710,6 +730,11 @@ class Store:
                     json.dumps(capabilities, sort_keys=True),
                     now,
                     now,
+                    hostname,
+                    client_version,
+                    client_commit,
+                    compute_lane,
+                    gpu_name,
                 ),
             )
             self._conn.commit()
@@ -1563,7 +1588,8 @@ class Store:
             rows = self._conn.execute(
                 """
                 SELECT device_id, contributor_id, cause_id, capabilities_json,
-                       registered_at, last_seen
+                       registered_at, last_seen, hostname, client_version,
+                       client_commit, compute_lane, gpu_name
                 FROM volunteers
                 ORDER BY last_seen DESC, device_id ASC
                 """
@@ -1609,7 +1635,8 @@ class Store:
             volunteer = self._conn.execute(
                 """
                 SELECT device_id, contributor_id, cause_id, capabilities_json,
-                       registered_at, last_seen
+                       registered_at, last_seen, hostname, client_version,
+                       client_commit, compute_lane, gpu_name
                 FROM volunteers WHERE device_id = ?
                 """,
                 (device_id,),
@@ -1735,7 +1762,17 @@ class Store:
             """,
             (device_id,),
         ).fetchone()
-        lane = (lane_row["compute_lane"] if lane_row and lane_row["compute_lane"] else "") or "unknown"
+        stored_lane = _row_text(volunteer, "compute_lane")
+        lane = stored_lane or (
+            (lane_row["compute_lane"] if lane_row and lane_row["compute_lane"] else "") or "unknown"
+        )
+        hostname = _row_text(volunteer, "hostname")
+        gpu_name = _row_text(volunteer, "gpu_name")
+        version = (
+            _row_text(volunteer, "client_commit")
+            or _row_text(volunteer, "client_version")
+            or "unknown"
+        )
         current = self._conn.execute(
             """
             SELECT r.work_unit_id, r.slot, r.lease_expires_at, u.cause_id, u.payload_json
@@ -1786,7 +1823,11 @@ class Store:
             "contributor_id": volunteer["contributor_id"],
             "cause_id": volunteer["cause_id"],
             "lane": lane,
-            "version": "unknown",
+            "version": version,
+            "commit": _row_text(volunteer, "client_commit") or version,
+            "hostname": hostname,
+            "gpu_name": gpu_name,
+            "machine": _machine_label(hostname, lane, gpu_name),
             "registered_at": volunteer["registered_at"],
             "last_seen": last_seen,
             "online": last_seen >= cutoff,
@@ -1882,6 +1923,40 @@ def _require(body: dict[str, Any], key: str) -> str:
     if value is None or str(value).strip() == "":
         raise CoordinatorError(400, f"{key} is required")
     return str(value).strip()
+
+
+def _optional_text(value: Any, limit: int = 200) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    return text[:limit]
+
+
+def _optional_identity(body: dict[str, Any], capabilities: dict[str, Any], key: str) -> str | None:
+    return _optional_text(body.get(key)) or _optional_text(capabilities.get(key))
+
+
+def _row_text(row: sqlite3.Row, key: str) -> str | None:
+    try:
+        value = row[key]
+    except (IndexError, KeyError):
+        return None
+    return _optional_text(value)
+
+
+def _machine_label(hostname: str | None, lane: str, gpu_name: str | None) -> str | None:
+    compute = None
+    if lane in ("local-cpu", "cpu"):
+        compute = "CPU verifier"
+    elif gpu_name:
+        compute = gpu_name
+    elif lane and lane != "unknown":
+        compute = lane
+    if hostname and compute:
+        return f"{hostname} · {compute}"
+    return hostname or compute
 
 
 def _safe_json_object(raw: str | None) -> dict[str, Any]:
