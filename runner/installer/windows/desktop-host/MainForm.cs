@@ -18,6 +18,9 @@ internal sealed class MainForm : Form
     private bool quitting;
     private bool updateHandoff;
     private bool hideNoticeShown;
+    private bool dashboardShown;
+    private int restartCount;
+    private readonly object runnerGate = new();
     private readonly CancellationTokenSource lifetime = new();
 
     public MainForm(EventWaitHandle showEvent, EventWaitHandle quitEvent)
@@ -64,6 +67,8 @@ internal sealed class MainForm : Form
 
         Shown += async (_, _) => await StartAsync();
         FormClosing += OnFormClosing;
+        var supervisor = new Thread(SuperviseRunner) { IsBackground = true };
+        supervisor.Start();
 
         var waiter = new Thread(WaitForShowSignal) { IsBackground = true };
         waiter.Start();
@@ -87,6 +92,7 @@ internal sealed class MainForm : Form
                 return;
             }
             await ShowDashboardAsync();
+            dashboardShown = true;
         }
         catch (Exception ex)
         {
@@ -121,7 +127,160 @@ internal sealed class MainForm : Form
         start.Environment["PBD_NO_OPEN"] = "1";
         start.Environment["PBD_DATA_DIR"] = dataDir;
         start.Environment["PBD_DASHBOARD_DIR"] = Path.Combine(root, "public");
-        runner = Process.Start(start);
+        lock (runnerGate)
+        {
+            runner = Process.Start(start);
+        }
+    }
+
+    private void SuperviseRunner()
+    {
+        var backoffMs = 1000;
+        while (!lifetime.IsCancellationRequested)
+        {
+            try
+            {
+                Thread.Sleep(1000);
+                if (quitting || updateHandoff || UpdaterIsRunning())
+                {
+                    continue;
+                }
+                if (!RunnerHasExited())
+                {
+                    backoffMs = 1000;
+                    continue;
+                }
+                if (!dashboardShown && runner == null)
+                {
+                    continue;
+                }
+
+                var exitCode = ReadRunnerExitCode();
+                restartCount++;
+                var message = "The local runner exited unexpectedly and is restarting.";
+                LogDesktopHost(message + " exit=" + exitCode + " restart=" + restartCount);
+                WriteSupervisorNotice(message, exitCode, restartCount);
+                try
+                {
+                    BeginInvoke(() =>
+                    {
+                        webView.Visible = false;
+                        loadingLabel.Visible = true;
+                        loadingLabel.Text = message;
+                    });
+                }
+                catch
+                {
+                    /* form may be closing */
+                }
+
+                Thread.Sleep(backoffMs);
+                backoffMs = Math.Min(backoffMs * 2, 30000);
+                if (quitting || updateHandoff || lifetime.IsCancellationRequested)
+                {
+                    return;
+                }
+                if (DashboardReadyAsync().GetAwaiter().GetResult())
+                {
+                    backoffMs = 1000;
+                    continue;
+                }
+                StartRunner();
+                if (WaitForDashboardAsync().GetAwaiter().GetResult())
+                {
+                    LogDesktopHost("Runner restarted; dashboard is ready.");
+                    try
+                    {
+                        BeginInvoke(() =>
+                        {
+                            if (webView.CoreWebView2 != null)
+                            {
+                                webView.CoreWebView2.Reload();
+                                webView.Visible = true;
+                                loadingLabel.Visible = false;
+                            }
+                        });
+                    }
+                    catch
+                    {
+                        /* form may be closing */
+                    }
+                    backoffMs = 1000;
+                }
+                else
+                {
+                    LogDesktopHost("Runner restart did not bring the dashboard back yet.");
+                }
+            }
+            catch (Exception ex)
+            {
+                LogDesktopHost("Runner supervisor error: " + ex.Message);
+            }
+        }
+    }
+
+    private bool RunnerHasExited()
+    {
+        try
+        {
+            lock (runnerGate)
+            {
+                if (runner != null)
+                {
+                    return runner.HasExited;
+                }
+            }
+            var lockPid = ReadLockPid();
+            if (lockPid is int pid)
+            {
+                return ProcessHasExited(pid);
+            }
+            return dashboardShown;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private int ReadRunnerExitCode()
+    {
+        try
+        {
+            lock (runnerGate)
+            {
+                if (runner != null && runner.HasExited)
+                {
+                    return runner.ExitCode;
+                }
+            }
+        }
+        catch
+        {
+            /* exit code may be unavailable */
+        }
+        return -1;
+    }
+
+    private void WriteSupervisorNotice(string message, int exitCode, int restarts)
+    {
+        try
+        {
+            var dataDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "PaleBlueDot",
+                "data");
+            Directory.CreateDirectory(dataDir);
+            var json = "{\"message\":\"" + message.Replace("\"", "'") +
+                       "\",\"restarts\":" + restarts +
+                       ",\"lastExitCode\":" + exitCode +
+                       ",\"updatedAt\":\"" + DateTime.UtcNow.ToString("o") + "\"}";
+            File.WriteAllText(Path.Combine(dataDir, "runner-supervisor.json"), json);
+        }
+        catch
+        {
+            /* dashboard notice must not block a restart */
+        }
     }
 
     private async Task<bool> WaitForDashboardAsync()
@@ -332,10 +491,13 @@ internal sealed class MainForm : Form
     {
         try
         {
-            if (runner != null && !runner.HasExited)
+            lock (runnerGate)
             {
-                runner.Kill(entireProcessTree: true);
-                runner.WaitForExit(3000);
+                if (runner != null && !runner.HasExited)
+                {
+                    runner.Kill(entireProcessTree: true);
+                    runner.WaitForExit(3000);
+                }
             }
         }
         catch

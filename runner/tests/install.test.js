@@ -46,4 +46,13 @@ describe("installed runner paths and process launch", () => {
     assert.match(workflow, /PaleBlueDot-Setup\.exe/);
     assert.match(workflow, /sha256/);
   });
+
+  it("restarts an unexpectedly exited desktop runner with backoff", () => {
+    const host = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "desktop-host", "MainForm.cs"), "utf8");
+    assert.match(host, /SuperviseRunner/);
+    assert.match(host, /runner-supervisor\.json/);
+    assert.match(host, /Math\.Min\(backoffMs \* 2, 30000\)/);
+    assert.match(host, /The local runner exited unexpectedly and is restarting/);
+    assert.match(host, /updateHandoff \|\| UpdaterIsRunning\(\)/);
+  });
 });

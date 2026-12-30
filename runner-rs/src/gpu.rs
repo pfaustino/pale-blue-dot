@@ -133,6 +133,13 @@ impl GpuCompute {
                 binding_limit
             ));
         }
+        let (_, _, resident_limit) = self.resident.stats();
+        if input.len() > resident_limit {
+            return Err(anyhow!(
+                "GPU resident cache cannot hold a {} byte input buffer",
+                input.len()
+            ));
+        }
         device.push_error_scope(wgpu::ErrorFilter::Validation);
         let source_hash = sha256_hex(source.as_bytes());
         if self.pipelines.get(shader_id, &source_hash).is_none() {
@@ -296,7 +303,7 @@ static GPU: Mutex<Option<GpuCompute>> = Mutex::new(None);
 static GPU_SNAPSHOT: Mutex<(bool, Option<String>)> = Mutex::new((false, None));
 
 pub fn global_gpu() -> std::sync::MutexGuard<'static, Option<GpuCompute>> {
-    let mut guard = GPU.lock().unwrap();
+    let mut guard = GPU.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if guard.is_none() {
         *guard = Some(GpuCompute::new());
         if let Some(gpu) = guard.as_ref() {
@@ -313,6 +320,23 @@ pub fn global_gpu() -> std::sync::MutexGuard<'static, Option<GpuCompute>> {
         }
     }
     guard
+}
+
+pub fn disable_gpu(reason: &str) {
+    let mut guard = GPU.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(GpuCompute {
+        adapter_name: "CPU fallback".into(),
+        backend: "none".into(),
+        available: false,
+        device: None,
+        queue: None,
+        pipelines: PipelineCache::new(),
+        resident: ResidentCache::new(256 * 1024 * 1024),
+    });
+    if let Ok(mut snapshot) = GPU_SNAPSHOT.lock() {
+        *snapshot = (false, None);
+    }
+    eprintln!("GPU disabled; falling back to CPU: {reason}");
 }
 
 pub fn ensure_gpu() {
