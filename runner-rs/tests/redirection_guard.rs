@@ -44,20 +44,20 @@ using System;
 using System.Runtime.InteropServices;
 public static class Guard {{
   [StructLayout(LayoutKind.Sequential)] public struct Policy {{ public uint Flags; }}
-  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetProcessMitigationPolicy(int policy, ref Policy buffer, UIntPtr length);
-  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetProcessMitigationPolicy(IntPtr process, int policy, out Policy buffer, UIntPtr length);
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool SetProcessMitigationPolicy(int policy, ref Policy buffer, IntPtr length);
+  [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetProcessMitigationPolicy(IntPtr process, int policy, out Policy buffer, IntPtr length);
   [DllImport("kernel32.dll")] public static extern IntPtr GetCurrentProcess();
 }}
 '@
 Add-Type -TypeDefinition $sig
 $p = New-Object Guard+Policy
 $p.Flags = 1
-if (-not [Guard]::SetProcessMitigationPolicy(16, [ref]$p, [UIntPtr]4)) {{
+if (-not [Guard]::SetProcessMitigationPolicy(16, [ref]$p, [IntPtr]4)) {{
   Write-Output ("SET_FAILED " + [Runtime.InteropServices.Marshal]::GetLastWin32Error())
   exit 3
 }}
 $got = New-Object Guard+Policy
-if (-not [Guard]::GetProcessMitigationPolicy([Guard]::GetCurrentProcess(), 16, [ref]$got, [UIntPtr]4)) {{
+if (-not [Guard]::GetProcessMitigationPolicy([Guard]::GetCurrentProcess(), 16, [ref]$got, [IntPtr]4)) {{
   Write-Output "GET_FAILED"
   exit 4
 }}

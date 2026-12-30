@@ -523,10 +523,12 @@ impl Drop for CacheLock {
 
 fn lock_stale(path: &Path) -> bool {
     let Ok(text) = fs::read_to_string(path) else {
-        return true;
+        return lock_unreadable_is_stale(path);
     };
     let Ok(pid) = text.trim().parse::<u32>() else {
-        return true;
+        // The lock file is created empty and the pid is written immediately after.
+        // Treat a fresh unreadable lock as held so a concurrent waiter cannot delete it.
+        return lock_unreadable_is_stale(path);
     };
     if pid == std::process::id() {
         return false;
@@ -542,6 +544,16 @@ fn lock_stale(path: &Path) -> bool {
         }
     }
     false
+}
+
+fn lock_unreadable_is_stale(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return true;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    modified.elapsed().unwrap_or_default() > Duration::from_secs(2)
 }
 
 pub struct FileLock {
