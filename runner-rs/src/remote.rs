@@ -427,7 +427,30 @@ impl RemoteClient {
         bundle_sha256: &str,
         bundle_generation: u64,
     ) -> Result<SubmitOutcome, RemoteError> {
-        let body = json!({
+        self.submit_with_result(
+            work_unit_id,
+            digest,
+            compute_lane,
+            compute_ms,
+            summary,
+            bundle_sha256,
+            bundle_generation,
+            None,
+        )
+    }
+
+    pub fn submit_with_result(
+        &self,
+        work_unit_id: &str,
+        digest: &str,
+        compute_lane: &str,
+        compute_ms: u64,
+        summary: &str,
+        bundle_sha256: &str,
+        bundle_generation: u64,
+        result_bytes: Option<&[u8]>,
+    ) -> Result<SubmitOutcome, RemoteError> {
+        let mut body = json!({
             "work_unit_id": work_unit_id,
             "device_id": self.identity.device_id,
             "contributor_id": self.identity.contributor_id,
@@ -440,6 +463,11 @@ impl RemoteClient {
             "bundle_generation": bundle_generation,
             "bundleGeneration": bundle_generation,
         });
+        if let Err(err) = crate::result_upload::attach_result_fields(&mut body, result_bytes) {
+            return Err(RemoteError::Other(format!(
+                "could not encode result upload: {err}"
+            )));
+        }
         let (_, value) = request_json(
             "POST",
             &format!("{}/api/boinc/submit", self.base),
@@ -484,6 +512,40 @@ impl RemoteClient {
 
     pub fn stats(&self) -> Result<Value, RemoteError> {
         request_json("GET", &format!("{}/api/boinc/stats", self.base), None).map(|(_, v)| v)
+    }
+
+    pub fn results_needed(&self, work_unit_ids: &[String]) -> Result<Value, RemoteError> {
+        let body = json!({ "work_unit_ids": work_unit_ids });
+        request_json(
+            "POST",
+            &format!("{}/api/boinc/results/needed", self.base),
+            Some(&body),
+        )
+        .map(|(_, v)| v)
+    }
+
+    pub fn upload_result(
+        &self,
+        work_unit_id: &str,
+        digest: &str,
+        result_bytes: &[u8],
+    ) -> Result<Value, RemoteError> {
+        let (b64, encoding) = crate::result_upload::upload_fields(result_bytes)
+            .map_err(|e| RemoteError::Other(e.to_string()))?;
+        let body = json!({
+            "work_unit_id": work_unit_id,
+            "device_id": self.identity.device_id,
+            "contributor_id": self.identity.contributor_id,
+            "result_sha256": digest,
+            "result_gzip_b64": b64,
+            "result_encoding": encoding,
+        });
+        request_json(
+            "POST",
+            &format!("{}/api/boinc/result", self.base),
+            Some(&body),
+        )
+        .map(|(_, v)| v)
     }
 }
 

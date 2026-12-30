@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+import hashlib
 import json
 import shutil
 import sqlite3
@@ -130,6 +132,8 @@ class Store:
                     extra.unlink()
             self._conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=5)
             self._configure_connection()
+            self._migrate_schema()
+            self._conn.commit()
             self.bundle_sha256 = self._meta_get("bundle_sha256")
             try:
                 self.generation = int(self._meta_get("generation") or "0")
@@ -268,6 +272,43 @@ class Store:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_work_units_archived_status ON work_units(archived, status)"
         )
+        # Result documents are additive. CREATE TABLE IF NOT EXISTS is safe on the
+        # existing production database and leaves hash-only historical rows intact.
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS replica_results (
+                replica_id INTEGER PRIMARY KEY,
+                work_unit_id TEXT NOT NULL,
+                result_sha256 TEXT NOT NULL,
+                encoding TEXT NOT NULL,
+                payload BLOB NOT NULL,
+                uncompressed_bytes INTEGER NOT NULL,
+                uploaded_at REAL NOT NULL
+            )
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS verified_results (
+                work_unit_id TEXT PRIMARY KEY,
+                cause_id TEXT NOT NULL,
+                result_sha256 TEXT NOT NULL,
+                encoding TEXT NOT NULL,
+                payload BLOB NOT NULL,
+                uncompressed_bytes INTEGER NOT NULL,
+                stored_at REAL NOT NULL
+            )
+            """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_replica_results_unit ON replica_results(work_unit_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_verified_results_cause ON verified_results(cause_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_verified_results_sha ON verified_results(result_sha256)"
+        )
 
     def _meta_get(self, key: str) -> str:
         row = self._conn.execute(
@@ -292,6 +333,8 @@ class Store:
         return isinstance(payload, dict) and isinstance(payload.get("slice"), dict)
 
     def _reseed(self) -> None:
+        self._conn.execute("DELETE FROM replica_results")
+        self._conn.execute("DELETE FROM verified_results")
         self._conn.execute("DELETE FROM replicas")
         self._conn.execute("DELETE FROM work_units")
         self._conn.execute("DELETE FROM quorum_events")
@@ -468,6 +511,14 @@ class Store:
                     SET work_unit_id = ?, archived = 1
                     WHERE work_unit_id = ?
                     """,
+                    (archived_id, original),
+                )
+                self._conn.execute(
+                    "UPDATE replica_results SET work_unit_id = ? WHERE work_unit_id = ?",
+                    (archived_id, original),
+                )
+                self._conn.execute(
+                    "UPDATE verified_results SET work_unit_id = ? WHERE work_unit_id = ?",
                     (archived_id, original),
                 )
                 self._event(
@@ -994,6 +1045,7 @@ class Store:
                 """,
                 (work_unit_id,),
             ).fetchall()
+            result_stored = self._verified_result_exists_locked(unit["work_unit_id"])
         submitted = [row for row in replicas if row["status"] == "submitted"]
         return {
             "work_unit_id": unit["work_unit_id"],
@@ -1003,6 +1055,7 @@ class Store:
             "verified_sha256": unit["verified_sha256"],
             "bundle_sha256": unit["bundle_sha256"] or self.bundle_sha256,
             "bundle_generation": self.generation,
+            "result_stored": result_stored,
             "submitted": len(submitted),
             "needed": 2 if unit["status"] != "tiebreak" else 3,
             "replicas": [
@@ -1016,13 +1069,17 @@ class Store:
             ],
         }
 
-    def submit(self, body: dict[str, Any]) -> dict[str, Any]:
+    def submit(self, body: dict[str, Any], result_bytes: bytes | None = None) -> dict[str, Any]:
         work_unit_id = _require(body, "work_unit_id")
         device_id = _require(body, "device_id")
         contributor_id = _require(body, "contributor_id")
         result_sha256 = _require(body, "result_sha256").lower()
         if len(result_sha256) != 64 or any(c not in "0123456789abcdef" for c in result_sha256):
             raise CoordinatorError(400, "result_sha256 must be a 64-character hex digest")
+        if result_bytes is not None:
+            digest = hashlib.sha256(result_bytes).hexdigest()
+            if digest != result_sha256:
+                raise CoordinatorError(400, "uploaded result bytes do not match result_sha256")
         compute_lane = body.get("compute_lane") or "cpu"
         compute_ms = int(body.get("compute_ms") or 0)
         summary = body.get("summary") or ""
@@ -1073,11 +1130,20 @@ class Store:
                     replica["replica_id"],
                 ),
             )
+            if result_bytes is not None:
+                self._store_replica_result_locked(
+                    int(replica["replica_id"]),
+                    work_unit_id,
+                    result_sha256,
+                    result_bytes,
+                    now,
+                )
             self._conn.execute(
                 "UPDATE volunteers SET last_seen = ? WHERE device_id = ?",
                 (now, device_id),
             )
             outcome = self._evaluate_quorum(work_unit_id, now)
+            outcome["result_stored"] = self._verified_result_exists_locked(work_unit_id)
             self._conn.commit()
             self._refresh_lease_metrics_locked(now)
             return outcome
@@ -1205,6 +1271,7 @@ class Store:
         with self.ledger_path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, sort_keys=True) + "\n")
         self._event(work_unit_id, kind, {"result_sha256": digest}, now)
+        self._promote_canonical_result_locked(work_unit_id, digest, now)
         return {
             "work_unit_id": work_unit_id,
             "status": "verified",
@@ -1916,6 +1983,441 @@ class Store:
         if replica and replica["lease_expires_at"] is not None:
             return float(replica["lease_expires_at"]) - float(self.lease_ttl_sec)
         return None
+
+    def _verified_result_exists_locked(self, work_unit_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM verified_results WHERE work_unit_id = ?",
+            (work_unit_id,),
+        ).fetchone()
+        return row is not None
+
+    def _store_replica_result_locked(
+        self,
+        replica_id: int,
+        work_unit_id: str,
+        result_sha256: str,
+        result_bytes: bytes,
+        now: float,
+    ) -> None:
+        payload = gzip.compress(result_bytes, compresslevel=6)
+        self._conn.execute(
+            """
+            INSERT INTO replica_results (
+                replica_id, work_unit_id, result_sha256, encoding, payload,
+                uncompressed_bytes, uploaded_at
+            ) VALUES (?, ?, ?, 'gzip', ?, ?, ?)
+            ON CONFLICT(replica_id) DO UPDATE SET
+                work_unit_id = excluded.work_unit_id,
+                result_sha256 = excluded.result_sha256,
+                encoding = excluded.encoding,
+                payload = excluded.payload,
+                uncompressed_bytes = excluded.uncompressed_bytes,
+                uploaded_at = excluded.uploaded_at
+            """,
+            (
+                replica_id,
+                work_unit_id,
+                result_sha256,
+                payload,
+                len(result_bytes),
+                now,
+            ),
+        )
+
+    def _store_verified_result_locked(
+        self,
+        work_unit_id: str,
+        cause_id: str,
+        result_sha256: str,
+        result_bytes: bytes,
+        now: float,
+    ) -> None:
+        payload = gzip.compress(result_bytes, compresslevel=6)
+        self._conn.execute(
+            """
+            INSERT INTO verified_results (
+                work_unit_id, cause_id, result_sha256, encoding, payload,
+                uncompressed_bytes, stored_at
+            ) VALUES (?, ?, ?, 'gzip', ?, ?, ?)
+            ON CONFLICT(work_unit_id) DO UPDATE SET
+                cause_id = excluded.cause_id,
+                result_sha256 = excluded.result_sha256,
+                encoding = excluded.encoding,
+                payload = excluded.payload,
+                uncompressed_bytes = excluded.uncompressed_bytes,
+                stored_at = excluded.stored_at
+            """,
+            (
+                work_unit_id,
+                cause_id,
+                result_sha256,
+                payload,
+                len(result_bytes),
+                now,
+            ),
+        )
+
+    def _promote_canonical_result_locked(
+        self, work_unit_id: str, digest: str, now: float
+    ) -> None:
+        if self._verified_result_exists_locked(work_unit_id):
+            self._conn.execute(
+                "DELETE FROM replica_results WHERE work_unit_id = ?",
+                (work_unit_id,),
+            )
+            return
+        unit = self._conn.execute(
+            "SELECT cause_id FROM work_units WHERE work_unit_id = ?",
+            (work_unit_id,),
+        ).fetchone()
+        if unit is None:
+            return
+        row = self._conn.execute(
+            """
+            SELECT rr.payload, rr.encoding, rr.result_sha256, rr.uncompressed_bytes
+            FROM replica_results rr
+            JOIN replicas r ON r.replica_id = rr.replica_id
+            WHERE rr.work_unit_id = ?
+              AND rr.result_sha256 = ?
+              AND r.status = 'submitted'
+              AND r.result_sha256 = ?
+            ORDER BY r.slot ASC, rr.uploaded_at ASC
+            LIMIT 1
+            """,
+            (work_unit_id, digest, digest),
+        ).fetchone()
+        if row is not None:
+            data = gzip.decompress(row["payload"]) if (row["encoding"] or "gzip") == "gzip" else row["payload"]
+            if hashlib.sha256(data).hexdigest() == digest:
+                self._store_verified_result_locked(
+                    work_unit_id,
+                    str(unit["cause_id"]),
+                    digest,
+                    data,
+                    now,
+                )
+        self._conn.execute(
+            "DELETE FROM replica_results WHERE work_unit_id = ?",
+            (work_unit_id,),
+        )
+
+    def upload_verified_result(self, body: dict[str, Any], result_bytes: bytes) -> dict[str, Any]:
+        work_unit_id = _require(body, "work_unit_id")
+        result_sha256 = _require(body, "result_sha256").lower()
+        if len(result_sha256) != 64 or any(c not in "0123456789abcdef" for c in result_sha256):
+            raise CoordinatorError(400, "result_sha256 must be a 64-character hex digest")
+        digest = hashlib.sha256(result_bytes).hexdigest()
+        if digest != result_sha256:
+            raise CoordinatorError(400, "uploaded result bytes do not match result_sha256")
+        now = time.time()
+        with self._lock:
+            unit = self._conn.execute(
+                """
+                SELECT * FROM work_units
+                WHERE work_unit_id = ? AND IFNULL(archived, 0) = 0
+                """,
+                (work_unit_id,),
+            ).fetchone()
+            if unit is None:
+                raise CoordinatorError(404, "unknown work unit")
+            if unit["status"] != "verified":
+                raise CoordinatorError(409, "work unit is not verified")
+            verified = str(unit["verified_sha256"] or "").lower()
+            if not verified or verified != result_sha256:
+                raise CoordinatorError(409, "result_sha256 does not match verified_sha256")
+            if self._verified_result_exists_locked(work_unit_id):
+                existing = self._conn.execute(
+                    "SELECT result_sha256 FROM verified_results WHERE work_unit_id = ?",
+                    (work_unit_id,),
+                ).fetchone()
+                if existing and existing["result_sha256"] == verified:
+                    return {
+                        "work_unit_id": work_unit_id,
+                        "status": "verified",
+                        "result_sha256": verified,
+                        "result_stored": True,
+                        "duplicate": True,
+                    }
+            self._store_verified_result_locked(
+                work_unit_id,
+                str(unit["cause_id"]),
+                verified,
+                result_bytes,
+                now,
+            )
+            self._conn.execute(
+                "DELETE FROM replica_results WHERE work_unit_id = ?",
+                (work_unit_id,),
+            )
+            self._conn.commit()
+        return {
+            "work_unit_id": work_unit_id,
+            "status": "verified",
+            "result_sha256": verified,
+            "result_stored": True,
+            "duplicate": False,
+        }
+
+    def results_needed(self, work_unit_ids: list[str]) -> dict[str, Any]:
+        ids = []
+        seen: set[str] = set()
+        for raw in work_unit_ids:
+            work_unit_id = str(raw or "").strip()
+            if not work_unit_id or work_unit_id in seen:
+                continue
+            seen.add(work_unit_id)
+            ids.append(work_unit_id)
+        needed = []
+        with self._lock:
+            for work_unit_id in ids:
+                unit = self._conn.execute(
+                    """
+                    SELECT work_unit_id, verified_sha256, status
+                    FROM work_units
+                    WHERE work_unit_id = ? AND IFNULL(archived, 0) = 0
+                    """,
+                    (work_unit_id,),
+                ).fetchone()
+                if unit is None or unit["status"] != "verified":
+                    continue
+                if self._verified_result_exists_locked(work_unit_id):
+                    continue
+                digest = str(unit["verified_sha256"] or "")
+                if not digest:
+                    continue
+                needed.append(
+                    {
+                        "work_unit_id": work_unit_id,
+                        "verified_sha256": digest,
+                    }
+                )
+        return {"needed": needed}
+
+    def public_results_causes(self) -> dict[str, Any]:
+        with self._lock:
+            verified_rows = self._conn.execute(
+                """
+                SELECT cause_id, payload_json
+                FROM work_units
+                WHERE status = 'verified' AND IFNULL(archived, 0) = 0
+                """
+            ).fetchall()
+            stored_rows = self._conn.execute(
+                """
+                SELECT u.cause_id, u.payload_json
+                FROM verified_results r
+                JOIN work_units u ON u.work_unit_id = r.work_unit_id
+                WHERE u.status = 'verified' AND IFNULL(u.archived, 0) = 0
+                """
+            ).fetchall()
+        causes: dict[str, dict[str, Any]] = {}
+
+        def bucket(cause_id: str) -> dict[str, Any]:
+            row = causes.get(cause_id)
+            if row is None:
+                row = {
+                    "cause": cause_id,
+                    "verified_units": 0,
+                    "stored_results": 0,
+                    "tiers": {},
+                }
+                causes[cause_id] = row
+            return row
+
+        def tier_bucket(cause_row: dict[str, Any], tier: int) -> dict[str, Any]:
+            tiers = cause_row["tiers"]
+            item = tiers.get(tier)
+            if item is None:
+                item = {"tier": tier, "verified_units": 0, "stored_results": 0}
+                tiers[tier] = item
+            return item
+
+        for row in verified_rows:
+            payload = _safe_json_object(row["payload_json"])
+            cause_row = bucket(str(row["cause_id"]))
+            cause_row["verified_units"] += 1
+            tier_bucket(cause_row, record_tier(payload) or 1)["verified_units"] += 1
+        for row in stored_rows:
+            payload = _safe_json_object(row["payload_json"])
+            cause_row = bucket(str(row["cause_id"]))
+            cause_row["stored_results"] += 1
+            tier_bucket(cause_row, record_tier(payload) or 1)["stored_results"] += 1
+        packed = []
+        stored_total = 0
+        verified_total = 0
+        for cause_id in sorted(causes):
+            cause_row = causes[cause_id]
+            stored_total += int(cause_row["stored_results"])
+            verified_total += int(cause_row["verified_units"])
+            packed.append(
+                {
+                    "cause": cause_id,
+                    "verified_units": cause_row["verified_units"],
+                    "stored_results": cause_row["stored_results"],
+                    "tiers": [cause_row["tiers"][tier] for tier in sorted(cause_row["tiers"])],
+                }
+            )
+        return {
+            "causes": packed,
+            "stored_results": stored_total,
+            "verified_units": verified_total,
+        }
+
+    def _verified_at_locked(self, work_unit_id: str) -> float | None:
+        row = self._conn.execute(
+            """
+            SELECT created_at FROM quorum_events
+            WHERE work_unit_id = ? AND kind IN ('quorum_match', 'tiebreak_match')
+            ORDER BY event_id DESC
+            LIMIT 1
+            """,
+            (work_unit_id,),
+        ).fetchone()
+        if row is not None:
+            return float(row["created_at"])
+        stored = self._conn.execute(
+            "SELECT stored_at FROM verified_results WHERE work_unit_id = ?",
+            (work_unit_id,),
+        ).fetchone()
+        if stored is not None:
+            return float(stored["stored_at"])
+        return None
+
+    def _agreement_locked(self, work_unit_id: str, digest: str) -> tuple[int, list[str]]:
+        rows = self._conn.execute(
+            """
+            SELECT compute_lane FROM replicas
+            WHERE work_unit_id = ? AND status = 'submitted' AND result_sha256 = ?
+            ORDER BY slot ASC
+            """,
+            (work_unit_id, digest),
+        ).fetchall()
+        lanes = []
+        seen: set[str] = set()
+        for row in rows:
+            lane = str(row["compute_lane"] or "").strip() or "unknown"
+            if lane not in seen:
+                seen.add(lane)
+                lanes.append(lane)
+        agreeing = len(rows)
+        if agreeing == 0:
+            agreeing = 2
+        return agreeing, lanes
+
+    def public_result_record(
+        self, work_unit_id: str, include_result: bool = True
+    ) -> dict[str, Any]:
+        work_unit_id = (work_unit_id or "").strip()
+        if not work_unit_id:
+            raise CoordinatorError(400, "work_unit_id is required")
+        with self._lock:
+            unit = self._conn.execute(
+                """
+                SELECT * FROM work_units
+                WHERE work_unit_id = ? AND IFNULL(archived, 0) = 0
+                """,
+                (work_unit_id,),
+            ).fetchone()
+            if unit is None:
+                raise CoordinatorError(404, "unknown work unit")
+            stored = self._conn.execute(
+                "SELECT * FROM verified_results WHERE work_unit_id = ?",
+                (work_unit_id,),
+            ).fetchone()
+            if stored is None:
+                raise CoordinatorError(404, "verified result is not stored yet")
+            payload_bytes = (
+                gzip.decompress(stored["payload"])
+                if (stored["encoding"] or "gzip") == "gzip"
+                else stored["payload"]
+            )
+            digest = str(unit["verified_sha256"] or stored["result_sha256"] or "")
+            agreeing, lanes = self._agreement_locked(work_unit_id, digest)
+            verified_at = self._verified_at_locked(work_unit_id)
+            payload = _safe_json_object(unit["payload_json"])
+            cause_id = str(unit["cause_id"])
+        return {
+            "work_unit_id": work_unit_id,
+            "cause_id": cause_id,
+            "payload": payload,
+            "verified_sha256": digest,
+            "verified_at": verified_at,
+            "agreeing_devices": agreeing,
+            "compute_lanes": lanes,
+            "result_bytes": payload_bytes if include_result else None,
+        }
+
+    def public_results_page(
+        self,
+        *,
+        cause_id: str = "",
+        tier: int | None = None,
+        dataset: str = "",
+        limit: int = 50,
+        cursor: str = "",
+    ) -> dict[str, Any]:
+        cause_id = (cause_id or "").strip()
+        dataset = (dataset or "").strip()
+        cursor = (cursor or "").strip()
+        limit = min(200, max(1, int(limit)))
+        clauses = [
+            "u.status = 'verified'",
+            "IFNULL(u.archived, 0) = 0",
+        ]
+        params: list[Any] = []
+        if cause_id:
+            clauses.append("u.cause_id = ?")
+            params.append(cause_id)
+        if cursor:
+            clauses.append("u.work_unit_id > ?")
+            params.append(cursor)
+        fetch_limit = limit + 1 if tier is None and not dataset else max(limit * 8, 200)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT u.work_unit_id, u.cause_id, u.payload_json, u.verified_sha256
+                FROM verified_results r
+                JOIN work_units u ON u.work_unit_id = r.work_unit_id
+                WHERE {' AND '.join(clauses)}
+                ORDER BY u.work_unit_id ASC
+                LIMIT ?
+                """,
+                (*params, fetch_limit if (tier is not None or dataset) else limit + 1),
+            ).fetchall()
+            packed = []
+            next_cursor = None
+            scanned_last = ""
+            for row in rows:
+                scanned_last = str(row["work_unit_id"])
+                payload = _safe_json_object(row["payload_json"])
+                row_tier = record_tier(payload) or 1
+                if tier is not None and row_tier != int(tier):
+                    continue
+                labels_dataset = str(payload.get("dataset") or "")
+                slice_obj = payload.get("slice") if isinstance(payload.get("slice"), dict) else {}
+                source = str(slice_obj.get("source") or labels_dataset)
+                if dataset and dataset.lower() not in source.lower() and dataset.lower() not in labels_dataset.lower():
+                    continue
+                digest = str(row["verified_sha256"] or "")
+                agreeing, lanes = self._agreement_locked(row["work_unit_id"], digest)
+                packed.append(
+                    {
+                        "work_unit_id": row["work_unit_id"],
+                        "cause_id": row["cause_id"],
+                        "payload": payload,
+                        "verified_sha256": digest,
+                        "verified_at": self._verified_at_locked(row["work_unit_id"]),
+                        "agreeing_devices": agreeing,
+                        "compute_lanes": lanes,
+                    }
+                )
+                if len(packed) >= limit:
+                    break
+            if len(packed) >= limit:
+                next_cursor = packed[-1]["work_unit_id"]
+            elif scanned_last and len(rows) >= fetch_limit:
+                next_cursor = scanned_last
+        return {"results": packed, "next_cursor": next_cursor, "limit": limit}
 
 
 def _require(body: dict[str, Any], key: str) -> str:

@@ -53,14 +53,21 @@ the same health check in the dashboard.
 - `GET /workloads/pale-blue-dot-workloads.zip.sha256` — checksum.
 - `POST /api/boinc/register` — `device_id`, `contributor_id`, capabilities, optional `cause_id`.
 - `POST /api/boinc/lease` — next unit for `causeId`. Stay-on-cause is strict. Two replicas of one unit go to two different `device_id`s. A device holds at most one live lease; a repeat request returns and renews that lease. The runner must send `bundle_sha256` for the workload bundle it actually loaded.
-- `POST /api/boinc/submit` — result hash. An accepted submit releases the lease immediately. Two matching hashes verify the unit. A mismatch opens a third tie-breaker replica. `bundle_sha256` must match the loaded bundle.
+- `POST /api/boinc/submit` — result hash. An accepted submit releases the lease immediately. Two matching hashes verify the unit. A mismatch opens a third tie-breaker replica. `bundle_sha256` must match the loaded bundle. New runners may also send the result document (`result_gzip_b64`); the coordinator checks that those bytes hash to `result_sha256`. Old runners that send only the hash still work.
+- `POST /api/boinc/result` — late upload of a verified result document. Accepted when the bytes hash to `verified_sha256`. Used to backfill units that were verified before result storage existed.
+- `POST /api/boinc/results/needed` — given up to 100 `work_unit_ids`, returns verified units that still lack a stored result.
+- `GET /results` — public page for researchers to browse and download verified results by cause.
+- `GET /api/results/causes` — counts of verified units and stored results per cause and tier.
+- `GET /api/results?cause=&tier=&dataset=&limit=&cursor=` — paginated public result metadata. Add `include_result=1` to embed the document.
+- `GET /api/results/{work_unit_id}` — one stored result plus license, study title, slice, agreeing-device count, and compute lanes. Device IDs, contributor IDs, and hostnames are omitted.
+- `GET /api/results/export?cause=&tier=&format=csv|ndjson` — streaming download. CSV defaults to metadata plus a result link; NDJSON includes the result document. Exports are concurrency- and rate-limited.
 - `GET /api/boinc/stats` — active volunteers, verified units, quorum pass rate, per-cause progress, recent verified results, and live-lease metrics (`live_leases`, average and max active leases per device).
 - `GET /admin` — read-only admin page. The page asks for `PBD_ADMIN_TOKEN` and keeps it in memory only.
 - `GET /admin/api/clients` — paginated device list. Optional filters: `online`, `cause`, `lane`, `page`, `page_size`. Requires `Authorization: Bearer $PBD_ADMIN_TOKEN`.
 - `GET /admin/api/clients/{device_id}` — one device, recent results, and quorum history. Same bearer token.
 - `GET /admin/api/leases` — live leases grouped by cause, with start and expiry. Optional `cause` filter. Same bearer token.
 
-Verified rows are appended to `/data/verified.jsonl`. Lease state lives in `/data/coordinator.sqlite`.
+Verified rows are appended to `/data/verified.jsonl`. Lease state lives in `/data/coordinator.sqlite`. Canonical result documents are stored compressed in the same SQLite database, one copy per verified unit. The Railway volume must have room for that growth: the live pilot currently has about 23,000 verified epilepsy units, and local result files on one volunteer PC are about 0.1 GB for ~13,000 slices. After gzip, expect on the order of a few hundred megabytes once runners backfill, plus replica copies held only until quorum. No Railway volume change is required for the first backfill if the existing volume still has free space; watch `/data` after deploy.
 
 ### Admin dashboard
 

@@ -63,7 +63,7 @@ export function Landing() {
           <p>
             Fund escrow first. Publish a plain-language pitch and what a win looks like.
             Watch units queue, run, verify 2/2, or quarantine on mismatch. Download
-            provenance.
+            provenance and verified slice results.
           </p>
         </article>
       </section>

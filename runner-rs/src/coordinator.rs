@@ -18,6 +18,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,6 +30,7 @@ const CREDIT_USD: f64 = 0.001;
 pub struct Coordinator {
     inner: Arc<Mutex<Inner>>,
     status_cache: Arc<RwLock<Value>>,
+    backfill_cursor: Arc<AtomicUsize>,
 }
 
 struct Inner {
@@ -117,6 +119,7 @@ impl Coordinator {
         let coordinator = Self {
             inner: Arc::new(Mutex::new(inner)),
             status_cache: Arc::new(RwLock::new(json!({}))),
+            backfill_cursor: Arc::new(AtomicUsize::new(0)),
         };
         coordinator.note_supervisor_restart();
         {
@@ -209,6 +212,82 @@ impl Coordinator {
             }
         }
         self.renew_active_remote_lease();
+    }
+
+    pub fn backfill_results(&self) -> Result<()> {
+        let snapshot = {
+            let inner = self.lock_inner();
+            if inner.paused || inner.update_hold || inner.active.is_some() {
+                return Ok(());
+            }
+            match inner.remote.clone() {
+                Some(client) if inner.coordinator_connected => {
+                    Some((client, inner.data_dir.clone()))
+                }
+                _ => None,
+            }
+        };
+        let Some((client, data_dir)) = snapshot else {
+            return Ok(());
+        };
+        let local = crate::result_upload::list_local_results(&data_dir);
+        if local.is_empty() {
+            return Ok(());
+        }
+        let start = self.backfill_cursor.load(Ordering::Relaxed) % local.len();
+        let mut batch = Vec::new();
+        for offset in 0..local.len().min(40) {
+            batch.push(local[(start + offset) % local.len()].0.clone());
+        }
+        self.backfill_cursor
+            .store(start + batch.len(), Ordering::Relaxed);
+        let needed = match client.results_needed(&batch) {
+            Ok(value) => value,
+            Err(err) => {
+                let message = err.to_string();
+                if message.contains("HTTP 404") {
+                    return Ok(());
+                }
+                return Err(anyhow!(message));
+            }
+        };
+        let wanted = needed
+            .get("needed")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut uploaded = 0usize;
+        for row in wanted {
+            if uploaded >= 2 {
+                break;
+            }
+            let Some(unit_id) = row.get("work_unit_id").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(expected) = row.get("verified_sha256").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let path = data_dir.join("results").join(format!("{unit_id}.json"));
+            let Ok(value) = crate::result_upload::load_result_file(&path) else {
+                continue;
+            };
+            let Ok((digest, bytes)) = crate::result_upload::prepare_upload(&value) else {
+                continue;
+            };
+            if digest != expected {
+                continue;
+            }
+            match client.upload_result(unit_id, &digest, &bytes) {
+                Ok(_) => uploaded += 1,
+                Err(err) => {
+                    let mut inner = self.lock_inner();
+                    inner.push_log(&format!("{unit_id} result backfill failed: {err}"));
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+        }
+        Ok(())
     }
 
     pub fn refresh_quorum(&self) -> Result<()> {
@@ -2127,8 +2206,25 @@ impl Inner {
                     if let Some(client) = self.remote.clone() {
                         drop(remote_lease);
                         let summary = output.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+                        fs::write(
+                            self.data_dir
+                                .join("results")
+                                .join(format!("{unit_id}.json")),
+                            serde_json::to_string_pretty(&output)?,
+                        )?;
                         progress::begin_submit();
-                        match client.submit(
+                        let result_bytes = crate::result_upload::canonical_result_bytes(&output);
+                        let upload = if result_bytes.len() > crate::result_upload::RESULT_MAX_BYTES {
+                            self.push_log(&format!(
+                                "{unit_id} result is {} bytes; submitting the hash only (limit {})",
+                                result_bytes.len(),
+                                crate::result_upload::RESULT_MAX_BYTES
+                            ));
+                            None
+                        } else {
+                            Some(result_bytes)
+                        };
+                        match client.submit_with_result(
                             &unit_id,
                             &digest,
                             &lane,
@@ -2136,6 +2232,7 @@ impl Inner {
                             summary,
                             &self.bundle_sha256,
                             job.bundle_generation,
+                            upload.as_deref(),
                         ) {
                             Ok(outcome) => {
                                 self.ledger.append(
@@ -2325,7 +2422,12 @@ impl Inner {
         ) {
             Ok(lease) if lease.work_unit_id == unit_id => {
                 self.leased_unit_id = Some(unit_id.to_string());
-                match client.submit(
+                let result_path = self.data_dir.join("results").join(format!("{unit_id}.json"));
+                let upload = crate::result_upload::load_result_file(&result_path)
+                    .ok()
+                    .and_then(|value| crate::result_upload::prepare_upload(&value).ok())
+                    .map(|(_, bytes)| bytes);
+                match client.submit_with_result(
                     unit_id,
                     digest,
                     lane,
@@ -2333,6 +2435,7 @@ impl Inner {
                     summary,
                     &self.bundle_sha256,
                     bundle_generation,
+                    upload.as_deref(),
                 ) {
                     Ok(outcome) => {
                         self.leased_unit_id = None;

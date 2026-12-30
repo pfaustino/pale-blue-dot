@@ -22,6 +22,20 @@ from coordinator.admin import (
     tokens_match,
 )
 from coordinator.planner import CatalogPlanner
+from coordinator.results import (
+    JSON_BODY_MAX_BYTES,
+    LIST_DEFAULT_LIMIT,
+    LIST_MAX_LIMIT,
+    NEEDED_BATCH_MAX,
+    ExportLimiter,
+    ResultsCache,
+    client_key_from_handler,
+    decode_result_upload,
+    iter_export_chunks,
+    load_results_html,
+    parse_result_document,
+    public_result_row,
+)
 from coordinator.store import CoordinatorError, Store
 from coordinator.workloads import (
     BUNDLE_NAME,
@@ -66,6 +80,8 @@ class CoordinatorApp:
         self.force_release_bundle = force_release_bundle
         self.bundle_refresh_error: str | None = None
         self.admin_auth_limiter = FailedAuthLimiter()
+        self.results_cache = ResultsCache()
+        self.export_limiter = ExportLimiter()
         self._bundle_lock = threading.RLock()
         self._refresh_stop = threading.Event()
         self._refresh_thread: threading.Thread | None = None
@@ -378,23 +394,33 @@ class CoordinatorApp:
 
 def make_handler(app: CoordinatorApp):
     class Handler(BaseHTTPRequestHandler):
-        timeout = 30
+        timeout = 120
 
         def log_message(self, format: str, *args) -> None:  # noqa: A003
             return
 
-        def _send(self, status: int, body: bytes, content_type: str) -> None:
+        def _send(
+            self,
+            status: int,
+            body: bytes,
+            content_type: str,
+            cache_control: str = "no-store",
+            extra_headers: dict[str, str] | None = None,
+        ) -> None:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", cache_control)
+            if extra_headers:
+                for key, value in extra_headers.items():
+                    self.send_header(key, value)
             self.end_headers()
             self.wfile.write(body)
 
-        def _json(self, status: int, payload: Any) -> None:
+        def _json(self, status: int, payload: Any, cache_control: str = "no-store") -> None:
             raw = json.dumps(payload, sort_keys=True).encode("utf-8")
-            self._send(status, raw, "application/json")
+            self._send(status, raw, "application/json", cache_control=cache_control)
 
         def _send_admin(
             self,
@@ -506,6 +532,13 @@ def make_handler(app: CoordinatorApp):
 
         def _read_json(self) -> dict[str, Any]:
             length = int(self.headers.get("Content-Length") or "0")
+            if length < 0:
+                raise CoordinatorError(400, "invalid Content-Length")
+            if length > JSON_BODY_MAX_BYTES:
+                raise CoordinatorError(
+                    413,
+                    f"request body exceeds the {JSON_BODY_MAX_BYTES} byte limit",
+                )
             raw = self.rfile.read(length) if length else b"{}"
             try:
                 data = json.loads(raw.decode("utf-8") or "{}")
@@ -514,6 +547,163 @@ def make_handler(app: CoordinatorApp):
             if not isinstance(data, dict):
                 raise CoordinatorError(400, "JSON body must be an object")
             return data
+
+        def _result_url(self, work_unit_id: str) -> str:
+            return f"{app.base_url(self)}/api/results/{work_unit_id}"
+
+        def _public_row(self, record: dict[str, Any], include_result: bool) -> dict[str, Any]:
+            result = None
+            if include_result and record.get("result_bytes") is not None:
+                result = parse_result_document(record["result_bytes"])
+            return public_result_row(
+                project=app.project,
+                work_unit_id=str(record["work_unit_id"]),
+                cause_id=str(record["cause_id"]),
+                payload=record.get("payload") if isinstance(record.get("payload"), dict) else {},
+                verified_sha256=str(record.get("verified_sha256") or ""),
+                verified_at=record.get("verified_at"),
+                agreeing_devices=int(record.get("agreeing_devices") or 0),
+                compute_lanes=list(record.get("compute_lanes") or []),
+                result_url=self._result_url(str(record["work_unit_id"])),
+                result=result,
+                include_result=include_result,
+            )
+
+        def _handle_results_get(self, path: str, query: dict[str, list[str]]) -> bool:
+            if path in ("/results", "/results/"):
+                self._send(
+                    200,
+                    load_results_html(),
+                    "text/html; charset=utf-8",
+                    cache_control="public, max-age=60",
+                )
+                return True
+            if path == "/api/results/causes":
+                cached = app.results_cache.get()
+                if cached is None:
+                    with app._bundle_lock:
+                        cached = app.store.public_results_causes()
+                    app.results_cache.set(cached)
+                self._json(200, cached, cache_control="public, max-age=5")
+                return True
+            if path == "/api/results/export":
+                self._export_results(query)
+                return True
+            if path == "/api/results":
+                cause_id = (query.get("cause") or [""])[0]
+                dataset = (query.get("dataset") or [""])[0]
+                cursor = (query.get("cursor") or [""])[0]
+                limit = self._query_int(query.get("limit") or [], LIST_DEFAULT_LIMIT, "limit")
+                limit = min(LIST_MAX_LIMIT, max(1, limit))
+                tier_raw = (query.get("tier") or [""])[0].strip()
+                tier = None
+                if tier_raw:
+                    try:
+                        tier = int(tier_raw)
+                    except ValueError as exc:
+                        raise CoordinatorError(400, "tier must be an integer") from exc
+                include_result = (query.get("include_result") or [""])[0].strip().lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                )
+                with app._bundle_lock:
+                    page = app.store.public_results_page(
+                        cause_id=cause_id,
+                        tier=tier,
+                        dataset=dataset,
+                        limit=limit,
+                        cursor=cursor,
+                    )
+                    rows = []
+                    for record in page["results"]:
+                        if include_result:
+                            full = app.store.public_result_record(record["work_unit_id"], True)
+                            record = {**record, "result_bytes": full.get("result_bytes")}
+                        rows.append(self._public_row(record, include_result))
+                self._json(
+                    200,
+                    {
+                        "results": rows,
+                        "next_cursor": page.get("next_cursor"),
+                        "limit": page.get("limit"),
+                    },
+                    cache_control="public, max-age=15",
+                )
+                return True
+            if path.startswith("/api/results/"):
+                work_unit_id = unquote(path[len("/api/results/") :]).strip()
+                if not work_unit_id or "/" in work_unit_id:
+                    raise CoordinatorError(404, "not found")
+                with app._bundle_lock:
+                    record = app.store.public_result_record(work_unit_id, True)
+                self._json(200, self._public_row(record, True), cache_control="public, max-age=60")
+                return True
+            return False
+
+        def _export_results(self, query: dict[str, list[str]]) -> None:
+            cause_id = (query.get("cause") or [""])[0].strip()
+            if not cause_id:
+                raise CoordinatorError(400, "cause is required for export")
+            dataset = (query.get("dataset") or [""])[0]
+            fmt = ((query.get("format") or ["ndjson"])[0] or "ndjson").strip().lower()
+            if fmt not in ("csv", "ndjson"):
+                raise CoordinatorError(400, "format must be csv or ndjson")
+            tier_raw = (query.get("tier") or [""])[0].strip()
+            tier = None
+            if tier_raw:
+                try:
+                    tier = int(tier_raw)
+                except ValueError as exc:
+                    raise CoordinatorError(400, "tier must be an integer") from exc
+            include_default = "1" if fmt == "ndjson" else "0"
+            include_result = (query.get("include_result") or [include_default])[0].strip().lower() in (
+                "1",
+                "true",
+                "yes",
+            )
+            app.export_limiter.acquire(client_key_from_handler(self))
+            try:
+                filename = f"pbd-{cause_id}-results.{fmt}"
+                content_type = (
+                    "text/csv; charset=utf-8" if fmt == "csv" else "application/x-ndjson"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", content_type)
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Disposition", f'attachment; filename="{filename}"')
+                self.end_headers()
+
+                def rows():
+                    cursor = ""
+                    while True:
+                        with app._bundle_lock:
+                            page = app.store.public_results_page(
+                                cause_id=cause_id,
+                                tier=tier,
+                                dataset=dataset,
+                                limit=100,
+                                cursor=cursor,
+                            )
+                            batch = []
+                            for record in page["results"]:
+                                if include_result:
+                                    full = app.store.public_result_record(
+                                        record["work_unit_id"], True
+                                    )
+                                    record = {**record, "result_bytes": full.get("result_bytes")}
+                                batch.append(self._public_row(record, include_result))
+                        for row in batch:
+                            yield row
+                        cursor = page.get("next_cursor") or ""
+                        if not cursor:
+                            break
+
+                for chunk in iter_export_chunks(rows(), fmt, include_result):
+                    self.wfile.write(chunk)
+            finally:
+                app.export_limiter.release()
 
         def do_OPTIONS(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
@@ -535,6 +725,8 @@ def make_handler(app: CoordinatorApp):
             try:
                 if self._is_admin_path(path):
                     self._handle_admin_get(path, parse_qs(parsed.query))
+                    return
+                if self._handle_results_get(path, parse_qs(parsed.query)):
                     return
                 if path == "/health":
                     # Keep the Railway probe independent of catalog expansion and
@@ -635,9 +827,31 @@ def make_handler(app: CoordinatorApp):
                     self._json(200, renewed)
                     return
                 if path == "/api/boinc/submit":
+                    result_bytes = decode_result_upload(body)
                     with app._bundle_lock:
-                        submitted = app.store.submit(body)
+                        submitted = app.store.submit(body, result_bytes)
+                    app.results_cache.invalidate()
                     self._json(200, submitted)
+                    return
+                if path == "/api/boinc/result":
+                    result_bytes = decode_result_upload(body)
+                    if result_bytes is None:
+                        raise CoordinatorError(400, "result upload is required")
+                    submitted = app.store.upload_verified_result(body, result_bytes)
+                    app.results_cache.invalidate()
+                    self._json(200, submitted)
+                    return
+                if path == "/api/boinc/results/needed":
+                    raw_ids = body.get("work_unit_ids") or body.get("workUnitIds") or []
+                    if not isinstance(raw_ids, list):
+                        raise CoordinatorError(400, "work_unit_ids must be a list")
+                    if len(raw_ids) > NEEDED_BATCH_MAX:
+                        raise CoordinatorError(
+                            400,
+                            f"work_unit_ids cannot contain more than {NEEDED_BATCH_MAX} ids",
+                        )
+                    needed = app.store.results_needed([str(item) for item in raw_ids])
+                    self._json(200, needed)
                     return
                 if path == "/api/boinc/fail":
                     with app._bundle_lock:

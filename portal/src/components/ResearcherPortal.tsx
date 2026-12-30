@@ -98,6 +98,13 @@ export function ResearcherPortal() {
         <div className="subnav">
           <a href="#post">Post Experiment</a>
           <a href="#dashboard">Verification Dashboard</a>
+          <a
+            href="https://coordinator-production-5ed09ed3.up.railway.app/results"
+            target="_blank"
+            rel="noreferrer"
+          >
+            Download verified results
+          </a>
         </div>
       </div>
 

@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pale Blue Dot research results</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f3f6f9;
+      --ink: #1b2838;
+      --muted: #5d6d7e;
+      --card: #fff;
+      --line: #d5dee8;
+      --accent: #4f7fa3;
+      --ok: #2f6b4f;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font: 16px/1.5 "Segoe UI", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+    }
+    header, main { max-width: 1080px; margin: 0 auto; padding: 24px 20px; }
+    header { padding-bottom: 0; }
+    h1 { margin: 0 0 8px; font-size: 1.8rem; }
+    h2 { margin: 0 0 10px; font-size: 1.15rem; }
+    p { margin: 0 0 12px; }
+    .muted { color: var(--muted); }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 16px;
+      margin: 16px 0;
+    }
+    .causes { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    button.cause, .btn {
+      appearance: none;
+      border: 1px solid var(--line);
+      background: #fff;
+      border-radius: 10px;
+      padding: 12px;
+      text-align: left;
+      cursor: pointer;
+      font: inherit;
+    }
+    button.cause.active { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(79,127,163,.18); }
+    .btn.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 8px 0 12px; }
+    select, input { font: inherit; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.92rem; }
+    th, td { border-bottom: 1px solid var(--line); padding: 8px 6px; text-align: left; vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; }
+    a { color: var(--accent); }
+    pre {
+      white-space: pre-wrap;
+      word-break: break-word;
+      background: #f7fafc;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 12px;
+      max-height: 360px;
+      overflow: auto;
+    }
+    .ok { color: var(--ok); }
+  </style>
+</head>
+<body>
+  <header>
+    <p class="muted">Post a Research Job</p>
+    <h1>Verified research results</h1>
+    <p>
+      These are slice results that two independent devices computed and agreed on.
+      Browse by cause, then download a table or the full result documents.
+      Device names and volunteer identities are not published.
+    </p>
+  </header>
+  <main>
+    <section class="card">
+      <h2>Causes</h2>
+      <p class="muted" id="causeSummary">Loading stored results…</p>
+      <div class="causes" id="causes"></div>
+    </section>
+
+    <section class="card" id="browse" hidden>
+      <h2 id="browseTitle">Results</h2>
+      <div class="row">
+        <label>Tier
+          <select id="tierFilter"><option value="">All tiers</option></select>
+        </label>
+        <label>Dataset
+          <input id="datasetFilter" type="search" placeholder="e.g. PhysioNet CHB-MIT">
+        </label>
+        <button class="btn" type="button" id="applyFilters">Apply</button>
+        <a class="btn" id="csvLink" href="#">Download CSV</a>
+        <a class="btn" id="ndjsonLink" href="#">Download NDJSON</a>
+      </div>
+      <p class="muted" id="listStatus"></p>
+      <table>
+        <thead>
+          <tr>
+            <th>Slice</th>
+            <th>Dataset / license</th>
+            <th>Verified</th>
+            <th>Agreement</th>
+            <th></th>
+          </tr>
+        </thead>
+        <tbody id="rows"></tbody>
+      </table>
+      <div class="row">
+        <button class="btn" type="button" id="moreBtn" hidden>Load more</button>
+      </div>
+    </section>
+
+    <section class="card" id="detail" hidden>
+      <h2 id="detailTitle">Result</h2>
+      <p id="detailMeta" class="muted"></p>
+      <p><a id="detailDownload" href="#">Download this result</a></p>
+      <pre id="detailBody"></pre>
+    </section>
+  </main>
+  <script>
+    const state = { cause: "", tier: "", dataset: "", cursor: "", causes: [] };
+
+    function $(id) { return document.getElementById(id); }
+
+    function query() {
+      const params = new URLSearchParams();
+      if (state.cause) params.set("cause", state.cause);
+      if (state.tier) params.set("tier", state.tier);
+      if (state.dataset) params.set("dataset", state.dataset);
+      return params;
+    }
+
+    function exportUrl(fmt) {
+      const params = query();
+      params.set("format", fmt);
+      if (fmt === "ndjson") params.set("include_result", "1");
+      return "/api/results/export?" + params.toString();
+    }
+
+    async function loadCauses() {
+      const resp = await fetch("/api/results/causes");
+      const data = await resp.json();
+      state.causes = data.causes || [];
+      const stored = data.stored_results || 0;
+      $("causeSummary").textContent = stored
+        ? stored + (stored === 1 ? " verified slice currently has" : " verified slices currently have") + " a downloadable result."
+        : "No downloadable results are stored yet. After this coordinator update, volunteer devices upload verified slice files in the background.";
+      const box = $("causes");
+      box.innerHTML = "";
+      for (const cause of state.causes) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "cause" + (state.cause === cause.cause ? " active" : "");
+        btn.innerHTML = "<strong>" + cause.cause + "</strong><br><span class='muted'>" +
+          (cause.stored_results || 0) + " downloadable · " +
+          (cause.verified_units || 0) + " verified</span>";
+        btn.addEventListener("click", () => selectCause(cause.cause));
+        box.appendChild(btn);
+      }
+    }
+
+    function fillTiers(causeId) {
+      const cause = state.causes.find((row) => row.cause === causeId);
+      const select = $("tierFilter");
+      select.innerHTML = "<option value=''>All tiers</option>";
+      for (const tier of (cause && cause.tiers) || []) {
+        const opt = document.createElement("option");
+        opt.value = String(tier.tier);
+        opt.textContent = "Tier " + tier.tier + " (" + tier.stored_results + ")";
+        select.appendChild(opt);
+      }
+    }
+
+    async function selectCause(cause) {
+      state.cause = cause;
+      state.cursor = "";
+      $("browse").hidden = false;
+      $("browseTitle").textContent = cause + " results";
+      fillTiers(cause);
+      await loadCauses();
+      await loadRows(true);
+    }
+
+    async function loadRows(reset) {
+      if (reset) {
+        state.cursor = "";
+        $("rows").innerHTML = "";
+      }
+      const params = query();
+      params.set("limit", "25");
+      if (state.cursor) params.set("cursor", state.cursor);
+      $("csvLink").href = exportUrl("csv");
+      $("ndjsonLink").href = exportUrl("ndjson");
+      const resp = await fetch("/api/results?" + params.toString());
+      const data = await resp.json();
+      if (!resp.ok) {
+        $("listStatus").textContent = data.error || "Could not load results.";
+        return;
+      }
+      const rows = data.results || [];
+      $("listStatus").textContent = rows.length
+        ? "Showing verified slices with a stored result. Open a row to read the document."
+        : "No stored results match these filters yet.";
+      for (const row of rows) {
+        const tr = document.createElement("tr");
+        const verified = row.verified_at ? new Date(row.verified_at * 1000).toISOString() : "";
+        tr.innerHTML =
+          "<td><strong>" + (row.slice_id || row.work_unit_id) + "</strong><br><span class='muted'>" +
+          (row.slice_range || row.work_unit_id) + "</span></td>" +
+          "<td>" + (row.dataset || "") + "<br><span class='muted'>" + (row.license || "") +
+          "<br>" + (row.study_title || "") + "</span></td>" +
+          "<td class='ok'>" + (row.verified_sha256 || "").slice(0, 12) + "…<br><span class='muted'>" +
+          verified + "</span></td>" +
+          "<td>" + (row.agreeing_devices || 0) + " devices<br><span class='muted'>" +
+          ((row.compute_lanes || []).join(", ") || "") + "</span></td>" +
+          "<td><button class='btn' type='button'>Open</button></td>";
+        tr.querySelector("button").addEventListener("click", () => openResult(row.work_unit_id));
+        $("rows").appendChild(tr);
+      }
+      state.cursor = data.next_cursor || "";
+      $("moreBtn").hidden = !state.cursor;
+    }
+
+    async function openResult(id) {
+      const resp = await fetch("/api/results/" + encodeURIComponent(id));
+      const data = await resp.json();
+      $("detail").hidden = false;
+      if (!resp.ok) {
+        $("detailTitle").textContent = "Result unavailable";
+        $("detailMeta").textContent = data.error || "This slice does not have a stored result yet.";
+        $("detailBody").textContent = "";
+        return;
+      }
+      $("detailTitle").textContent = data.work_unit_id;
+      $("detailMeta").textContent = [
+        data.cause,
+        data.dataset,
+        data.license,
+        data.study_title,
+        (data.agreeing_devices || 0) + " agreeing devices"
+      ].filter(Boolean).join(" · ");
+      $("detailDownload").href = "/api/results/" + encodeURIComponent(id);
+      $("detailBody").textContent = JSON.stringify(data.result, null, 2);
+      $("detail").scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+
+    $("applyFilters").addEventListener("click", () => {
+      state.tier = $("tierFilter").value;
+      state.dataset = $("datasetFilter").value.trim();
+      loadRows(true);
+    });
+    $("moreBtn").addEventListener("click", () => loadRows(false));
+    loadCauses().catch((err) => {
+      $("causeSummary").textContent = "Could not load results: " + err;
+    });
+  </script>
+</body>
+</html>
