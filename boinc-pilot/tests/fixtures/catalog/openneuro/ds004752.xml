@@ -1,0 +1,9 @@
+<?xml version="1.0"?>
+<ListBucketResult>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>ds004752/sub-001_eeg.edf</Key></Contents>
+  <Contents><Key>ds004752/sub-002_eeg.edf</Key></Contents>
+  <Contents><Key>ds004752/sub-003_eeg.edf</Key></Contents>
+  <Contents><Key>ds004752/sub-004_eeg.edf</Key></Contents>
+  <Contents><Key>ds004752/sub-005_eeg.edf</Key></Contents>
+</ListBucketResult>

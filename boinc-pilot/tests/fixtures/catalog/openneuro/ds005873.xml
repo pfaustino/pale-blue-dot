@@ -1,0 +1,12 @@
+<?xml version="1.0"?>
+<ListBucketResult>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>ds005873/sub-001_eeg.edf</Key></Contents>
+  <Contents><Key>ds005873/sub-002_eeg.edf</Key></Contents>
+  <Contents><Key>ds005873/sub-003_eeg.edf</Key></Contents>
+  <Contents><Key>ds005873/sub-004_eeg.edf</Key></Contents>
+  <Contents><Key>ds005873/sub-005_eeg.edf</Key></Contents>
+  <Contents><Key>ds005873/sub-006_eeg.edf</Key></Contents>
+  <Contents><Key>ds005873/sub-007_eeg.edf</Key></Contents>
+  <Contents><Key>ds005873/sub-008_eeg.edf</Key></Contents>
+</ListBucketResult>

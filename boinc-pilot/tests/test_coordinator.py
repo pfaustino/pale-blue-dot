@@ -26,6 +26,10 @@ from coordinator.catalog import fetch_text, sweep_chunk  # noqa: E402
 from coordinator.planner import CatalogPlanner  # noqa: E402
 from coordinator.store import Store  # noqa: E402
 from coordinator.workloads import CAUSE_IDS, sha256_file, unit_labels, units_for_tier  # noqa: E402
+try:
+    from tests.catalog_fixtures import catalog_fixture_http  # noqa: E402
+except ImportError:  # unittest discover -s tests
+    from catalog_fixtures import catalog_fixture_http  # noqa: E402
 
 DUMMY_A = "aa" * 32
 DUMMY_B = "bb" * 32
@@ -817,8 +821,123 @@ class PlannerTests(unittest.TestCase):
         self.assertEqual(chunk[0]["total"], 4)
 
 
+def _assert_online_catalog(test: unittest.TestCase, app: CoordinatorApp, wait_sec: float) -> None:
+    stats = app.store.stats()
+    materialized = stats["total_work_units"]
+    test.assertLess(materialized, 1000, materialized)
+    test.assertTrue(app.wait_for_catalog(wait_sec), app.store.catalog_error)
+    overlay = app.planner.stats_overlay(app.store.stats().get("causes") or [])
+    by_cause = {row["cause_id"]: row["total"] for row in overlay}
+    materialized_by_cause = {row["cause_id"]: row["materialized"] for row in overlay}
+    for cause_id in CAUSE_IDS:
+        test.assertGreater(by_cause.get(cause_id, 0), 0, cause_id)
+        test.assertGreater(by_cause[cause_id], materialized_by_cause.get(cause_id, 0), cause_id)
+    test.assertGreater(by_cause["epilepsy"], 831)
+    test.assertEqual(materialized_by_cause["epilepsy"], 141)
+    test.assertLess(sum(materialized_by_cause.values()), 1000)
+    test.assertFalse(app.store.catalog_expanding)
+    test.assertTrue(app.store.catalog_ready)
+    test.assertGreaterEqual(by_cause["lung-cancer"], 20)
+    test.assertGreater(by_cause["lung-cancer"], 20)
+    test.assertGreaterEqual(by_cause["parkinsons"], 471)
+    test.assertGreater(by_cause["parkinsons"], 471)
+    test.assertGreater(by_cause["alzheimers"], 176)
+    test.assertGreater(by_cause["climate-oceans"], 44)
+    test.assertGreater(by_cause["antimicrobial-resistance"], 44)
+    test.assertGreater(by_cause["clean-energy"], 76)
+    print("online catalog units:", json.dumps(by_cause, sort_keys=True))
+    print("online materialized units:", json.dumps(materialized_by_cause, sort_keys=True))
+
+
 class OnlineCoordinatorTests(unittest.TestCase):
     def test_live_catalog_seeds_online_slices_for_all_causes(self) -> None:
+        os.environ.pop("PBD_OFFLINE", None)
+        tmp = tempfile.TemporaryDirectory()
+        started = time.time()
+        try:
+            with catalog_fixture_http():
+                app = CoordinatorApp(Path(tmp.name), lease_ttl_sec=120)
+                startup = time.time() - started
+                try:
+                    self.assertLess(startup, 20, f"coordinator init took {startup:.2f}s")
+                    _assert_online_catalog(self, app, 30)
+                finally:
+                    app.close()
+        finally:
+            tmp.cleanup()
+            os.environ["PBD_OFFLINE"] = "1"
+
+    def test_slow_catalog_source_does_not_block_other_causes(self) -> None:
+        os.environ.pop("PBD_OFFLINE", None)
+        tmp = tempfile.TemporaryDirectory()
+        store = Store(Path(tmp.name), lease_ttl_sec=30, units=[])
+        started = threading.Event()
+        release = threading.Event()
+
+        def selective_count(records, tier):
+            specs = records if isinstance(records, list) else [records]
+            kinds = {spec.get("kind") for spec in specs if isinstance(spec, dict)}
+            if "slow-source" in kinds:
+                started.set()
+                release.wait(5)
+                return 11
+            return 7
+
+        planner = CatalogPlanner(
+            Path(tmp.name) / "planner",
+            {
+                "causes": [
+                    {"id": "lung-cancer", "seedOffset": 0},
+                    {"id": "parkinsons", "seedOffset": 0},
+                ],
+                "catalogs": {
+                    "lung-cancer": {
+                        "maxTier": 2,
+                        "tiers": {
+                            "1": {"slices": [{"id": "lung-t1"}]},
+                            "2": {"records": {"kind": "slow-source"}, "slices": []},
+                        },
+                    },
+                    "parkinsons": {
+                        "maxTier": 2,
+                        "tiers": {
+                            "1": {"slices": [{"id": "park-t1"}]},
+                            "2": {"records": {"kind": "fast-source"}, "slices": []},
+                        },
+                    },
+                },
+            },
+            store,
+        )
+        import coordinator.planner as planner_mod
+
+        original = planner_mod.count_remote_catalog
+        planner_mod.count_remote_catalog = selective_count
+        try:
+            planner.seed_startup()
+            self.assertTrue(started.wait(2))
+            deadline = time.time() + 2
+            while time.time() < deadline and planner.tier_counts.get("parkinsons", {}).get(2) is None:
+                time.sleep(0.05)
+            self.assertEqual(planner.tier_counts.get("parkinsons", {}).get(2), 7)
+            self.assertIsNone(planner.tier_counts.get("lung-cancer", {}).get(2))
+            self.assertFalse(planner.ready)
+            release.set()
+            self.assertTrue(planner.wait_ready(6))
+            self.assertEqual(planner.tier_counts["lung-cancer"][2], 11)
+            self.assertTrue(planner.ready)
+        finally:
+            release.set()
+            planner_mod.count_remote_catalog = original
+            planner.close()
+            store.close()
+            tmp.cleanup()
+            os.environ["PBD_OFFLINE"] = "1"
+
+
+@unittest.skipUnless(os.environ.get("PBD_LIVE_CATALOG") == "1", "live catalog check is opt-in")
+class LiveCatalogTests(unittest.TestCase):
+    def test_live_network_catalog_seeds_online_slices_for_all_causes(self) -> None:
         os.environ.pop("PBD_OFFLINE", None)
         tmp = tempfile.TemporaryDirectory()
         started = time.time()
@@ -826,30 +945,7 @@ class OnlineCoordinatorTests(unittest.TestCase):
         startup = time.time() - started
         try:
             self.assertLess(startup, 20, f"coordinator init took {startup:.2f}s")
-            stats = app.store.stats()
-            materialized = stats["total_work_units"]
-            self.assertLess(materialized, 1000, materialized)
-            self.assertTrue(app.wait_for_catalog(300), app.store.catalog_error)
-            overlay = app.planner.stats_overlay(app.store.stats().get("causes") or [])
-            by_cause = {row["cause_id"]: row["total"] for row in overlay}
-            materialized_by_cause = {row["cause_id"]: row["materialized"] for row in overlay}
-            for cause_id in CAUSE_IDS:
-                self.assertGreater(by_cause.get(cause_id, 0), 0, cause_id)
-            self.assertGreater(by_cause["epilepsy"], 831)
-            self.assertEqual(materialized_by_cause["epilepsy"], 141)
-            self.assertLess(sum(materialized_by_cause.values()), 1000)
-            self.assertFalse(app.store.catalog_expanding)
-            self.assertTrue(app.store.catalog_ready)
-            self.assertGreaterEqual(by_cause["lung-cancer"], 20)
-            self.assertGreater(by_cause["lung-cancer"], 20)
-            self.assertGreaterEqual(by_cause["parkinsons"], 471)
-            self.assertGreater(by_cause["parkinsons"], 471)
-            self.assertGreater(by_cause["alzheimers"], 176)
-            self.assertGreater(by_cause["climate-oceans"], 44)
-            self.assertGreater(by_cause["antimicrobial-resistance"], 44)
-            self.assertGreater(by_cause["clean-energy"], 76)
-            print("online catalog units:", json.dumps(by_cause, sort_keys=True))
-            print("online materialized units:", json.dumps(materialized_by_cause, sort_keys=True))
+            _assert_online_catalog(self, app, 300)
         finally:
             app.close()
             tmp.cleanup()

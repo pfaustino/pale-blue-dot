@@ -24,7 +24,9 @@ jobs:
         env:
           PBD_OFFLINE: "1"
         run: ./boinc-pilot/scripts/test.sh
-      - name: Online catalog coordinator tests
+      - name: Fixture catalog coordinator tests
+        env:
+          PBD_OFFLINE: "1"
         run: python3 -m unittest tests.test_coordinator.OnlineCoordinatorTests -v
         working-directory: boinc-pilot
 

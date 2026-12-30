@@ -26,6 +26,7 @@ python3 -m py_compile \
   "${ROOT}/tests/test_gateway_rpc.py" \
   "${ROOT}/tests/test_coordinator.py" \
   "${ROOT}/tests/test_admin.py" \
+  "${ROOT}/tests/catalog_fixtures.py" \
   "${ROOT}/tests/mock_boinc_server.py"
 
 bash -n "${ROOT}/server/entrypoint.sh"

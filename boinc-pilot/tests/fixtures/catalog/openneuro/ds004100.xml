@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<ListBucketResult>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>ds004100/sub-HUP060_ieeg.edf</Key></Contents>
+  <Contents><Key>ds004100/sub-HUP061_ieeg.edf</Key></Contents>
+  <Contents><Key>ds004100/sub-HUP062_ieeg.edf</Key></Contents>
+  <Contents><Key>ds004100/sub-HUP063_ieeg.edf</Key></Contents>
+  <Contents><Key>ds004100/sub-HUP064_ieeg.edf</Key></Contents>
+  <Contents><Key>ds004100/sub-HUP065_ieeg.edf</Key></Contents>
+</ListBucketResult>
