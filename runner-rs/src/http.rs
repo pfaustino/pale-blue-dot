@@ -1,5 +1,6 @@
 use crate::coordinator::Coordinator;
 use crate::paths::dashboard_dir;
+use crate::progress;
 use crate::update::UpdateController;
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -35,6 +36,7 @@ pub async fn serve_with_updater(
     };
     let app = Router::new()
         .route("/api/status", get(status).options(preflight))
+        .route("/api/progress", get(live_progress).options(preflight))
         .route("/api/research-cause", post(research_cause).options(preflight))
         .route("/api/pause", post(pause).options(preflight))
         .route("/api/resume", post(resume).options(preflight))
@@ -117,12 +119,17 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
         let mut body = coordinator.status();
         if let Some(map) = body.as_object_mut() {
             map.insert("update".into(), updater.status());
+            map.insert("liveProgress".into(), progress::snapshot());
         }
         body
     })
     .await
     .unwrap_or_else(|_| json!({"error": "status unavailable"}));
     json_ok(&headers, body)
+}
+
+async fn live_progress(headers: HeaderMap) -> Response {
+    json_ok(&headers, progress::snapshot())
 }
 
 async fn update_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {

@@ -208,7 +208,10 @@ pub fn read_edf_file(path: &std::path::Path, max_seconds: Option<f64>) -> anyhow
     let mut buf = vec![0u8; bytes];
     file.seek(SeekFrom::Start(0))?;
     file.read_exact(&mut buf)?;
+    crate::progress::begin_prepare("Decoding the brain recording");
+    crate::progress::set_prepare_progress(0, records_to_read as u64);
     let mut parsed = read_edf(&buf, Some(if too_big { max_seconds } else { n_records as f64 * duration + 1.0 }))?;
+    crate::progress::set_prepare_progress(records_to_read as u64, records_to_read as u64);
     if too_big {
         parsed.truncated = true;
         parsed.truncate_reason = Some(format!(
@@ -290,7 +293,10 @@ pub fn read_edf(buf: &[u8], max_seconds: Option<f64>) -> anyhow::Result<EdfFile>
             },
         })
         .collect();
-    for _ in 0..records_to_read {
+    for rec in 0..records_to_read {
+        if rec == 0 || rec + 1 == records_to_read || rec % 8 == 0 {
+            crate::progress::set_prepare_progress(rec as u64, records_to_read as u64);
+        }
         for s in 0..ns {
             let n = spr[s];
             for _ in 0..n {

@@ -1,4 +1,13 @@
+use crate::progress;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn note_chunk(done: &AtomicU64, total: u64) {
+    let n = done.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == total || n % 8 == 0 {
+        progress::set_compute_done(n);
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 struct I64 {
@@ -197,6 +206,9 @@ pub fn lung_kernel(input: &[i32], params: &[u32]) -> Vec<i32> {
     let table_offset = params[3];
     let n_ligands = if table_offset != 0 { params[1] } else { 1 };
     let mut out = vec![0i32; (n_ligands * poses) as usize];
+    let total = n_ligands as u64;
+    progress::set_compute_total(total.max(1));
+    let done = AtomicU64::new(0);
     out.par_chunks_mut(poses as usize)
         .enumerate()
         .for_each(|(ligand, chunk)| {
@@ -213,7 +225,9 @@ pub fn lung_kernel(input: &[i32], params: &[u32]) -> Vec<i32> {
             for pose in 0..poses {
                 chunk[pose as usize] = lung_score_pose(input, pose, n_pocket, atom_count, atom_offset);
             }
+            note_chunk(&done, total.max(1));
         });
+    progress::set_compute_done(total.max(1));
     out
 }
 
@@ -223,9 +237,13 @@ pub fn parkinsons_kernel(input: &[i32], params: &[u32]) -> Vec<i32> {
     if n < 3 {
         return out;
     }
+    progress::set_compute_total(n as u64);
     let mut sum = from_i32(0);
     for i in 0..n {
         sum = i64_add_i32(sum, idiv(input[i], 1000));
+        if i % 4096 == 0 {
+            progress::set_compute_done(i as u64);
+        }
     }
     let mean = i64_div_i32(sum, n as i32);
     let mut var_sum = from_i32(0);
@@ -256,6 +274,7 @@ pub fn parkinsons_kernel(input: &[i32], params: &[u32]) -> Vec<i32> {
     } else {
         0
     };
+    progress::set_compute_done(n as u64);
     out
 }
 
@@ -299,6 +318,9 @@ pub fn alzheimers_kernel(input: &[i32], params: &[u32]) -> Vec<i32> {
     let srate = params[2];
     let nfft = 256usize;
     let mut out = vec![0i32; channels * 5];
+    let total = channels as u64;
+    progress::set_compute_total(total.max(1));
+    let done = AtomicU64::new(0);
     out.par_chunks_mut(5).enumerate().for_each(|(c, slot)| {
         let base = c * samples;
         let mut delta = 0i32;
@@ -337,7 +359,9 @@ pub fn alzheimers_kernel(input: &[i32], params: &[u32]) -> Vec<i32> {
         slot[2] = alpha;
         slot[3] = beta;
         slot[4] = peak_f;
+        note_chunk(&done, total.max(1));
     });
+    progress::set_compute_done(total.max(1));
     out
 }
 
@@ -347,11 +371,15 @@ pub fn climate_kernel(input: &[i32], params: &[u32]) -> Vec<i32> {
     if n < 2 {
         return out;
     }
+    progress::set_compute_total(n as u64);
     let mut sum_x = from_i32(0);
     let mut sum_y = from_i32(0);
     for i in 0..n {
         sum_x = i64_add_i32(sum_x, input[i * 2]);
         sum_y = i64_add_i32(sum_y, input[i * 2 + 1]);
+        if i % 4096 == 0 {
+            progress::set_compute_done(i as u64);
+        }
     }
     let xbar = i64_div_i32(sum_x, n as i32);
     let ybar = i64_div_i32(sum_y, n as i32);
@@ -379,6 +407,7 @@ pub fn climate_kernel(input: &[i32], params: &[u32]) -> Vec<i32> {
         0
     };
     out[3] = hot;
+    progress::set_compute_done(n as u64);
     out
 }
 
@@ -396,6 +425,9 @@ pub fn amr_kernel(input: &[i32], params: &[u32]) -> Vec<i32> {
     let words = params[1] as usize;
     let actives = params[2] as usize;
     let mut out = vec![0i32; mols * 2];
+    let total = mols as u64;
+    progress::set_compute_total(total.max(1));
+    let done = AtomicU64::new(0);
     out.par_chunks_mut(2).enumerate().for_each(|(m, slot)| {
         let mut best_inter = 0u32;
         let mut best_uni = 1u32;
@@ -425,13 +457,18 @@ pub fn amr_kernel(input: &[i32], params: &[u32]) -> Vec<i32> {
             0
         };
         slot[1] = nearest;
+        note_chunk(&done, total.max(1));
     });
+    progress::set_compute_done(total.max(1));
     out
 }
 
 pub fn clean_energy_kernel(input: &[i32], params: &[u32]) -> Vec<i32> {
     let n = params[0] as usize;
     let mut out = vec![0i32; n * 3];
+    let total = n as u64;
+    progress::set_compute_total(total.max(1));
+    let done = AtomicU64::new(0);
     out.par_chunks_mut(3).enumerate().for_each(|(i, slot)| {
         let ehull = input[i * 4];
         let gap = input[i * 4 + 1];
@@ -447,12 +484,17 @@ pub fn clean_energy_kernel(input: &[i32], params: &[u32]) -> Vec<i32> {
         slot[0] = electrolyte;
         slot[1] = pv;
         slot[2] = stable;
+        note_chunk(&done, total.max(1));
     });
+    progress::set_compute_done(total.max(1));
     out
 }
 
 pub fn epilepsy_line_length(packed: &[i32], channels: usize, samples: usize, window: usize, step: usize, windows: usize) -> Vec<i32> {
     let mut out = vec![0i32; windows * channels];
+    let total = windows as u64;
+    progress::set_compute_total(total.max(1));
+    let done = AtomicU64::new(0);
     out.par_chunks_mut(channels).enumerate().for_each(|(w, slot)| {
         let start = w * step;
         for c in 0..channels {
@@ -464,11 +506,14 @@ pub fn epilepsy_line_length(packed: &[i32], channels: usize, samples: usize, win
             }
             slot[c] = sum;
         }
+        note_chunk(&done, total.max(1));
     });
+    progress::set_compute_done(total.max(1));
     out
 }
 
 pub fn run_kernel(shader_id: &str, input: &[i32], params: &[u32]) -> anyhow::Result<Vec<i32>> {
+    progress::begin_compute("local-cpu", 0);
     Ok(match shader_id {
         "lung-cancer-docking" => lung_kernel(input, params),
         "parkinsons-gait" => parkinsons_kernel(input, params),

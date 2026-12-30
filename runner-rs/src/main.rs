@@ -123,6 +123,10 @@ async fn main() -> anyhow::Result<()> {
                 }
                 std::thread::sleep(Duration::from_secs(15));
             });
+            std::thread::spawn(|| loop {
+                pale_blue_dot_rs::progress::pulse();
+                std::thread::sleep(Duration::from_millis(250));
+            });
             let updater = UpdateController::new(data_dir.clone(), coordinator.clone());
             updater.spawn_background();
             println!("Pale Blue Dot Runner (Rust)");

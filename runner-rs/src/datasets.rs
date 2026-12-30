@@ -1,6 +1,6 @@
-use crate::canonical::sha256_hex;
 use crate::dataset_cache::{self, atomic_write, finish_atomic, temp_download_path, FileLock};
 use crate::paths::{ensure_dir, fixture_path};
+use crate::progress;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -66,13 +66,18 @@ pub fn fetch_to_path(url: &str, dest: &Path) -> Result<String> {
             Ok(mut response) => {
                 let status = response.status();
                 if status.is_success() {
+                    let file_name = dest
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("research data");
                     if dest.is_file() {
-                        return sha256_file(dest);
+                        return sha256_file(dest, file_name);
                     }
                     let tmp = temp_download_path(dest);
                     let mut file = File::create(&tmp)?;
                     let mut hasher = Sha256::new();
                     let mut buf = [0u8; 64 * 1024];
+                    progress::begin_download(file_name, response.content_length());
                     loop {
                         let n = match response.read(&mut buf) {
                             Ok(0) => break,
@@ -94,6 +99,7 @@ pub fn fetch_to_path(url: &str, dest: &Path) -> Result<String> {
                             }
                             return Err(err.into());
                         }
+                        progress::add_download_bytes(n as u64);
                     }
                     file.flush()?;
                     drop(file);
@@ -118,16 +124,21 @@ pub fn fetch_to_path(url: &str, dest: &Path) -> Result<String> {
     Err(last_err.unwrap_or_else(|| anyhow!("failed to fetch {url}")))
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
+fn sha256_file(path: &Path, file_name: &str) -> Result<String> {
+    let total = fs::metadata(path)?.len();
+    progress::begin_hash(file_name, total);
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
+    let mut done = 0u64;
     loop {
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        done += n as u64;
+        progress::set_hash_bytes(done, total);
     }
     Ok(hex::encode(hasher.finalize()))
 }
@@ -151,7 +162,7 @@ pub fn get_dataset(
     let dest = cause_dir.join(file_name);
     let _file_lock = FileLock::acquire(&dest)?;
     if dest.is_file() {
-        let digest = sha256_file(&dest)?;
+        let digest = sha256_file(&dest, file_name)?;
         if expected_sha256.map(|e| e == digest).unwrap_or(true) {
             dataset_cache::touch(&dest);
             dataset_cache::pin_file(&dest);
@@ -173,10 +184,11 @@ pub fn get_dataset(
         if !fixture.is_file() {
             return Err(anyhow!("offline fixture missing for {cause_id} {file_name}"));
         }
+        progress::begin_prepare(&format!("Loading {file_name}"));
         let bytes = fs::read(&fixture)?;
         dataset_cache::prepare_for_download(data_dir, bytes.len() as u64)?;
         atomic_write(&dest, &bytes)?;
-        let digest = sha256_hex(&bytes);
+        let digest = sha256_file(&dest, file_name)?;
         let fixture_url = format!("fixture:{}", fixture.file_name().unwrap().to_string_lossy());
         write_manifest(&cause_dir, file_name, &fixture_url, &digest)?;
         dataset_cache::touch(&dest);
@@ -189,6 +201,11 @@ pub fn get_dataset(
     }
     let url = url.ok_or_else(|| anyhow!("dataset URL missing for {file_name}"))?;
     let digest = fetch_to_path(url, &dest)?;
+    progress::begin_hash(file_name, fs::metadata(&dest).map(|m| m.len()).unwrap_or(0));
+    progress::set_hash_bytes(
+        fs::metadata(&dest).map(|m| m.len()).unwrap_or(0),
+        fs::metadata(&dest).map(|m| m.len()).unwrap_or(0),
+    );
     if let Some(expected) = expected_sha256 {
         if digest != expected {
             let _ = fs::remove_file(&dest);

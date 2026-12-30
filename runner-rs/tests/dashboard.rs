@@ -62,6 +62,10 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(html.contains("id=\"researchBanner\""));
     assert!(html.contains("id=\"gpuReadout\""));
     assert!(html.contains("id=\"progressDash\""));
+    assert!(html.contains("id=\"nowWorking\""));
+    assert!(html.contains("Now working on"));
+    assert!(html.contains("Lend My Device"));
+    assert!(html.contains("id=\"activityLog\""));
     assert!(html.contains("id=\"coordinator\""));
     assert!(html.contains("Waiting for confirmation"));
     assert!(html.contains("Recent compute times"));
@@ -86,6 +90,8 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         ".slice-tile.pending",
         ".slice-tile.failed",
         "repeating-linear-gradient",
+        "prefers-reduced-motion",
+        "now-working",
     ] {
         assert!(css_text.contains(token), "missing slice palette token {token}");
     }
@@ -102,7 +108,9 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         .await
         .unwrap();
     assert!(app_js.contains("/api/status"));
+    assert!(app_js.contains("/api/progress"));
     assert!(app_js.contains("/api/research-cause"));
+    assert!(app_js.contains("renderLiveProgress"));
     assert!(app_js.contains("Phase 1 Simulated Credits"));
     assert!(app_js.contains("coordinatorStatus"));
     assert!(app_js.contains("sliceLegend"));
@@ -135,9 +143,23 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         "units",
         "ledger",
         "update",
+        "liveProgress",
     ] {
         assert!(status.get(key).is_some(), "missing status.{key}");
     }
+    assert!(status["liveProgress"]["phase"].as_str().unwrap().len() > 0);
+    assert!(status["liveProgress"]["pulse"].as_u64().is_some());
+
+    let progress: Value = client
+        .get(format!("{base}/api/progress"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(progress["phase"].as_str().unwrap().len() > 0);
+    assert!(progress["steps"].as_array().unwrap().len() >= 6);
     assert!(status["update"]["phase"].as_str().unwrap().len() > 0);
     assert_eq!(status["balances"]["realUsd"], 0);
     assert_eq!(status["balances"]["simulated"], true);

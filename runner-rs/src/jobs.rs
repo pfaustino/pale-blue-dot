@@ -3,6 +3,7 @@ use crate::datasets::{get_dataset, gunzip_file};
 use crate::kernels;
 use crate::line_length::{self, pack_eeg, parse_summary, read_edf_file, select_channels, window_plan};
 use crate::paths::{fixture_path, offline};
+use crate::progress;
 use crate::resident::lung_resident_key;
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
@@ -22,6 +23,7 @@ pub struct PreparedJob {
 }
 
 pub fn prepare_job(cause: &str, unit: &Value, data_dir: &Path) -> Result<PreparedJob> {
+    progress::begin_prepare("Preparing the research data");
     match cause {
         "lung-cancer" => prepare_lung(unit, data_dir),
         "parkinsons" => prepare_parkinsons(unit, data_dir),

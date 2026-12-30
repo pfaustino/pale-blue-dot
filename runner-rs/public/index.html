@@ -34,6 +34,31 @@
 
     <div id="banner" class="banner hidden"></div>
 
+    <section class="card now-working" id="nowWorking" aria-live="polite">
+      <div class="now-working-head">
+        <div>
+          <p class="eyebrow">Lend My Device &amp; Earn</p>
+          <h2 id="nowWorkingTitle">Now working on</h2>
+          <p id="nowWorkingStudy" class="sub">Waiting for the next work unit.</p>
+        </div>
+        <div class="now-working-live">
+          <span id="nowWorkingPulse" class="pulse-dot" aria-hidden="true"></span>
+          <span id="nowWorkingPhase" class="pill">Waiting for work</span>
+        </div>
+      </div>
+      <ol id="nowWorkingSteps" class="phase-steps"></ol>
+      <div class="live-bar" id="nowWorkingBarWrap">
+        <div id="nowWorkingBar" class="live-bar-fill indeterminate"></div>
+      </div>
+      <p id="nowWorkingDetail" class="hint">Something will move here every second while this device is lending compute.</p>
+      <div id="nowWorkingStats" class="live-stats"></div>
+      <p id="nowWorkingLast" class="hint"></p>
+      <div class="activity-wrap">
+        <p class="eyebrow">Recent activity</p>
+        <ol id="activityLog" class="activity-log"></ol>
+      </div>
+    </section>
+
     <div class="mission-row">
       <section id="researchBanner" class="research-banner">
         <div>
