@@ -5,6 +5,7 @@ use crate::catalog::{
 };
 use crate::gpu::{bytes_from_i32, global_gpu, gpu_snapshot, i32_from_bytes};
 use crate::hardware::{detect_gpus, hardware_profile};
+use crate::dataset_cache;
 use crate::jobs::{finish_job, prepare_job};
 use crate::kernels;
 use crate::ledger::Ledger;
@@ -117,6 +118,11 @@ impl Coordinator {
             status_cache: Arc::new(RwLock::new(json!({}))),
         };
         coordinator.note_supervisor_restart();
+        {
+            let inner = coordinator.lock_inner();
+            dataset_cache::protect_units(&inner.data_dir, &inner.units);
+            let _ = dataset_cache::maintain(&inner.data_dir, 0);
+        }
         let _ = coordinator.status();
         Ok(coordinator)
     }
@@ -448,6 +454,8 @@ impl Coordinator {
         let Some((index, role)) = inner.next_assignment() else {
             return Ok(());
         };
+        dataset_cache::protect_units(&inner.data_dir, &inner.units);
+        let _ = dataset_cache::prepare_for_download(&inner.data_dir, 0);
         let mut job = inner.begin_execute(index, &role)?;
         let lease_guard = job.take_lease_guard();
         drop(inner);
@@ -455,11 +463,13 @@ impl Coordinator {
         let mut inner = self.lock_inner();
         if computed.as_ref().err().map(|err| err.to_string().contains("unit timed out")).unwrap_or(false) {
             inner.abandon_timed_out_unit(&job)?;
+            inner.evict_dataset_cache();
             drop(inner);
             drop(lease_guard);
             return Ok(());
         }
         inner.finish_execute(index, &role, job, computed)?;
+        inner.evict_dataset_cache();
         drop(inner);
         drop(lease_guard);
         Ok(())
@@ -1984,6 +1994,11 @@ impl Inner {
         })
     }
 
+    fn evict_dataset_cache(&self) {
+        dataset_cache::protect_units(&self.data_dir, &self.units);
+        let _ = dataset_cache::maintain_after_unit(&self.data_dir);
+    }
+
     fn abandon_timed_out_unit(&mut self, job: &AssignedJob) -> Result<()> {
         let unit_id = job.unit_id.clone();
         if let Some(index) = self.units.iter().position(|unit| {
@@ -2609,6 +2624,8 @@ impl Inner {
             "ledgerLength": self.ledger.entries.len(),
             "ledgerTip": self.ledger.last_hash(),
             "coordinatorLogs": self.logs.iter().rev().take(40).cloned().collect::<Vec<_>>(),
+            "datasetCache": dataset_cache::status_json(&self.data_dir),
+            "datasetCacheWarning": dataset_cache::warning_text(&self.data_dir),
             "researchLabel": cause.as_ref().map(|c| c.cause.clone()),
             "recoveryNotice": read_supervisor_notice(&self.data_dir).unwrap_or(Value::Null),
             "mission": {
@@ -2809,6 +2826,10 @@ pub fn is_download_failure(error: &str) -> bool {
         || lower.contains("request timed out")
         || lower.contains("deadline has elapsed")
         || lower.contains("missing a download url")
+        || lower.contains("not enough space on the disk")
+        || lower.contains("no space left")
+        || lower.contains("os error 112")
+        || lower.contains("os error 28")
         || (lower.contains("physionet.org/files/chbmit")
             && (lower.contains("ds00") || lower.contains("nm00") || lower.contains("siena")))
 }

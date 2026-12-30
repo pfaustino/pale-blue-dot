@@ -143,6 +143,10 @@ fn is_node_binary(value: &str) -> bool {
     trimmed == "node" || trimmed == "node.exe"
 }
 
+pub fn pid_is_running(pid: u32) -> bool {
+    pid_exists(pid)
+}
+
 fn pid_exists(pid: u32) -> bool {
     #[cfg(unix)]
     {

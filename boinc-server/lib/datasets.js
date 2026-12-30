@@ -6,6 +6,7 @@ const zlib = require("zlib");
 const crypto = require("crypto");
 const https = require("https");
 const http = require("http");
+const cache = require("./dataset-cache");
 
 function sha256File(filePath) {
   const hash = crypto.createHash("sha256");
@@ -74,54 +75,70 @@ async function getDataset(opts) {
     fixturePath,
     onProgress,
   } = opts;
-  const causeDir = path.join(dataDir, "datasets", causeId);
+  const causeDir = path.join(cache.cacheDir(dataDir), causeId);
   ensureDir(causeDir);
   const dest = path.join(causeDir, fileName);
-  const manifest = readManifest(causeDir);
+  const lock = cache.acquireLock(dest + ".lock");
+  try {
+    const manifest = readManifest(causeDir);
 
-  if (fs.existsSync(dest)) {
-    const digest = sha256File(dest);
-    if (!expectedSha256 || digest === expectedSha256) {
-      return { path: dest, sha256: digest, url: url || null, cached: true, license, source };
+    if (fs.existsSync(dest)) {
+      const digest = sha256File(dest);
+      if (!expectedSha256 || digest === expectedSha256) {
+        cache.touch(dest);
+        cache.pinFile(dest);
+        return { path: dest, sha256: digest, url: url || null, cached: true, license, source };
+      }
     }
-  }
 
-  if (offline) {
-    if (!fixturePath || !fs.existsSync(fixturePath)) {
-      throw new Error("offline fixture missing for " + causeId + " " + fileName);
+    cache.maintain(dataDir, 0);
+
+    if (offline) {
+      if (!fixturePath || !fs.existsSync(fixturePath)) {
+        throw new Error("offline fixture missing for " + causeId + " " + fileName);
+      }
+      const buf = fs.readFileSync(fixturePath);
+      cache.maintain(dataDir, buf.length);
+      cache.atomicWrite(dest, buf);
+      const digest = sha256File(dest);
+      manifest.files[fileName] = {
+        url: url || "fixture:" + path.basename(fixturePath),
+        sha256: digest,
+        bytes: fs.statSync(dest).size,
+        license: license || null,
+        source: source || null,
+        downloadedAt: new Date().toISOString(),
+        fixture: true,
+      };
+      writeManifest(causeDir, manifest);
+      cache.touch(dest);
+      cache.pinFile(dest);
+      return { path: dest, sha256: digest, url: manifest.files[fileName].url, cached: false, license, source, fixture: true };
     }
-    fs.copyFileSync(fixturePath, dest);
-    const digest = sha256File(dest);
+
+    if (onProgress) onProgress("Downloading real dataset from " + (source || url) + "...");
+    const buf = await fetchBuffer(url);
+    const digest = sha256Buf(buf);
+    if (expectedSha256 && digest !== expectedSha256) {
+      throw new Error("SHA-256 mismatch for " + fileName + ": got " + digest);
+    }
+    cache.maintain(dataDir, buf.length);
+    cache.atomicWrite(dest, buf);
     manifest.files[fileName] = {
-      url: url || "fixture:" + path.basename(fixturePath),
+      url,
       sha256: digest,
-      bytes: fs.statSync(dest).size,
+      bytes: buf.length,
       license: license || null,
       source: source || null,
       downloadedAt: new Date().toISOString(),
-      fixture: true,
     };
     writeManifest(causeDir, manifest);
-    return { path: dest, sha256: digest, url: manifest.files[fileName].url, cached: false, license, source, fixture: true };
+    cache.touch(dest);
+    cache.pinFile(dest);
+    return { path: dest, sha256: digest, url, cached: false, license, source };
+  } finally {
+    lock.release();
   }
-
-  if (onProgress) onProgress("Downloading real dataset from " + (source || url) + "...");
-  const buf = await fetchBuffer(url);
-  const digest = sha256Buf(buf);
-  if (expectedSha256 && digest !== expectedSha256) {
-    throw new Error("SHA-256 mismatch for " + fileName + ": got " + digest);
-  }
-  fs.writeFileSync(dest, buf);
-  manifest.files[fileName] = {
-    url,
-    sha256: digest,
-    bytes: buf.length,
-    license: license || null,
-    source: source || null,
-    downloadedAt: new Date().toISOString(),
-  };
-  writeManifest(causeDir, manifest);
-  return { path: dest, sha256: digest, url, cached: false, license, source };
 }
 
 function gunzipFile(filePath) {

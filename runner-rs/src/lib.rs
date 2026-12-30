@@ -5,6 +5,7 @@ pub mod boinc;
 pub mod canonical;
 pub mod catalog;
 pub mod coordinator;
+pub mod dataset_cache;
 pub mod datasets;
 pub mod gpu;
 pub mod hardware;

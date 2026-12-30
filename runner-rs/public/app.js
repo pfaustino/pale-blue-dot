@@ -453,6 +453,11 @@ function render(status) {
   if (status.downloadRetry && status.downloadRetry.active && status.downloadRetry.message) {
     notices.push(status.downloadRetry.message);
   }
+  if (status.datasetCacheWarning) {
+    notices.push(status.datasetCacheWarning);
+  } else if (status.datasetCache && status.datasetCache.warning) {
+    notices.push(status.datasetCache.warning);
+  }
   if (notices.length) {
     banner.textContent = notices.join(" ");
     banner.classList.remove("hidden");
