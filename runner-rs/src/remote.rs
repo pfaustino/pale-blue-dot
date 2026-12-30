@@ -327,18 +327,23 @@ impl RemoteClient {
     }
 
     pub fn register(&self, cause_id: &str, allow_cause_switch: bool) -> Result<Value, RemoteError> {
-        let body = json!({
-            "device_id": self.identity.device_id,
-            "contributor_id": self.identity.contributor_id,
-            "cause_id": cause_id,
-            "causeId": cause_id,
-            "allow_cause_switch": allow_cause_switch,
-            "capabilities": {
-                "cpu": true,
-                "gpu": true,
-                "runner": "pale-blue-dot-rs",
-            }
-        });
+        self.register_with_compute(cause_id, allow_cause_switch, None, None)
+    }
+
+    pub fn register_with_compute(
+        &self,
+        cause_id: &str,
+        allow_cause_switch: bool,
+        lane: Option<&str>,
+        gpu_name: Option<&str>,
+    ) -> Result<Value, RemoteError> {
+        let body = register_payload(
+            &self.identity,
+            cause_id,
+            allow_cause_switch,
+            lane,
+            gpu_name,
+        );
         request_json(
             "POST",
             &format!("{}/api/boinc/register", self.base),
@@ -527,4 +532,85 @@ impl Drop for LeaseGuard {
 
 pub fn identity_path(data_dir: &Path) -> PathBuf {
     data_dir.join("device.json")
+}
+
+pub fn runner_commit() -> String {
+    option_env!("PBD_GIT_SHA")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+pub fn machine_hostname() -> String {
+    for key in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(value) = std::env::var(key) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if let Ok(value) = fs::read_to_string("/etc/hostname") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "unknown".into()
+}
+
+pub fn default_compute_lane() -> (String, Option<String>) {
+    let preference = std::env::var("PBD_COMPUTE_LANE").unwrap_or_else(|_| "auto".into());
+    compute_lane_for_preference(&preference)
+}
+
+pub fn compute_lane_for_preference(preference: &str) -> (String, Option<String>) {
+    let (wgpu_ready, gpu_name) = crate::gpu::gpu_snapshot();
+    let cpu_only = matches!(preference, "cpu" | "cpu-only" | "cpu_only");
+    if !cpu_only && wgpu_ready {
+        ("wgpu".into(), gpu_name)
+    } else {
+        ("local-cpu".into(), None)
+    }
+}
+
+pub fn register_payload(
+    identity: &DeviceIdentity,
+    cause_id: &str,
+    allow_cause_switch: bool,
+    lane: Option<&str>,
+    gpu_name: Option<&str>,
+) -> Value {
+    let (default_lane, default_gpu) = default_compute_lane();
+    let lane = lane.unwrap_or(default_lane.as_str());
+    let gpu_name = gpu_name
+        .map(str::to_string)
+        .or(default_gpu)
+        .filter(|value| !value.trim().is_empty());
+    let hostname = machine_hostname();
+    let commit = runner_commit();
+    json!({
+        "device_id": identity.device_id,
+        "contributor_id": identity.contributor_id,
+        "cause_id": cause_id,
+        "causeId": cause_id,
+        "allow_cause_switch": allow_cause_switch,
+        "hostname": hostname,
+        "version": commit,
+        "commit": commit,
+        "lane": lane,
+        "compute_lane": lane,
+        "gpu_name": gpu_name,
+        "capabilities": {
+            "cpu": true,
+            "gpu": lane == "wgpu",
+            "runner": "pale-blue-dot-rs",
+            "hostname": hostname,
+            "version": commit,
+            "commit": commit,
+            "lane": lane,
+            "gpu_name": gpu_name,
+        }
+    })
 }

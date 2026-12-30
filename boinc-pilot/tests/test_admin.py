@@ -139,6 +139,7 @@ class AdminDashboardTests(unittest.TestCase):
         html = raw.decode("utf-8")
         self.assertIn("Coordinator admin", html)
         self.assertIn("devices", html.lower())
+        self.assertIn("Machine", html)
         self.assertNotIn("Cruncher", html)
         self.assertNotIn("localStorage", html)
         self.assertNotIn(ADMIN_TOKEN, html)
@@ -198,6 +199,7 @@ class AdminDashboardTests(unittest.TestCase):
         self.assertTrue(by_id["dev-online"]["online"])
         self.assertFalse(by_id["dev-offline"]["online"])
         self.assertEqual(by_id["dev-online"]["version"], "unknown")
+        self.assertIsNone(by_id["dev-online"]["hostname"])
         self.assertGreaterEqual(payload["summary"]["online"], 1)
         self.assertGreaterEqual(payload["summary"]["offline"], 1)
 
@@ -385,6 +387,130 @@ class AdminDashboardTests(unittest.TestCase):
         status, _raw, headers = self.client.request("OPTIONS", "/admin/api/clients")
         self.assertEqual(status, 204)
         self.assertIsNone(headers.get("Access-Control-Allow-Origin"))
+
+    def test_register_stores_hostname_version_and_lane(self) -> None:
+        status, payload, _headers = self.client.json(
+            "POST",
+            "/api/boinc/register",
+            {
+                "device_id": "dev-msi",
+                "contributor_id": "contrib-msi",
+                "cause_id": "epilepsy",
+                "hostname": "MSI-LABTOP",
+                "version": "a6c7128be059103cde2b85df86332150094b219a",
+                "commit": "a6c7128be059103cde2b85df86332150094b219a",
+                "lane": "wgpu",
+                "gpu_name": "NVIDIA GeForce RTX 4060 Laptop GPU",
+                "capabilities": {"cpu": True, "gpu": True, "runner": "pale-blue-dot-rs"},
+            },
+        )
+        self.assertEqual(status, 200, payload)
+        status, listing, _headers = self.admin("/admin/api/clients")
+        self.assertEqual(status, 200, listing)
+        row = next(item for item in listing["clients"] if item["device_id"] == "dev-msi")
+        self.assertEqual(row["hostname"], "MSI-LABTOP")
+        self.assertEqual(row["version"], "a6c7128be059103cde2b85df86332150094b219a")
+        self.assertEqual(row["lane"], "wgpu")
+        self.assertEqual(row["gpu_name"], "NVIDIA GeForce RTX 4060 Laptop GPU")
+        self.assertEqual(row["machine"], "MSI-LABTOP · NVIDIA GeForce RTX 4060 Laptop GPU")
+
+        status, detail, _headers = self.admin("/admin/api/clients/dev-msi")
+        self.assertEqual(status, 200, detail)
+        self.assertEqual(detail["client"]["hostname"], "MSI-LABTOP")
+        self.assertEqual(detail["client"]["version"], "a6c7128be059103cde2b85df86332150094b219a")
+
+        status, payload, _headers = self.client.json(
+            "POST",
+            "/api/boinc/register",
+            {
+                "device_id": "dev-cpu",
+                "contributor_id": "contrib-cpu",
+                "cause_id": "epilepsy",
+                "hostname": "VERIFY-BOX",
+                "commit": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "lane": "local-cpu",
+                "capabilities": {"cpu": True, "gpu": False},
+            },
+        )
+        self.assertEqual(status, 200, payload)
+        status, listing, _headers = self.admin("/admin/api/clients")
+        cpu = next(item for item in listing["clients"] if item["device_id"] == "dev-cpu")
+        self.assertEqual(cpu["machine"], "VERIFY-BOX · CPU verifier")
+        self.assertEqual(cpu["version"], "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+
+    def test_old_runner_register_keeps_working_without_identity_fields(self) -> None:
+        self.register("dev-old", "contrib-old", "lung-cancer")
+        status, listing, _headers = self.admin("/admin/api/clients")
+        self.assertEqual(status, 200, listing)
+        row = next(item for item in listing["clients"] if item["device_id"] == "dev-old")
+        self.assertEqual(row["version"], "unknown")
+        self.assertIsNone(row["hostname"])
+        status, payload, _headers = self.client.json(
+            "POST",
+            "/api/boinc/register",
+            {
+                "device_id": "dev-old",
+                "contributor_id": "contrib-old",
+                "cause_id": "lung-cancer",
+                "hostname": "OLD-BOX",
+                "commit": "cccccccccccccccccccccccccccccccccccccccc",
+                "lane": "local-cpu",
+                "capabilities": {"cpu": True},
+            },
+        )
+        self.assertEqual(status, 200, payload)
+        status, listing, _headers = self.admin("/admin/api/clients")
+        row = next(item for item in listing["clients"] if item["device_id"] == "dev-old")
+        self.assertEqual(row["hostname"], "OLD-BOX")
+        self.assertEqual(row["version"], "cccccccccccccccccccccccccccccccccccccccc")
+        # A later heartbeat from an older runner must not wipe the stored identity.
+        self.register("dev-old", "contrib-old", "lung-cancer")
+        status, listing, _headers = self.admin("/admin/api/clients")
+        row = next(item for item in listing["clients"] if item["device_id"] == "dev-old")
+        self.assertEqual(row["hostname"], "OLD-BOX")
+        self.assertEqual(row["version"], "cccccccccccccccccccccccccccccccccccccccc")
+
+    def test_volunteer_identity_columns_migrate_existing_database(self) -> None:
+        db_path = Path(self.tmp.name) / "coordinator.sqlite"
+        self.app.store.close()
+        conn = __import__("sqlite3").connect(db_path)
+        try:
+            conn.execute("ALTER TABLE volunteers RENAME TO volunteers_old")
+            conn.execute(
+                """
+                CREATE TABLE volunteers (
+                    device_id TEXT PRIMARY KEY,
+                    contributor_id TEXT NOT NULL,
+                    cause_id TEXT,
+                    capabilities_json TEXT NOT NULL,
+                    registered_at REAL NOT NULL,
+                    last_seen REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO volunteers (
+                    device_id, contributor_id, cause_id, capabilities_json, registered_at, last_seen
+                ) VALUES ('dev-legacy', 'contrib-legacy', 'epilepsy', '{}', 1, 1)
+                """
+            )
+            conn.execute("DROP TABLE volunteers_old")
+            conn.commit()
+        finally:
+            conn.close()
+        migrated = Store(Path(self.tmp.name), lease_ttl_sec=2, units=[])
+        try:
+            cols = {row[1] for row in migrated._conn.execute("PRAGMA table_info(volunteers)")}
+            for column in ("hostname", "client_version", "client_commit", "compute_lane", "gpu_name"):
+                self.assertIn(column, cols)
+            listing = migrated.admin_list_clients()
+            row = next(item for item in listing["clients"] if item["device_id"] == "dev-legacy")
+            self.assertEqual(row["version"], "unknown")
+            self.assertIsNone(row["hostname"])
+        finally:
+            migrated.close()
+            self.app.store = Store(Path(self.tmp.name), lease_ttl_sec=2, units=[])
 
     def test_admin_indexes_are_created_idempotently(self) -> None:
         expected = {

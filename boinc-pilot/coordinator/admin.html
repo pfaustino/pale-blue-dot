@@ -137,6 +137,7 @@
             <thead>
               <tr>
                 <th>Device</th>
+                <th>Machine</th>
                 <th>Lane</th>
                 <th>Version</th>
                 <th>Last seen</th>
@@ -291,7 +292,7 @@
         if (!clients.length) {
           var empty = document.createElement("tr");
           var cell = el("td", "No devices match these filters.");
-          cell.colSpan = 9;
+          cell.colSpan = 10;
           empty.appendChild(cell);
           body.appendChild(empty);
         }
@@ -313,6 +314,7 @@
           }
           var values = [
             client.device_id,
+            client.machine || client.hostname || "—",
             client.lane || "unknown",
             client.version || "unknown",
             formatTime(client.last_seen),
@@ -324,7 +326,7 @@
           ];
           values.forEach(function (value, index) {
             var cell = el("td", value);
-            if (index === 4) cell.className = client.online ? "online" : "offline";
+            if (index === 5) cell.className = client.online ? "online" : "offline";
             row.appendChild(cell);
           });
           body.appendChild(row);
@@ -348,7 +350,7 @@
         heading.appendChild(document.createTextNode(" · " + (client.online ? "Online" : "Offline")));
         heading.appendChild(document.createTextNode(" · last seen " + formatTime(client.last_seen)));
         body.appendChild(heading);
-        body.appendChild(el("p", "Cause: " + (client.cause_id || "none") + " · Lane: " + (client.lane || "unknown") + " · Version: " + (client.version || "unknown"), "muted"));
+        body.appendChild(el("p", "Machine: " + (client.machine || client.hostname || "unknown") + " · Cause: " + (client.cause_id || "none") + " · Lane: " + (client.lane || "unknown") + " · Version: " + (client.version || "unknown"), "muted"));
 
         body.appendChild(el("h3", "Live leases"));
         var leases = payload.live_leases || [];

@@ -179,14 +179,19 @@ impl Coordinator {
                         inner.research_cause.clone(),
                         inner.leased_unit_id.clone(),
                         inner.last_heartbeat_ms,
+                        inner.preference.clone(),
                     )
                 })
             }
         };
-        if let Some((client, cause, leased, last_heartbeat_ms)) = snapshot {
+        if let Some((client, cause, leased, last_heartbeat_ms, preference)) = snapshot {
             let now = now_ms();
             if last_heartbeat_ms == 0 || now.saturating_sub(last_heartbeat_ms) >= 30_000 {
-                if client.register(&cause, false).is_ok() {
+                let (lane, gpu_name) = crate::remote::compute_lane_for_preference(&preference);
+                if client
+                    .register_with_compute(&cause, false, Some(&lane), gpu_name.as_deref())
+                    .is_ok()
+                {
                     if let Ok(mut inner) = self.inner.lock() {
                         inner.last_heartbeat_ms = now;
                     }
@@ -760,7 +765,11 @@ impl Inner {
         let now = now_ms();
         if self.last_heartbeat_ms == 0 || now.saturating_sub(self.last_heartbeat_ms) >= 30_000 {
             let cause = self.research_cause.clone();
-            if client.register(&cause, false).is_ok() {
+            let (lane, gpu_name) = crate::remote::compute_lane_for_preference(&self.preference);
+            if client
+                .register_with_compute(&cause, false, Some(&lane), gpu_name.as_deref())
+                .is_ok()
+            {
                 self.last_heartbeat_ms = now;
             }
         }
@@ -846,7 +855,8 @@ impl Inner {
         let needs_register = self.registered_cause.as_deref() != Some(cause.as_str());
         if needs_register {
             let allow_switch = self.allow_cause_switch || self.registered_cause.is_none();
-            match client.register(&cause, allow_switch) {
+            let (lane, gpu_name) = crate::remote::compute_lane_for_preference(&self.preference);
+            match client.register_with_compute(&cause, allow_switch, Some(&lane), gpu_name.as_deref()) {
                 Ok(_) => {
                     self.registered_cause = Some(cause.clone());
                     self.allow_cause_switch = false;
