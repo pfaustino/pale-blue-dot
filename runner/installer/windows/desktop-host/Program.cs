@@ -11,6 +11,11 @@ internal static class Program
     [STAThread]
     private static void Main()
     {
+        if (CleanLaunch.RelaunchCurrentProcessIfGuarded())
+        {
+            return;
+        }
+
         using var mutex = new Mutex(true, MutexName, out var created);
         using var showEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName);
         using var quitEvent = new EventWaitHandle(false, EventResetMode.AutoReset, QuitEventName);

@@ -119,21 +119,20 @@ internal sealed class MainForm : Form
         }
         Directory.CreateDirectory(dataDir);
 
-        var start = new ProcessStartInfo
+        var environment = new Dictionary<string, string>
         {
-            FileName = runnerExe,
-            Arguments = "run --port 4180 --host 127.0.0.1",
-            WorkingDirectory = root,
-            UseShellExecute = false,
-            CreateNoWindow = true,
+            ["PBD_INSTALLED"] = "1",
+            ["PBD_NO_OPEN"] = "1",
+            ["PBD_DATA_DIR"] = dataDir,
+            ["PBD_DASHBOARD_DIR"] = Path.Combine(root, "public"),
         };
-        start.Environment["PBD_INSTALLED"] = "1";
-        start.Environment["PBD_NO_OPEN"] = "1";
-        start.Environment["PBD_DATA_DIR"] = dataDir;
-        start.Environment["PBD_DASHBOARD_DIR"] = Path.Combine(root, "public");
         lock (runnerGate)
         {
-            runner = Process.Start(start);
+            runner = CleanLaunch.StartRunner(
+                runnerExe,
+                "run --port 4180 --host 127.0.0.1",
+                root,
+                environment);
         }
     }
 
@@ -323,6 +322,7 @@ internal sealed class MainForm : Form
             await webView.EnsureCoreWebView2Async(environment);
             webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
             webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
+            webView.CoreWebView2.WebMessageReceived += OnDashboardMessage;
             webView.Source = new Uri(DashboardUrl);
             webView.Visible = true;
             loadingLabel.Visible = false;
@@ -443,6 +443,43 @@ internal sealed class MainForm : Form
                 /* dashboard may be restarting */
             }
             Thread.Sleep(1000);
+        }
+    }
+
+    private void OnDashboardMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
+    {
+        try
+        {
+            var json = e.WebMessageAsJson;
+            if (json.Contains("\"pickFolder\"", StringComparison.Ordinal))
+            {
+                BeginInvoke(PickDatasetFolder);
+            }
+        }
+        catch (Exception ex)
+        {
+            LogDesktopHost("Dashboard message failed: " + ex.Message);
+        }
+    }
+
+    private void PickDatasetFolder()
+    {
+        using var dialog = new FolderBrowserDialog
+        {
+            Description = "Choose a folder for downloaded research data",
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = true,
+        };
+        var result = dialog.ShowDialog(this);
+        var path = result == DialogResult.OK ? dialog.SelectedPath : "";
+        var payload = "{\"type\":\"folderPicked\",\"path\":" + System.Text.Json.JsonSerializer.Serialize(path) + "}";
+        try
+        {
+            webView.CoreWebView2?.PostWebMessageAsJson(payload);
+        }
+        catch (Exception ex)
+        {
+            LogDesktopHost("Could not return the chosen folder: " + ex.Message);
         }
     }
 

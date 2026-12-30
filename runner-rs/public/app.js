@@ -139,6 +139,78 @@ document.getElementById("autoUpdateToggle").addEventListener("change", async (ev
   await refresh();
 });
 
+let pendingStoragePath = "";
+
+function renderStorage(status) {
+  const storage = status.storage || status.datasetCache || {};
+  kv(document.getElementById("storageStatus"), [
+    ["Folder", storage.dir || "—"],
+    ["Downloads", fmtBytes(storage.usedBytes) + (storage.fileCount != null ? " · " + storage.fileCount + " files" : "")],
+    ["Free space on that drive", storage.freeBytes == null ? "—" : fmtBytes(storage.freeBytes)],
+    ["Status", storage.message || "Ready"],
+  ]);
+  const warning = storage.warning || status.datasetCacheWarning;
+  document.getElementById("storageHint").textContent = warning
+    || storage.message
+    || "Downloaded research data can be large. You can keep it on this computer or move it to another drive. Your results and this device’s identity stay where they are.";
+  const move = storage.move;
+  const moving = storage.running || (move && move.phase && move.phase !== "done");
+  document.getElementById("storageMoveWrap").classList.toggle("hidden", !moving);
+  if (moving) {
+    const percent = move && move.percent != null ? move.percent : 0;
+    document.getElementById("storageMoveBar").style.width = Math.max(2, percent) + "%";
+    document.getElementById("storageMoveLabel").textContent = storage.message || "Moving downloaded research data…";
+  }
+  document.getElementById("changeFolderBtn").disabled = !!storage.running;
+}
+
+async function chooseStorageFolder() {
+  document.getElementById("storageError").textContent = "";
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.postMessage({ type: "pickFolder" });
+    return;
+  }
+  document.getElementById("storagePickerFallback").classList.remove("hidden");
+}
+
+async function confirmStoragePath(path) {
+  const checked = await post("/api/storage/validate", { path });
+  if (!checked.ok) {
+    document.getElementById("storageError").textContent = checked.error || "That folder cannot be used.";
+    return;
+  }
+  pendingStoragePath = checked.path || path;
+  document.getElementById("storageChoice").classList.remove("hidden");
+  document.getElementById("storageHint").textContent =
+    "Use " + pendingStoragePath + "? You can move the downloads already on this computer, or start fresh in the new folder.";
+}
+
+async function applyStorageChange(mode) {
+  if (!pendingStoragePath) return;
+  document.getElementById("storageChoice").classList.add("hidden");
+  await post("/api/storage/change", { path: pendingStoragePath, mode });
+  await refresh();
+}
+
+document.getElementById("changeFolderBtn").addEventListener("click", chooseStorageFolder);
+document.getElementById("storagePathContinueBtn").addEventListener("click", async () => {
+  await confirmStoragePath(document.getElementById("storagePathInput").value);
+});
+document.getElementById("storageMoveBtn").addEventListener("click", async () => {
+  await applyStorageChange("move");
+});
+document.getElementById("storageFreshBtn").addEventListener("click", async () => {
+  await applyStorageChange("fresh");
+});
+if (window.chrome && window.chrome.webview) {
+  window.chrome.webview.addEventListener("message", async (event) => {
+    const data = event.data || {};
+    if (data.type === "folderPicked" && data.path) {
+      await confirmStoragePath(data.path);
+    }
+  });
+}
+
 function renderUpdate(status) {
   const update = status.update || {};
   kv(document.getElementById("updateStatus"), [
@@ -368,6 +440,7 @@ function render(status) {
   renderGpuReadout(status);
   renderProgress(status);
   renderUpdate(status);
+  renderStorage(status);
   kv(document.getElementById("coordinator"), [
     ["Connection", status.coordinatorConnected ? "Connected" : (status.coordinatorUrl ? "Not connected" : "Not configured")],
     ["Coordinator", status.coordinatorUrl || "pilot-latest GitHub release"],

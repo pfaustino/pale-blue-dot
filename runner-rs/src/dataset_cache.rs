@@ -82,6 +82,9 @@ pub fn cache_dir(data_dir: &Path) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
+    if let Some(dir) = crate::storage::persisted_cache_dir(data_dir) {
+        return dir;
+    }
     data_dir.join("datasets")
 }
 
@@ -214,7 +217,7 @@ pub fn status_json(data_dir: &Path) -> Value {
     if let Some(free) = free {
         if free < cfg.min_free_bytes {
             warning = Some(format!(
-                "Low disk space on the dataset cache volume: {:.1} GB free. Pale Blue Dot is deleting unused downloaded datasets to keep crunching. Free space or set PBD_DATASET_CACHE_DIR to a larger drive.",
+                "Low disk space where downloaded research data is stored: {:.1} GB free. Pale Blue Dot is deleting unused downloads to keep working. Free some space, or use Change folder to pick a drive with more room.",
                 free as f64 / GB
             ));
         }

@@ -1314,14 +1314,13 @@ fn relaunch_app(relaunch: &Path, data_dir: &Path) -> Result<()> {
         );
         return Ok(());
     }
-    let mut cmd = Command::new(relaunch);
-    match spawn_detached_command(&mut cmd) {
-        Ok(child) => {
+    let cwd = relaunch.parent();
+    match crate::windows_launch::launch_independent(relaunch, &[], cwd) {
+        Ok(()) => {
             append_updater_log(
                 data_dir,
                 &format!(
-                    "relaunch spawned pid={} path={}",
-                    child.id(),
+                    "relaunch spawned independently path={}",
                     relaunch.display()
                 ),
             );

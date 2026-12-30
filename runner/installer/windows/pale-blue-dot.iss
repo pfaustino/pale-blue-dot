@@ -32,6 +32,7 @@ Name: "startup"; Description: "Start Pale Blue Dot when Windows starts"; GroupDe
 
 [Files]
 Source: "stage\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "workload\*,src\*,runtime\*,fixtures\*,*.wgsl"
+Source: "Launch-PaleBlueDot.ps1"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Pale Blue Dot"; Filename: "{app}\PaleBlueDot.exe"; WorkingDir: "{app}"
@@ -40,7 +41,10 @@ Name: "{autodesktop}\Pale Blue Dot"; Filename: "{app}\PaleBlueDot.exe"; WorkingD
 Name: "{userstartup}\Pale Blue Dot"; Filename: "{app}\PaleBlueDot.exe"; WorkingDir: "{app}"; Tasks: startup
 
 [Run]
-Filename: "{app}\PaleBlueDot.exe"; Description: "Launch Pale Blue Dot"; Flags: postinstall nowait
+; PrivilegesRequired=lowest makes Inno Setup pass Redirection Guard to [Run] children.
+; Launch through WMI/Explorer so PaleBlueDot.exe starts like a normal user launch
+; and can follow a user-created dataset junction.
+Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\Launch-PaleBlueDot.ps1"""; Description: "Launch Pale Blue Dot"; Flags: postinstall nowait runhidden
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Stop-PaleBlueDot.ps1"""; Flags: runhidden; RunOnceId: "StopPaleBlueDot"

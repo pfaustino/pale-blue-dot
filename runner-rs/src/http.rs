@@ -1,6 +1,7 @@
 use crate::coordinator::Coordinator;
 use crate::paths::dashboard_dir;
 use crate::progress;
+use crate::storage::StorageController;
 use crate::update::UpdateController;
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -17,6 +18,7 @@ use std::sync::Arc;
 struct AppState {
     coordinator: Coordinator,
     updater: UpdateController,
+    storage: StorageController,
 }
 
 pub async fn serve(coordinator: Coordinator, host: &str, port: u16) -> anyhow::Result<()> {
@@ -30,9 +32,11 @@ pub async fn serve_with_updater(
     host: &str,
     port: u16,
 ) -> anyhow::Result<()> {
+    let storage = StorageController::new(coordinator.data_dir(), coordinator.clone());
     let state = AppState {
         coordinator,
         updater,
+        storage,
     };
     let app = Router::new()
         .route("/api/status", get(status).options(preflight))
@@ -49,6 +53,9 @@ pub async fn serve_with_updater(
         .route("/api/update/apply", post(update_apply).options(preflight))
         .route("/api/update/cancel", post(update_cancel).options(preflight))
         .route("/api/update/auto", post(update_auto).options(preflight))
+        .route("/api/storage", get(storage_status).options(preflight))
+        .route("/api/storage/validate", post(storage_validate).options(preflight))
+        .route("/api/storage/change", post(storage_change).options(preflight))
         .route("/api/ledger", get(ledger).options(preflight))
         .route("/api/export.json", get(export_json))
         .route("/api/export.csv", get(export_csv))
@@ -115,10 +122,12 @@ fn json_ok(headers: &HeaderMap, body: Value) -> Response {
 async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let coordinator = state.coordinator.clone();
     let updater = state.updater.clone();
+    let storage = state.storage.clone();
     let body = tokio::task::spawn_blocking(move || {
         let mut body = coordinator.status();
         if let Some(map) = body.as_object_mut() {
             map.insert("update".into(), updater.status());
+            map.insert("storage".into(), storage.status());
             map.insert("liveProgress".into(), progress::snapshot());
         }
         body
@@ -150,6 +159,45 @@ async fn update_apply(State(state): State<Arc<AppState>>, headers: HeaderMap) ->
 
 async fn update_cancel(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     json_ok(&headers, state.updater.cancel())
+}
+
+async fn storage_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    json_ok(&headers, state.storage.status())
+}
+
+async fn storage_validate(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let path = body
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let storage = state.storage.clone();
+    let body = tokio::task::spawn_blocking(move || storage.validate(&path))
+        .await
+        .unwrap_or_else(|_| json!({"ok": false, "error": "folder check unavailable"}));
+    json_ok(&headers, body)
+}
+
+async fn storage_change(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let path = body
+        .get("path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let mode = body
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("move")
+        .to_string();
+    json_ok(&headers, state.storage.request_change(&path, &mode))
 }
 
 async fn update_auto(
