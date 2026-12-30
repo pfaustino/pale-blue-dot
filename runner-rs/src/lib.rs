@@ -16,6 +16,7 @@ pub mod ledger;
 pub mod line_length;
 pub mod lock;
 pub mod paths;
+pub mod progress;
 pub mod project;
 pub mod remote;
 pub mod resident;

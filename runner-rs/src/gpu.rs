@@ -1,4 +1,5 @@
 use crate::canonical::sha256_hex;
+use crate::progress;
 use crate::resident::{PipelineCache, ResidentCache};
 use anyhow::{anyhow, Result};
 use std::sync::Mutex;
@@ -239,17 +240,32 @@ impl GpuCompute {
             pass.dispatch_workgroups(dispatch[0].max(1), dispatch[1].max(1), dispatch[2].max(1));
         }
         encoder.copy_buffer_to_buffer(&output_buffer, 0, &read, 0, output_size);
+        progress::set_compute_total(dispatch[0].max(1) as u64);
+        progress::note_dispatch();
         queue.submit(Some(encoder.finish()));
         let slice = read.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
             let _ = tx.send(result);
         });
-        device.poll(wgpu::Maintain::Wait);
+        loop {
+            device.poll(wgpu::Maintain::Poll);
+            progress::pulse();
+            match rx.recv_timeout(std::time::Duration::from_millis(80)) {
+                Ok(result) => {
+                    result?;
+                    break;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(anyhow!("GPU readback stopped before the result was ready"));
+                }
+            }
+        }
+        progress::set_compute_done(dispatch[0].max(1) as u64);
         if let Some(err) = pollster::block_on(device.pop_error_scope()) {
             return Err(anyhow!("GPU validation failed: {err}"));
         }
-        rx.recv()??;
         let mapped = slice.get_mapped_range();
         let bytes = mapped[..output_bytes.min(mapped.len())].to_vec();
         drop(mapped);

@@ -10,6 +10,7 @@ use crate::jobs::{finish_job, prepare_job};
 use crate::kernels;
 use crate::ledger::Ledger;
 use crate::paths::{offline, resolve_data_dir};
+use crate::progress;
 use crate::project::{self, cause_by_id, default_cause_id, normalize_cause, rollover_order};
 use crate::remote::{coordinator_base, LeaseGuard, RemoteClient, RemoteError};
 use anyhow::{anyhow, Result};
@@ -383,9 +384,15 @@ impl Coordinator {
             let inner = self.lock_inner();
             (inner.paused, inner.update_hold, inner.data_dir.clone())
         };
-        if paused || update_hold {
+        if paused {
+            progress::set_paused(true);
             return Ok(());
         }
+        if update_hold {
+            progress::waiting_for_work("Waiting to install an update after this unit finishes.");
+            return Ok(());
+        }
+        progress::set_paused(false);
         let bundle = ensure_workload_bundle(&data_dir);
         {
             let mut inner = self.lock_inner();
@@ -444,6 +451,7 @@ impl Coordinator {
         if inner.download_retry_waiting() {
             inner.renew_pending_remote_lease();
             inner.coordinator_status = inner.download_retry_message();
+            progress::waiting_for_work(&inner.download_retry_message());
             return Ok(());
         }
         if inner.remote.is_some() {
@@ -452,6 +460,7 @@ impl Coordinator {
             inner.advance_continuous()?;
         }
         let Some((index, role)) = inner.next_assignment() else {
+            inner.note_live_idle();
             return Ok(());
         };
         dataset_cache::protect_units(&inner.data_dir, &inner.units);
@@ -499,7 +508,10 @@ impl Coordinator {
     }
 
     fn run_assigned_job(job: &AssignedJob) -> Result<Value> {
+        progress::begin_prepare("Preparing the research data");
         let prepared = prepare_job(&job.cause, &job.unit, &job.data_dir)?;
+        let total = prepared.workgroup_count.max(1) as u64;
+        progress::begin_compute(&job.lane, total);
         let output_vals = if job.use_gpu {
             match Self::run_gpu_job(job, &prepared) {
                 Ok(values) => values,
@@ -517,6 +529,7 @@ impl Coordinator {
         if output_vals.len() != prepared.output_length {
             return Err(anyhow!("kernel output size mismatch"));
         }
+        progress::begin_hashing_result();
         finish_job(&job.cause, &prepared.prepared, &output_vals)
     }
 
@@ -1018,6 +1031,7 @@ impl Inner {
             self.save()?;
         }
         let cause = self.research_cause.clone();
+        progress::set_phase_detail(progress::Phase::Leasing, "Asking for the next work unit");
         match client.lease(&cause, &self.bundle_sha256, self.bundle_generation) {
             Ok(lease) => {
                 self.leased_unit_id = Some(lease.work_unit_id.clone());
@@ -1350,6 +1364,28 @@ impl Inner {
         self.logs.push(json!({"t": now_ms(), "line": line}));
         if self.logs.len() > 200 {
             self.logs.remove(0);
+        }
+        progress::push_event(line);
+    }
+
+    fn note_live_idle(&self) {
+        if self.paused {
+            progress::set_paused(true);
+            return;
+        }
+        if self.download_retry_waiting() {
+            progress::waiting_for_work(&self.download_retry_message());
+            return;
+        }
+        let pending = self.units.iter().any(|unit| {
+            unit.get("status").and_then(|v| v.as_str()) == Some("awaiting_quorum")
+        });
+        if pending {
+            progress::waiting_for_confirmation();
+        } else if self.boinc_waiting {
+            progress::waiting_for_work("Waiting for research workloads to load.");
+        } else {
+            progress::waiting_for_work("Waiting for the next work unit.");
         }
     }
 
@@ -1955,6 +1991,24 @@ impl Inner {
             "gpuName": if use_gpu { gpu_name.clone() } else { None },
             "startedAt": started,
         }));
+        let labels = unit_labels(&cause, &unit);
+        let slice_label = unit
+            .get("slice")
+            .and_then(|s| s.get("progress"))
+            .and_then(|v| v.as_str())
+            .or_else(|| unit.get("inputLabel").and_then(|v| v.as_str()))
+            .unwrap_or("")
+            .to_string();
+        progress::begin_unit(
+            &unit_id,
+            &cause,
+            unit.get("researchLabel").and_then(|v| v.as_str()).unwrap_or(""),
+            labels.get("studyTitle").and_then(|v| v.as_str()).unwrap_or(""),
+            &slice_label,
+            role,
+            &lane,
+            if use_gpu { gpu_name.as_deref() } else { None },
+        );
         self.ledger.append(
             "unit_assigned",
             json!({
@@ -2014,6 +2068,7 @@ impl Inner {
         }
         self.leased_unit_id = None;
         self.active = None;
+        progress::fail_unit(&format!("{unit_id} timed out and was released."));
         self.coordinator_status = format!(
             "{unit_id} timed out and was released so this device can take other work."
         );
@@ -2042,11 +2097,14 @@ impl Inner {
             })
             .unwrap_or(index);
         let remote_lease = job.lease_guard;
+        let succeeded = result.is_ok();
         match result {
             Ok(output) => {
+                progress::begin_hashing_result();
                 let digest = hash_result(&output);
                 let claimed = output.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
                 if digest != claimed {
+                    progress::fail_unit("The result check failed, so this unit was set aside.");
                     self.quarantine(index, "hash_or_exit_failure", "result hash mismatch")?;
                     return Ok(());
                 }
@@ -2069,6 +2127,7 @@ impl Inner {
                     if let Some(client) = self.remote.clone() {
                         drop(remote_lease);
                         let summary = output.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+                        progress::begin_submit();
                         match client.submit(
                             &unit_id,
                             &digest,
@@ -2160,6 +2219,7 @@ impl Inner {
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     if compute_hash != digest {
+                        progress::fail_unit("The second check did not match, so this unit was set aside.");
                         self.quarantine(
                             index,
                             "duplicate_mismatch",
@@ -2214,6 +2274,27 @@ impl Inner {
                     self.quarantine(index, "execution_error", &message)?;
                 }
             }
+        }
+        let unit = self.units.iter().find(|unit| {
+            unit.get("unitId").and_then(|v| v.as_str()) == Some(unit_id.as_str())
+        });
+        let slice_label = unit
+            .and_then(|unit| {
+                unit.get("slice")
+                    .and_then(|s| s.get("progress"))
+                    .and_then(|v| v.as_str())
+                    .or_else(|| unit.get("inputLabel").and_then(|v| v.as_str()))
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| unit_id.clone());
+        let awaiting = unit
+            .and_then(|u| u.get("status"))
+            .and_then(|v| v.as_str())
+            == Some("awaiting_quorum");
+        if succeeded {
+            progress::complete_unit(&unit_id, &slice_label, elapsed, awaiting);
+        } else {
+            progress::fail_unit("This work unit did not finish. The runner will retry or move on.");
         }
         self.active = None;
         self.save()?;
@@ -2627,6 +2708,7 @@ impl Inner {
             "datasetCache": dataset_cache::status_json(&self.data_dir),
             "datasetCacheWarning": dataset_cache::warning_text(&self.data_dir),
             "researchLabel": cause.as_ref().map(|c| c.cause.clone()),
+            "liveProgress": progress::snapshot(),
             "recoveryNotice": read_supervisor_notice(&self.data_dir).unwrap_or(Value::Null),
             "mission": {
                 "studyTitle": mission.get("studyTitle").cloned().unwrap_or(Value::Null),

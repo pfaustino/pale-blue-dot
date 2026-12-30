@@ -520,12 +520,13 @@ function render(status) {
       ["Lane", a.computeLane === "webgpu" ? "WebGPU · Universal Loader" : a.computeLane || "—"],
       ["GPU", a.gpuName || "—"],
     ]);
-    const pct = a.progress && a.progress.percent != null ? a.progress.percent : 0;
+    const live = status.liveProgress || {};
+    const pct = live.percent != null ? live.percent : (a.progress && a.progress.percent != null ? a.progress.percent : 0);
     document.getElementById("progressBar").style.width = pct + "%";
     document.getElementById("progressLabel").textContent =
-      (a.progress
+      (live.phaseLabel || (a.progress
         ? a.progress.completedSteps + " / " + a.progress.totalSteps + " steps (" + pct + "%)"
-        : "starting worker") + (status.paused ? " — paused" : "");
+        : "starting worker")) + (status.paused ? " — paused" : "");
     document.getElementById("liveLog").textContent = (a.logs || [])
       .map((row) => row.line)
       .join("\n");
@@ -575,6 +576,175 @@ function render(status) {
     .join("");
 }
 
+function fmtBytes(n) {
+  const value = Math.max(0, Number(n) || 0);
+  if (value < 1024) return Math.round(value) + " B";
+  if (value < 1024 * 1024) return (value / 1024).toFixed(1) + " KB";
+  if (value < 1024 * 1024 * 1024) return (value / (1024 * 1024)).toFixed(1) + " MB";
+  return (value / (1024 * 1024 * 1024)).toFixed(2) + " GB";
+}
+
+function fmtRate(bps) {
+  const value = Math.max(0, Number(bps) || 0);
+  if (!value) return "—";
+  return fmtBytes(value) + "/s";
+}
+
+function fmtEta(ms) {
+  if (ms == null || !Number.isFinite(Number(ms))) return "—";
+  return fmtDuration(ms);
+}
+
+function escapeHtml(text) {
+  return String(text == null ? "" : text)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function phaseIndex(phase) {
+  const order = ["leasing", "downloading", "verifying_hash", "preparing", "computing", "hashing", "submitting", "waiting_quorum"];
+  return order.indexOf(phase);
+}
+
+let lastLiveProgress = null;
+let lastLiveFetchMs = 0;
+let lastLivePulse = -1;
+
+function renderLiveProgress(live) {
+  if (!live) return;
+  const pulseValue = Number(live.pulse) || 0;
+  if (pulseValue < lastLivePulse) return;
+  lastLivePulse = pulseValue;
+  lastLiveProgress = live;
+  lastLiveFetchMs = Date.now();
+  const title = document.getElementById("nowWorkingTitle");
+  const study = document.getElementById("nowWorkingStudy");
+  const phaseEl = document.getElementById("nowWorkingPhase");
+  const pulse = document.getElementById("nowWorkingPulse");
+  const detail = document.getElementById("nowWorkingDetail");
+  const bar = document.getElementById("nowWorkingBar");
+  const stats = document.getElementById("nowWorkingStats");
+  const last = document.getElementById("nowWorkingLast");
+  const steps = document.getElementById("nowWorkingSteps");
+  const log = document.getElementById("activityLog");
+  if (!title) return;
+
+  const busy = live.unitId || ["leasing", "downloading", "verifying_hash", "preparing", "computing", "hashing", "submitting"].includes(live.phase);
+  title.textContent = busy
+    ? "Now working on " + (live.researchLabel || live.studyTitle || "this work unit")
+    : "Now working on";
+  study.textContent = live.sliceLabel || live.studyTitle || live.detail || "Waiting for the next work unit.";
+  phaseEl.textContent = live.phaseLabel || "Waiting for work";
+  phaseEl.className = "pill" + (live.paused ? " pause" : busy ? " run" : "");
+  pulse.className = "pulse-dot" + (busy && !live.paused ? "" : " idle");
+  pulse.dataset.pulse = String(live.pulse || 0);
+
+  const current = phaseIndex(live.phase);
+  steps.innerHTML = (live.steps || [])
+    .map((step, index) => {
+      const cls = current < 0 ? "" : index < current ? "done" : index === current ? "current" : "";
+      return "<li class=\"" + cls + "\">" + escapeHtml(step.label) + "</li>";
+    })
+    .join("");
+
+  if (live.determinate && live.percent != null) {
+    bar.classList.remove("indeterminate");
+    bar.style.width = Math.max(2, live.percent) + "%";
+  } else {
+    bar.classList.add("indeterminate");
+    bar.style.width = "";
+  }
+
+  const elapsed = live.elapsedMs || 0;
+  detail.textContent =
+    (live.detail || live.phaseLabel || "Working") +
+    " · " +
+    fmtDuration(elapsed) +
+    " elapsed" +
+    (live.etaMs != null ? " · about " + fmtEta(live.etaMs) + " left" : "");
+
+  const rows = [];
+  rows.push(["Elapsed", fmtDuration(elapsed)]);
+  rows.push(["Time left", live.etaMs != null ? fmtEta(live.etaMs) : "—"]);
+  if (live.laneLabel) rows.push(["Using", live.laneLabel + (live.gpuName ? " · " + live.gpuName : "")]);
+  if (live.phase === "downloading" || (live.download && live.download.bytesDone)) {
+    const done = live.download && live.download.bytesDone;
+    const total = live.download && live.download.bytesTotal;
+    rows.push(["Downloaded", fmtBytes(done) + (total ? " of " + fmtBytes(total) : "")]);
+    rows.push(["Speed", fmtRate(live.download && live.download.bytesPerSec)]);
+  }
+  if (live.phase === "verifying_hash" && live.hash) {
+    rows.push(["Checked", fmtBytes(live.hash.bytesDone) + (live.hash.bytesTotal ? " of " + fmtBytes(live.hash.bytesTotal) : "")]);
+  }
+  if (live.phase === "preparing" && live.prepare && live.prepare.total) {
+    rows.push(["Prepared", (live.prepare.done || 0) + " of " + live.prepare.total]);
+  }
+  if (live.phase === "computing" && live.compute) {
+    if (live.compute.total) rows.push(["Slices done", (live.compute.done || 0) + " of " + live.compute.total]);
+    else if (live.compute.dispatches) rows.push(["GPU steps", String(live.compute.dispatches)]);
+  }
+  if (live.percent != null) rows.push(["This step", live.percent + "%"]);
+  stats.innerHTML = rows
+    .map(([k, v]) => "<div><dt>" + escapeHtml(k) + "</dt><dd>" + escapeHtml(v) + "</dd></div>")
+    .join("");
+
+  if (live.lastCompleted && live.lastCompleted.unitId) {
+    last.textContent =
+      "Last finished: " +
+      (live.lastCompleted.label || live.lastCompleted.unitId) +
+      " · " +
+      fmtDuration(live.lastCompleted.elapsedMs) +
+      (live.lastCompleted.atMs ? " · " + new Date(live.lastCompleted.atMs).toLocaleTimeString() : "");
+  } else {
+    last.textContent = "";
+  }
+
+  const events = (live.events || []).slice().reverse();
+  log.innerHTML = events.length
+    ? events
+        .map((row) => {
+          const when = row.t ? new Date(row.t).toLocaleTimeString() : "";
+          return "<li><time>" + escapeHtml(when) + "</time>" + escapeHtml(row.line || "") + "</li>";
+        })
+        .join("")
+    : "<li>No activity yet. This list updates as each step starts.</li>";
+}
+
+function tickLiveClock() {
+  if (!lastLiveProgress) return;
+  const extra = Date.now() - lastLiveFetchMs;
+  const live = Object.assign({}, lastLiveProgress, {
+    elapsedMs: (lastLiveProgress.elapsedMs || 0) + extra,
+    pulse: (lastLiveProgress.pulse || 0) + Math.floor(extra / 250),
+  });
+  const detail = document.getElementById("nowWorkingDetail");
+  if (detail) {
+    detail.textContent =
+      (live.detail || live.phaseLabel || "Working") +
+      " · " +
+      fmtDuration(live.elapsedMs) +
+      " elapsed" +
+      (live.etaMs != null ? " · about " + fmtEta(Math.max(0, live.etaMs - extra)) + " left" : "");
+  }
+  const pulse = document.getElementById("nowWorkingPulse");
+  if (pulse && pulse.classList.contains("idle") === false) {
+    pulse.style.transform = pulse.dataset.beat === "1" ? "scale(1)" : "scale(1.12)";
+    pulse.dataset.beat = pulse.dataset.beat === "1" ? "0" : "1";
+  }
+}
+
+async function refreshProgress() {
+  try {
+    const res = await fetch("/api/progress");
+    if (!res.ok) return;
+    renderLiveProgress(await res.json());
+  } catch (err) {
+    console.warn("progress refresh failed", err);
+  }
+}
+
 async function refresh() {
   const res = await fetch("/api/status");
   const status = await res.json();
@@ -598,7 +768,10 @@ async function boot() {
     }, 300);
   }
   await refresh();
+  await refreshProgress();
   setInterval(refresh, 400);
+  setInterval(refreshProgress, 1000);
+  setInterval(tickLiveClock, 1000);
 }
 
 document.getElementById("sliceMap").addEventListener("click", (ev) => {
