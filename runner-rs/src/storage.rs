@@ -388,12 +388,29 @@ where
     state.phase = "removingOld".into();
     save_move_state(data_dir, &state)?;
     if source.exists() && !same_path(source, dest) {
-        fs::remove_dir_all(source)?;
+        remove_dir_retry(source)?;
     }
     state.phase = "done".into();
     save_move_state(data_dir, &state)?;
     clear_move_state(data_dir);
     Ok(())
+}
+
+fn remove_dir_retry(path: &Path) -> Result<()> {
+    let mut last_err = None;
+    for _ in 0..20 {
+        match fs::remove_dir_all(path) {
+            Ok(()) => return Ok(()),
+            Err(_) if !path.exists() => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    }
+    Err(last_err
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow!("could not remove {}", path.display())))
 }
 
 fn copy_file(from: &Path, to: &Path) -> Result<()> {

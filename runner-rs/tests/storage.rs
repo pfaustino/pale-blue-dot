@@ -119,6 +119,9 @@ fn moving_the_cache_keeps_identity_ledger_and_research_cause() {
     wait_until(Duration::from_secs(10), || {
         persisted_cache_dir(dir.path()).as_deref() == Some(dest.as_path())
     });
+    wait_until(Duration::from_secs(10), || {
+        !dir.path().join("datasets").exists()
+    });
     assert_eq!(
         fs::read(dest.join("epilepsy/sample.edf")).unwrap(),
         b"dataset-bytes"
