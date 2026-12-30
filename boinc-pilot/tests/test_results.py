@@ -292,6 +292,156 @@ class ResultStoreTests(unittest.TestCase):
         self.assertIn("Verified research results", html_text)
         self.assertIn("Post a Research Job", html_text)
 
+    def _insert_stored_result(
+        self,
+        work_unit_id: str,
+        cause_id: str,
+        tier: int,
+        dataset: str,
+    ) -> None:
+        data = result_bytes(work_unit_id)
+        digest = result_digest(data)
+        payload = json.dumps(
+            {
+                "cause_id": cause_id,
+                "tier": tier,
+                "slice_id": work_unit_id,
+                "dataset": dataset,
+                "slice": {"id": work_unit_id, "tier": tier, "source": dataset},
+            },
+            sort_keys=True,
+        )
+        blob = gzip.compress(data)
+        with self.app.store._lock:
+            self.app.store._conn.execute(
+                """
+                INSERT INTO work_units (
+                    work_unit_id, cause_id, payload_json, status, created_at,
+                    bundle_sha256, archived, verified_sha256
+                ) VALUES (?, ?, ?, 'verified', 1, ?, 0, ?)
+                ON CONFLICT(work_unit_id) DO UPDATE SET
+                    cause_id = excluded.cause_id,
+                    payload_json = excluded.payload_json,
+                    status = 'verified',
+                    archived = 0,
+                    verified_sha256 = excluded.verified_sha256
+                """,
+                (work_unit_id, cause_id, payload, self.app.zip_sha256, digest),
+            )
+            self.app.store._conn.execute(
+                """
+                INSERT INTO verified_results (
+                    work_unit_id, cause_id, result_sha256, encoding, payload,
+                    uncompressed_bytes, stored_at
+                ) VALUES (?, ?, ?, 'gzip', ?, ?, 1)
+                ON CONFLICT(work_unit_id) DO UPDATE SET
+                    cause_id = excluded.cause_id,
+                    result_sha256 = excluded.result_sha256,
+                    encoding = excluded.encoding,
+                    payload = excluded.payload,
+                    uncompressed_bytes = excluded.uncompressed_bytes,
+                    stored_at = excluded.stored_at
+                """,
+                (work_unit_id, cause_id, digest, blob, len(data)),
+            )
+            self.app.store._conn.commit()
+
+    def _page_all(self, query: str) -> list[str]:
+        ids: list[str] = []
+        cursor = ""
+        seen_cursors: set[str] = set()
+        while True:
+            path = query if not cursor else f"{query}&cursor={cursor}"
+            status, page = self.client.request("GET", path)
+            self.assertEqual(status, 200, page)
+            self.assertFalse(contains_pii(page))
+            rows = page["results"]
+            if not rows:
+                self.assertFalse(page.get("next_cursor"))
+                break
+            for row in rows:
+                ids.append(row["work_unit_id"])
+            cursor = page.get("next_cursor") or ""
+            if not cursor:
+                break
+            self.assertNotIn(cursor, seen_cursors)
+            seen_cursors.add(cursor)
+        return ids
+
+    def test_filtered_listing_pages_past_first_window(self) -> None:
+        # The old listing scanned a 200-row window ordered by work_unit_id, then
+        # filtered in Python. Later tiers and datasets therefore returned an empty
+        # first page even when matching stored results existed.
+        for index in range(220):
+            self._insert_stored_result(
+                f"epilepsy-t1-{index:04d}",
+                "epilepsy",
+                1,
+                "CHB-MIT",
+            )
+        tier4_ids = [f"epilepsy-t4-{index:04d}" for index in range(8)]
+        for work_unit_id in tier4_ids:
+            self._insert_stored_result(work_unit_id, "epilepsy", 4, "Siena")
+        other_ids = [f"lung-cancer-t1-{index:04d}" for index in range(5)]
+        for work_unit_id in other_ids:
+            self._insert_stored_result(work_unit_id, "lung-cancer", 1, "ChEMBL")
+
+        status, first = self.client.request(
+            "GET", "/api/results?cause=epilepsy&tier=4&limit=3"
+        )
+        self.assertEqual(status, 200, first)
+        self.assertEqual(len(first["results"]), 3)
+        self.assertEqual(
+            [row["work_unit_id"] for row in first["results"]],
+            tier4_ids[:3],
+        )
+        self.assertTrue(first["next_cursor"])
+        self.assertTrue(all(row["tier"] == 4 for row in first["results"]))
+        self.assertFalse(contains_pii(first))
+        blob = json.dumps(first)
+        self.assertNotIn("device_id", blob)
+        self.assertNotIn("contributor_id", blob)
+        self.assertNotIn("hostname", blob)
+
+        paged_tier = self._page_all("/api/results?cause=epilepsy&tier=4&limit=3")
+        self.assertEqual(paged_tier, tier4_ids)
+        self.assertEqual(len(paged_tier), len(set(paged_tier)))
+
+        status, dataset_page = self.client.request(
+            "GET", "/api/results?cause=epilepsy&dataset=Siena&limit=3"
+        )
+        self.assertEqual(status, 200, dataset_page)
+        self.assertEqual(len(dataset_page["results"]), 3)
+        self.assertEqual(
+            [row["work_unit_id"] for row in dataset_page["results"]],
+            tier4_ids[:3],
+        )
+        paged_dataset = self._page_all("/api/results?cause=epilepsy&dataset=Siena&limit=3")
+        self.assertEqual(paged_dataset, tier4_ids)
+
+        status, cause_page = self.client.request(
+            "GET", "/api/results?cause=lung-cancer&limit=3"
+        )
+        self.assertEqual(status, 200, cause_page)
+        self.assertEqual(
+            [row["work_unit_id"] for row in cause_page["results"]],
+            other_ids[:3],
+        )
+        self.assertEqual(
+            self._page_all("/api/results?cause=lung-cancer&limit=3"),
+            other_ids,
+        )
+
+        status, csv_body = self.client.request(
+            "GET", "/api/results/export?cause=epilepsy&tier=4&format=csv"
+        )
+        self.assertEqual(status, 200)
+        text = csv_body.decode("utf-8") if isinstance(csv_body, bytes) else str(csv_body)
+        for work_unit_id in tier4_ids:
+            self.assertIn(work_unit_id, text)
+        self.assertNotIn("epilepsy-t1-0000", text)
+        self.assertNotIn("hostname", text)
+
     def test_migration_adds_result_tables_to_existing_database(self) -> None:
         db_path = Path(self.tmp.name) / "coordinator.sqlite"
         self.app.store.close()

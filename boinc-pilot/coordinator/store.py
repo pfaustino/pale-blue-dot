@@ -272,6 +272,19 @@ class Store:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_work_units_archived_status ON work_units(archived, status)"
         )
+        # Public result listing pages by work_unit_id and filters cause/tier in SQL.
+        self._conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_work_units_cause_status_id
+            ON work_units(cause_id, status, archived, work_unit_id)
+            """
+        )
+        self._conn.execute(
+            f"""
+            CREATE INDEX IF NOT EXISTS idx_work_units_payload_tier
+            ON work_units({_WORK_UNIT_TIER_SQL})
+            """
+        )
         # Result documents are additive. CREATE TABLE IF NOT EXISTS is safe on the
         # existing production database and leaves hash-only historical rows intact.
         self._conn.execute(
@@ -2506,55 +2519,71 @@ class Store:
         if cause_id:
             clauses.append("u.cause_id = ?")
             params.append(cause_id)
-        if cursor:
-            clauses.append("u.work_unit_id > ?")
-            params.append(cursor)
-        fetch_limit = limit + 1 if tier is None and not dataset else max(limit * 8, 200)
-        with self._lock:
-            rows = self._conn.execute(
-                f"""
-                SELECT u.work_unit_id, u.cause_id, u.payload_json, u.verified_sha256
-                FROM verified_results r
-                JOIN work_units u ON u.work_unit_id = r.work_unit_id
-                WHERE {' AND '.join(clauses)}
-                ORDER BY u.work_unit_id ASC
-                LIMIT ?
-                """,
-                (*params, fetch_limit if (tier is not None or dataset) else limit + 1),
-            ).fetchall()
-            packed = []
-            next_cursor = None
-            scanned_last = ""
-            for row in rows:
-                scanned_last = str(row["work_unit_id"])
-                payload = _safe_json_object(row["payload_json"])
-                row_tier = record_tier(payload) or 1
-                if tier is not None and row_tier != int(tier):
-                    continue
-                labels_dataset = str(payload.get("dataset") or "")
-                slice_obj = payload.get("slice") if isinstance(payload.get("slice"), dict) else {}
-                source = str(slice_obj.get("source") or labels_dataset)
-                if dataset and dataset.lower() not in source.lower() and dataset.lower() not in labels_dataset.lower():
-                    continue
-                digest = str(row["verified_sha256"] or "")
-                agreeing, lanes = self._agreement_locked(row["work_unit_id"], digest)
-                packed.append(
-                    {
-                        "work_unit_id": row["work_unit_id"],
-                        "cause_id": row["cause_id"],
-                        "payload": payload,
-                        "verified_sha256": digest,
-                        "verified_at": self._verified_at_locked(row["work_unit_id"]),
-                        "agreeing_devices": agreeing,
-                        "compute_lanes": lanes,
-                    }
+        if tier is not None:
+            clauses.append(f"{_sql_payload_tier('u')} = ?")
+            params.append(int(tier))
+        if dataset:
+            clauses.append(
+                """
+                (
+                    instr(lower(COALESCE(json_extract(u.payload_json, '$.slice.source'), '')), lower(?)) > 0
+                    OR instr(lower(COALESCE(json_extract(u.payload_json, '$.dataset'), '')), lower(?)) > 0
                 )
-                if len(packed) >= limit:
+                """
+            )
+            params.extend([dataset, dataset])
+        # Keep scanning in work_unit_id order until the page is full or no rows remain.
+        # A fixed pre-filter window used to return an empty first page when matching
+        # tiers started after the first LIMIT rows.
+        batch_size = max(limit + 1, 50)
+        packed: list[dict[str, Any]] = []
+        scan_cursor = cursor
+        with self._lock:
+            while len(packed) < limit + 1:
+                page_clauses = list(clauses)
+                page_params = list(params)
+                if scan_cursor:
+                    page_clauses.append("u.work_unit_id > ?")
+                    page_params.append(scan_cursor)
+                rows = self._conn.execute(
+                    f"""
+                    SELECT u.work_unit_id, u.cause_id, u.payload_json, u.verified_sha256
+                    FROM verified_results r
+                    JOIN work_units u ON u.work_unit_id = r.work_unit_id
+                    WHERE {' AND '.join(page_clauses)}
+                    ORDER BY u.work_unit_id ASC
+                    LIMIT ?
+                    """,
+                    (*page_params, batch_size),
+                ).fetchall()
+                if not rows:
                     break
-            if len(packed) >= limit:
-                next_cursor = packed[-1]["work_unit_id"]
-            elif scanned_last and len(rows) >= fetch_limit:
-                next_cursor = scanned_last
+                for row in rows:
+                    scan_cursor = str(row["work_unit_id"])
+                    payload = _safe_json_object(row["payload_json"])
+                    if not _public_result_matches(payload, tier, dataset):
+                        continue
+                    digest = str(row["verified_sha256"] or "")
+                    agreeing, lanes = self._agreement_locked(row["work_unit_id"], digest)
+                    packed.append(
+                        {
+                            "work_unit_id": row["work_unit_id"],
+                            "cause_id": row["cause_id"],
+                            "payload": payload,
+                            "verified_sha256": digest,
+                            "verified_at": self._verified_at_locked(row["work_unit_id"]),
+                            "agreeing_devices": agreeing,
+                            "compute_lanes": lanes,
+                        }
+                    )
+                    if len(packed) >= limit + 1:
+                        break
+                if len(rows) < batch_size:
+                    break
+        next_cursor = None
+        if len(packed) > limit:
+            packed = packed[:limit]
+            next_cursor = packed[-1]["work_unit_id"]
         return {"results": packed, "next_cursor": next_cursor, "limit": limit}
 
 
@@ -2597,6 +2626,54 @@ def _machine_label(hostname: str | None, lane: str, gpu_name: str | None) -> str
     if hostname and compute:
         return f"{hostname} · {compute}"
     return hostname or compute
+
+
+def _sql_payload_tier(alias: str = "") -> str:
+    """SQLite expression matching coordinator.workloads.record_tier for stored payloads."""
+    prefix = f"{alias}." if alias else ""
+    payload = f"{prefix}payload_json"
+    unit_id = (
+        "COALESCE("
+        f"NULLIF(json_extract({payload}, '$.unitId'), ''), "
+        f"NULLIF(json_extract({payload}, '$.work_unit_id'), ''), "
+        f"{prefix}work_unit_id)"
+    )
+    rest = f"substr({unit_id}, instr({unit_id}, '-t') + 2)"
+    parsed = (
+        "CASE "
+        f"WHEN instr({unit_id}, '-t') > 0 THEN "
+        "CASE "
+        f"WHEN instr({rest}, '-') > 0 THEN substr({rest}, 1, instr({rest}, '-') - 1) "
+        f"ELSE {rest} "
+        "END "
+        "END"
+    )
+    return (
+        "COALESCE("
+        f"CAST(NULLIF(json_extract({payload}, '$.slice.tier'), '') AS INTEGER), "
+        f"CAST(NULLIF(json_extract({payload}, '$.tier'), '') AS INTEGER), "
+        f"CAST({parsed} AS INTEGER), "
+        "1)"
+    )
+
+
+_WORK_UNIT_TIER_SQL = _sql_payload_tier()
+
+
+def _public_result_matches(
+    payload: dict[str, Any],
+    tier: int | None,
+    dataset: str,
+) -> bool:
+    row_tier = record_tier(payload) or 1
+    if tier is not None and row_tier != int(tier):
+        return False
+    labels_dataset = str(payload.get("dataset") or "")
+    slice_obj = payload.get("slice") if isinstance(payload.get("slice"), dict) else {}
+    source = str(slice_obj.get("source") or labels_dataset)
+    if dataset and dataset.lower() not in source.lower() and dataset.lower() not in labels_dataset.lower():
+        return False
+    return True
 
 
 def _safe_json_object(raw: str | None) -> dict[str, Any]:
