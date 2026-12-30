@@ -1,6 +1,7 @@
-use pale_blue_dot_rs::canonical::hash_result;
+use pale_blue_dot_rs::canonical::{hash_result, hash_result_js};
 use pale_blue_dot_rs::result_upload::{
-    attach_result_fields, canonical_result_bytes, list_local_results, prepare_upload, RESULT_MAX_BYTES,
+    attach_result_fields, canonical_result_bytes, list_local_results, load_backfill_cursor,
+    prepare_upload, prepare_upload_matching, save_backfill_cursor, RESULT_MAX_BYTES,
 };
 use serde_json::json;
 use std::fs;
@@ -55,4 +56,20 @@ fn oversize_local_result_is_skipped_with_clear_error() {
     let output = json!({ "blob": "x".repeat(RESULT_MAX_BYTES + 32) });
     let err = prepare_upload(&output).unwrap_err().to_string();
     assert!(err.contains("limit"), "{err}");
+}
+
+#[test]
+fn backfill_matches_js_or_rust_canonical_hash() {
+    let output = json!({"stepSec": 2.0, "tiny": 0.000009, "summary": "ok"});
+    let rust = hash_result(&output);
+    let js = hash_result_js(&output);
+    assert_eq!(prepare_upload_matching(&output, &rust).unwrap().0, rust);
+    assert_eq!(prepare_upload_matching(&output, &js).unwrap().0, js);
+}
+
+#[test]
+fn persisted_backfill_cursor_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    save_backfill_cursor(dir.path(), 42).unwrap();
+    assert_eq!(load_backfill_cursor(dir.path()), 42);
 }

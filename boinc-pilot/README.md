@@ -55,7 +55,7 @@ the same health check in the dashboard.
 - `POST /api/boinc/lease` — next unit for `causeId`. Stay-on-cause is strict. Two replicas of one unit go to two different `device_id`s. A device holds at most one live lease; a repeat request returns and renews that lease. The runner must send `bundle_sha256` for the workload bundle it actually loaded.
 - `POST /api/boinc/submit` — result hash. An accepted submit releases the lease immediately. Two matching hashes verify the unit. A mismatch opens a third tie-breaker replica. `bundle_sha256` must match the loaded bundle. New runners may also send the result document (`result_gzip_b64`); the coordinator checks that those bytes hash to `result_sha256`. Old runners that send only the hash still work.
 - `POST /api/boinc/result` — late upload of a verified result document. Accepted when the bytes hash to `verified_sha256`. Used to backfill units that were verified before result storage existed.
-- `POST /api/boinc/results/needed` — given up to 100 `work_unit_ids`, returns verified units that still lack a stored result.
+- `POST /api/boinc/results/needed` — given up to 200 `work_unit_ids`, returns verified units that still lack a stored result. Rate-limited so backfill cannot overload the coordinator.
 - `GET /results` — public page for researchers to browse and download verified results by cause.
 - `GET /api/results/causes` — counts of verified units and stored results per cause and tier.
 - `GET /api/results?cause=&tier=&dataset=&limit=&cursor=` — paginated public result metadata. Add `include_result=1` to embed the document.

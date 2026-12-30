@@ -27,7 +27,10 @@ from coordinator.results import (
     LIST_DEFAULT_LIMIT,
     LIST_MAX_LIMIT,
     NEEDED_BATCH_MAX,
+    RESULT_NEEDED_MAX_PER_SEC,
+    RESULT_UPLOAD_MAX_PER_SEC,
     ExportLimiter,
+    RateLimiter,
     ResultsCache,
     client_key_from_handler,
     decode_result_upload,
@@ -82,6 +85,8 @@ class CoordinatorApp:
         self.admin_auth_limiter = FailedAuthLimiter()
         self.results_cache = ResultsCache()
         self.export_limiter = ExportLimiter()
+        self.result_upload_limiter = RateLimiter(RESULT_UPLOAD_MAX_PER_SEC)
+        self.result_needed_limiter = RateLimiter(RESULT_NEEDED_MAX_PER_SEC)
         self._bundle_lock = threading.RLock()
         self._refresh_stop = threading.Event()
         self._refresh_thread: threading.Thread | None = None
@@ -128,6 +133,12 @@ class CoordinatorApp:
             data_dir, self.project, self.store, bundle_sha256=self.zip_sha256
         )
         self.planner.seed_startup()
+        repaired = self.store.repair_cross_tier_hash_collisions()
+        if repaired.get("count"):
+            LOGGER.warning(
+                "requeued %s verified units whose hash collided across tiers",
+                repaired["count"],
+            )
         (data_dir / f"{BUNDLE_NAME}.sha256").write_text(
             self.zip_sha256 + "\n", encoding="utf-8"
         )
@@ -834,6 +845,7 @@ def make_handler(app: CoordinatorApp):
                     self._json(200, submitted)
                     return
                 if path == "/api/boinc/result":
+                    app.result_upload_limiter.check()
                     result_bytes = decode_result_upload(body)
                     if result_bytes is None:
                         raise CoordinatorError(400, "result upload is required")
@@ -842,6 +854,7 @@ def make_handler(app: CoordinatorApp):
                     self._json(200, submitted)
                     return
                 if path == "/api/boinc/results/needed":
+                    app.result_needed_limiter.check()
                     raw_ids = body.get("work_unit_ids") or body.get("workUnitIds") or []
                     if not isinstance(raw_ids, list):
                         raise CoordinatorError(400, "work_unit_ids must be a list")

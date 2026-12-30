@@ -166,6 +166,14 @@ pub fn hash_result(output: &Value) -> String {
     sha256_text(&canonical_stringify(&clone))
 }
 
+pub fn hash_result_js(output: &Value) -> String {
+    let mut clone = output.clone();
+    if let Some(obj) = clone.as_object_mut() {
+        obj.remove("sha256");
+    }
+    sha256_text(&canonical_stringify_js(&clone))
+}
+
 pub fn finalize(mut output: Value) -> Value {
     if let Some(obj) = output.as_object_mut() {
         obj.remove("sha256");

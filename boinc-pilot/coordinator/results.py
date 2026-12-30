@@ -18,7 +18,9 @@ from coordinator.workloads import record_tier, unit_labels
 
 RESULT_MAX_BYTES = 2 * 1024 * 1024
 JSON_BODY_MAX_BYTES = 4 * 1024 * 1024
-NEEDED_BATCH_MAX = 100
+NEEDED_BATCH_MAX = 200
+RESULT_UPLOAD_MAX_PER_SEC = 20
+RESULT_NEEDED_MAX_PER_SEC = 30
 LIST_DEFAULT_LIMIT = 50
 LIST_MAX_LIMIT = 200
 EXPORT_PAGE_SIZE = 100
@@ -285,6 +287,23 @@ class ResultsCache:
         with self._lock:
             self._value = None
             self._at = 0.0
+
+
+class RateLimiter:
+    """Simple sliding-window limiter for backfill uploads and needed queries."""
+
+    def __init__(self, max_per_sec: int):
+        self.max_per_sec = max(1, int(max_per_sec))
+        self._lock = threading.Lock()
+        self._hits: list[float] = []
+
+    def check(self) -> None:
+        now = time.time()
+        with self._lock:
+            self._hits = [stamp for stamp in self._hits if now - stamp < 1.0]
+            if len(self._hits) >= self.max_per_sec:
+                raise CoordinatorError(429, "result upload rate limit exceeded")
+            self._hits.append(now)
 
 
 class ExportLimiter:

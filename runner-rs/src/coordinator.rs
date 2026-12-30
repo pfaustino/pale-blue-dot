@@ -31,6 +31,7 @@ pub struct Coordinator {
     inner: Arc<Mutex<Inner>>,
     status_cache: Arc<RwLock<Value>>,
     backfill_cursor: Arc<AtomicUsize>,
+    backfill_backoff_until_ms: Arc<AtomicUsize>,
 }
 
 struct Inner {
@@ -120,6 +121,7 @@ impl Coordinator {
             inner: Arc::new(Mutex::new(inner)),
             status_cache: Arc::new(RwLock::new(json!({}))),
             backfill_cursor: Arc::new(AtomicUsize::new(0)),
+            backfill_backoff_until_ms: Arc::new(AtomicUsize::new(0)),
         };
         coordinator.note_supervisor_restart();
         {
@@ -215,9 +217,13 @@ impl Coordinator {
     }
 
     pub fn backfill_results(&self) -> Result<()> {
+        let now = now_ms();
+        if now < self.backfill_backoff_until_ms.load(Ordering::Relaxed) as u64 {
+            return Ok(());
+        }
         let snapshot = {
             let inner = self.lock_inner();
-            if inner.paused || inner.update_hold || inner.active.is_some() {
+            if inner.paused || inner.update_hold {
                 return Ok(());
             }
             match inner.remote.clone() {
@@ -234,16 +240,22 @@ impl Coordinator {
         if local.is_empty() {
             return Ok(());
         }
+        if self.backfill_cursor.load(Ordering::Relaxed) == 0 {
+            let saved = crate::result_upload::load_backfill_cursor(&data_dir);
+            if saved > 0 {
+                self.backfill_cursor.store(saved, Ordering::Relaxed);
+            }
+        }
         let start = self.backfill_cursor.load(Ordering::Relaxed) % local.len();
+        let batch_len = local.len().min(200);
         let mut batch = Vec::new();
-        for offset in 0..local.len().min(40) {
+        for offset in 0..batch_len {
             batch.push(local[(start + offset) % local.len()].0.clone());
         }
-        self.backfill_cursor
-            .store(start + batch.len(), Ordering::Relaxed);
         let needed = match client.results_needed(&batch) {
             Ok(value) => value,
             Err(err) => {
+                self.note_backfill_backoff(&err.to_string());
                 let message = err.to_string();
                 if message.contains("HTTP 404") {
                     return Ok(());
@@ -257,8 +269,10 @@ impl Coordinator {
             .cloned()
             .unwrap_or_default();
         let mut uploaded = 0usize;
+        let mut bytes_sent = 0usize;
+        let budget = 256 * 1024;
         for row in wanted {
-            if uploaded >= 2 {
+            if uploaded >= 8 || bytes_sent >= budget {
                 break;
             }
             let Some(unit_id) = row.get("work_unit_id").and_then(|v| v.as_str()) else {
@@ -271,23 +285,42 @@ impl Coordinator {
             let Ok(value) = crate::result_upload::load_result_file(&path) else {
                 continue;
             };
-            let Ok((digest, bytes)) = crate::result_upload::prepare_upload(&value) else {
+            let Ok((digest, bytes)) =
+                crate::result_upload::prepare_upload_matching(&value, expected)
+            else {
                 continue;
             };
-            if digest != expected {
-                continue;
-            }
             match client.upload_result(unit_id, &digest, &bytes) {
-                Ok(_) => uploaded += 1,
+                Ok(_) => {
+                    uploaded += 1;
+                    bytes_sent += bytes.len();
+                }
                 Err(err) => {
+                    let message = err.to_string();
+                    self.note_backfill_backoff(&message);
                     let mut inner = self.lock_inner();
-                    inner.push_log(&format!("{unit_id} result backfill failed: {err}"));
+                    inner.push_log(&format!("{unit_id} result backfill failed: {message}"));
                     break;
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(400));
         }
+        let next = start + batch_len;
+        self.backfill_cursor.store(next, Ordering::Relaxed);
+        let _ = crate::result_upload::save_backfill_cursor(&data_dir, next % local.len().max(1));
         Ok(())
+    }
+
+    fn note_backfill_backoff(&self, message: &str) {
+        if message.contains("HTTP 429")
+            || message.contains("HTTP 500")
+            || message.contains("HTTP 502")
+            || message.contains("HTTP 503")
+            || message.contains("HTTP 504")
+        {
+            let until = now_ms().saturating_add(15_000);
+            self.backfill_backoff_until_ms
+                .store(until as usize, Ordering::Relaxed);
+        }
     }
 
     pub fn refresh_quorum(&self) -> Result<()> {

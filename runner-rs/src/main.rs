@@ -133,7 +133,7 @@ async fn main() -> anyhow::Result<()> {
                     Ok(Err(err)) => eprintln!("result backfill error: {err}"),
                     Err(_) => eprintln!("result backfill panicked; continuing"),
                 }
-                std::thread::sleep(Duration::from_secs(20));
+                std::thread::sleep(Duration::from_secs(1));
             });
             std::thread::spawn(|| loop {
                 pale_blue_dot_rs::progress::pulse();
