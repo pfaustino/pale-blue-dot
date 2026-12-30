@@ -19,6 +19,7 @@ pub mod paths;
 pub mod progress;
 pub mod project;
 pub mod remote;
+pub mod result_upload;
 pub mod resident;
 pub mod update;
 pub mod zip;

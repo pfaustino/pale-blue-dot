@@ -21,11 +21,13 @@ python3 -m py_compile \
   "${ROOT}/coordinator/catalog.py" \
   "${ROOT}/coordinator/planner.py" \
   "${ROOT}/coordinator/admin.py" \
+  "${ROOT}/coordinator/results.py" \
   "${ROOT}/healthcheck.py" \
   "${ROOT}/tests/test_hash_job.py" \
   "${ROOT}/tests/test_gateway_rpc.py" \
   "${ROOT}/tests/test_coordinator.py" \
   "${ROOT}/tests/test_admin.py" \
+  "${ROOT}/tests/test_results.py" \
   "${ROOT}/tests/catalog_fixtures.py" \
   "${ROOT}/tests/mock_boinc_server.py"
 

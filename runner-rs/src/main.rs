@@ -123,6 +123,18 @@ async fn main() -> anyhow::Result<()> {
                 }
                 std::thread::sleep(Duration::from_secs(15));
             });
+            let backfill = coordinator.clone();
+            std::thread::spawn(move || loop {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    backfill.backfill_results()
+                }));
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => eprintln!("result backfill error: {err}"),
+                    Err(_) => eprintln!("result backfill panicked; continuing"),
+                }
+                std::thread::sleep(Duration::from_secs(20));
+            });
             std::thread::spawn(|| loop {
                 pale_blue_dot_rs::progress::pulse();
                 std::thread::sleep(Duration::from_millis(250));
