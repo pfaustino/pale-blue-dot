@@ -21,6 +21,9 @@ const DEFAULT_WAIT_SECS: u64 = 2 * 60 * 60;
 const STARTUP_DELAY_MS: u64 = 8_000;
 const CHECK_INTERVAL_MS: u64 = 60 * 60 * 1000;
 const UPDATER_LOG_MAX_BYTES: u64 = 256 * 1024;
+const DOWNLOAD_ATTEMPTS: u32 = 8;
+const DOWNLOAD_RETRY_MS: u64 = 2_000;
+pub const DEFAULT_RUNNER_PORT: u16 = 4180;
 pub const UPDATER_HELPER_STEM: &str = "pale-blue-dot-updater";
 
 /// Windows creation flags that detach the updater from the runner console and process group.
@@ -129,17 +132,17 @@ impl UpdatePhase {
 
     fn label(self) -> &'static str {
         match self {
-            Self::Idle => "Idle",
-            Self::Checking => "Checking for updates",
-            Self::UpToDate => "Up to date",
-            Self::Available => "Update available",
-            Self::Downloading => "Downloading",
-            Self::WaitingForUnit => "Waiting for active unit to finish",
-            Self::Installing => "Installing",
-            Self::Error => "Error",
-            Self::Disabled => "Auto-update off",
+            Self::Idle => "Ready",
+            Self::Checking => "Checking for a newer version",
+            Self::UpToDate => "This device is up to date",
+            Self::Available => "A newer version is ready",
+            Self::Downloading => "Downloading the update",
+            Self::WaitingForUnit => "Waiting for the current work to finish",
+            Self::Installing => "Installing the update",
+            Self::Error => "The update could not finish",
+            Self::Disabled => "Automatic updates are off",
             Self::Offline => "Offline",
-            Self::NotInstalled => "Not an installed desktop app",
+            Self::NotInstalled => "Updates work in the installed app",
         }
     }
 }
@@ -256,7 +259,7 @@ impl UpdateController {
             } else {
                 UpdatePhase::Idle
             };
-            inner.message = "Update cancelled. Computing resumed.".into();
+            inner.message = "Update cancelled. This device is working again.".into();
         }
         inner.status_json()
     }
@@ -269,10 +272,10 @@ impl UpdateController {
     fn run_background(&self) {
         thread::sleep(Duration::from_millis(startup_delay_ms()));
         loop {
-            if self.should_auto_apply() {
-                if let Err(err) = self.check_inner(true) {
+            if self.should_check() {
+                if let Err(err) = self.check_inner(false) {
                     self.record_failure(&err.to_string());
-                } else {
+                } else if self.should_auto_apply() {
                     let available = {
                         let inner = self.inner.lock().unwrap();
                         inner.phase == UpdatePhase::Available && !inner.apply_running
@@ -295,6 +298,14 @@ impl UpdateController {
         }
     }
 
+    fn should_check(&self) -> bool {
+        if !installed() || offline() {
+            return false;
+        }
+        let inner = self.inner.lock().unwrap();
+        !inner.apply_running
+    }
+
     fn should_auto_apply(&self) -> bool {
         if auto_update_env_blocked() || !installed() {
             return false;
@@ -310,22 +321,22 @@ impl UpdateController {
         if offline() {
             let mut inner = self.inner.lock().unwrap();
             inner.phase = UpdatePhase::Offline;
-            inner.message = "Offline mode skips update checks.".into();
+            inner.message = "This device is offline, so it cannot check for a newer version.".into();
             return Ok(());
         }
         if automatic && (auto_update_env_blocked() || !installed()) {
             let mut inner = self.inner.lock().unwrap();
             inner.phase = blocked_phase();
             inner.message =
-                apply_block_reason().unwrap_or_else(|| "Auto-update is disabled.".into());
+                apply_block_reason().unwrap_or_else(|| "Automatic updates are off.".into());
             return Ok(());
         }
         {
             let mut inner = self.inner.lock().unwrap();
             inner.phase = UpdatePhase::Checking;
-            inner.message = "Checking for updates.".into();
+            inner.message = "Checking for a newer version.".into();
         }
-        let manifest = fetch_manifest(&manifest_url())?;
+        let manifest = fetch_manifest_with_retry(&manifest_url())?;
         let mut inner = self.inner.lock().unwrap();
         inner.state.last_check_at = Some(chrono::Utc::now().to_rfc3339());
         inner.remote = Some(manifest.clone());
@@ -335,16 +346,12 @@ impl UpdateController {
             &manifest,
         ) {
             inner.phase = UpdatePhase::Available;
-            inner.message = format!(
-                "Update available: {} ({})",
-                manifest.version,
-                short_commit(&manifest.commit)
-            );
+            inner.message = "A newer version is ready. Click Update to install it.".into();
         } else {
             inner.state.applied_sha256 = Some(manifest.sha256.clone());
             inner.state.applied_commit = Some(manifest.commit.clone());
             inner.phase = UpdatePhase::UpToDate;
-            inner.message = "Up to date.".into();
+            inner.message = "This device is up to date.".into();
             inner.state.consecutive_failures = 0;
             inner.state.backoff_until_ms = 0;
             inner.state.last_error = None;
@@ -365,35 +372,37 @@ impl UpdateController {
         {
             self.check_inner(false)?;
         }
-        let manifest = {
+        {
             let inner = self.inner.lock().unwrap();
             if inner.phase == UpdatePhase::UpToDate {
                 return Ok(());
             }
-            inner
-                .remote
-                .clone()
-                .ok_or_else(|| anyhow!("no update manifest is available"))?
-        };
+            if inner.remote.is_none() {
+                return Err(anyhow!("no update manifest is available"));
+            }
+        }
         if self.cancelled() {
             return Ok(());
         }
         {
             let mut inner = self.inner.lock().unwrap();
             inner.phase = UpdatePhase::Downloading;
-            inner.message = "Downloading PaleBlueDot-Setup.exe.".into();
+            inner.message = "Downloading the update.".into();
         }
         let data_dir = self.inner.lock().unwrap().data_dir.clone();
-        let installer_path = download_and_verify(&manifest, &data_dir)?;
+        let downloaded = download_verified_update(&data_dir, || self.cancelled());
         if self.cancelled() {
-            let _ = fs::remove_file(&installer_path);
+            if let Ok((_, installer_path)) = downloaded {
+                let _ = fs::remove_file(installer_path);
+            }
             return Ok(());
         }
+        let (manifest, installer_path) = downloaded?;
         self.coordinator_hold(true);
         {
             let mut inner = self.inner.lock().unwrap();
             inner.phase = UpdatePhase::WaitingForUnit;
-            inner.message = "Waiting for the active unit to finish and submit.".into();
+            inner.message = "Waiting for the current work to finish.".into();
         }
         if let Err(err) = wait_for_idle(
             || self.inner.lock().unwrap().coordinator.has_active_unit(),
@@ -413,7 +422,7 @@ impl UpdateController {
         {
             let mut inner = self.inner.lock().unwrap();
             inner.phase = UpdatePhase::Installing;
-            inner.message = "Installing the update. Pale Blue Dot will restart.".into();
+            inner.message = "Installing the update. Pale Blue Dot will reopen when this finishes.".into();
         }
         if dry_run() {
             let mut inner = self.inner.lock().unwrap();
@@ -609,9 +618,9 @@ pub fn auto_update_allowed() -> bool {
 
 pub fn apply_block_reason() -> Option<String> {
     if !installed() {
-        Some("Updates apply only to the installed desktop app.".into())
+        Some("Updates work in the installed Pale Blue Dot app.".into())
     } else if offline() {
-        Some("Offline mode skips client updates.".into())
+        Some("This device is offline, so it cannot install an update.".into())
     } else {
         None
     }
@@ -693,6 +702,10 @@ pub fn fetch_manifest(url: &str) -> Result<UpdateManifest> {
     parse_manifest(&bytes)
 }
 
+pub fn fetch_manifest_with_retry(url: &str) -> Result<UpdateManifest> {
+    retry_update_step(|| fetch_manifest(url), || false)
+}
+
 pub fn download_and_verify(manifest: &UpdateManifest, data_dir: &Path) -> Result<PathBuf> {
     if !is_allowed_update_url(&manifest.url) {
         return Err(anyhow!(
@@ -720,6 +733,83 @@ pub fn download_and_verify(manifest: &UpdateManifest, data_dir: &Path) -> Result
     fs::write(&path, &bytes)?;
     verify_sha256(&fs::read(&path)?, &manifest.sha256)?;
     Ok(path)
+}
+
+pub fn download_verified_update<C>(data_dir: &Path, mut cancelled: C) -> Result<(UpdateManifest, PathBuf)>
+where
+    C: FnMut() -> bool,
+{
+    retry_update_step(
+        || {
+            let manifest = fetch_manifest(&manifest_url())?;
+            let path = download_and_verify(&manifest, data_dir)?;
+            Ok((manifest, path))
+        },
+        &mut cancelled,
+    )
+}
+
+pub fn is_retryable_update_error(error: &str) -> bool {
+    let text = error.to_ascii_lowercase();
+    text.contains("http 404")
+        || text.contains("http 408")
+        || text.contains("http 409")
+        || text.contains("http 425")
+        || text.contains("http 429")
+        || text.contains("http 500")
+        || text.contains("http 502")
+        || text.contains("http 503")
+        || text.contains("http 504")
+        || text.contains("sha-256 mismatch")
+        || text.contains("size mismatch")
+        || text.contains("timed out")
+        || text.contains("timeout")
+        || text.contains("connection")
+        || text.contains("error sending request")
+}
+
+fn retry_update_step<T, F, C>(mut op: F, mut cancelled: C) -> Result<T>
+where
+    F: FnMut() -> Result<T>,
+    C: FnMut() -> bool,
+{
+    let attempts = download_attempts();
+    let mut last_error = None;
+    for attempt in 1..=attempts {
+        if cancelled() {
+            return Err(anyhow!("update cancelled"));
+        }
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) => {
+                let message = err.to_string();
+                let retry = attempt < attempts && is_retryable_update_error(&message);
+                last_error = Some(err);
+                if !retry {
+                    break;
+                }
+                thread::sleep(download_retry_delay(attempt));
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow!("update download failed")))
+}
+
+fn download_attempts() -> u32 {
+    std::env::var("PBD_UPDATE_DOWNLOAD_ATTEMPTS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(DOWNLOAD_ATTEMPTS)
+}
+
+fn download_retry_delay(attempt: u32) -> Duration {
+    let base = std::env::var("PBD_UPDATE_DOWNLOAD_RETRY_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DOWNLOAD_RETRY_MS);
+    let shift = attempt.saturating_sub(1).min(3);
+    Duration::from_millis(base.saturating_mul(1u64 << shift).min(base.saturating_mul(8)))
 }
 
 fn http_get(url: &str) -> Result<(Vec<u8>, String)> {
@@ -826,10 +916,6 @@ fn commits_match(local: &str, remote: &str) -> bool {
 fn local_commit_known(commit: &str) -> bool {
     let commit = commit.trim();
     !commit.is_empty() && commit != "unknown"
-}
-
-fn short_commit(commit: &str) -> String {
-    commit.chars().take(12).collect()
 }
 
 fn now_ms() -> u64 {
@@ -1205,6 +1291,10 @@ fn run_installer(installer: &Path, inno_log: &Path) -> Result<std::process::Exit
     Ok(cmd.status()?)
 }
 
+pub fn desktop_already_running() -> bool {
+    find_desktop_pid().is_some()
+}
+
 fn relaunch_app(relaunch: &Path, data_dir: &Path) -> Result<()> {
     append_updater_log(
         data_dir,
@@ -1214,6 +1304,13 @@ fn relaunch_app(relaunch: &Path, data_dir: &Path) -> Result<()> {
         append_updater_log(
             data_dir,
             &format!("relaunch skipped; {} is not present", relaunch.display()),
+        );
+        return Ok(());
+    }
+    if desktop_already_running() {
+        append_updater_log(
+            data_dir,
+            "relaunch skipped; PaleBlueDot.exe is already running",
         );
         return Ok(());
     }
@@ -1310,7 +1407,7 @@ fn pid_is_desktop(pid: u32) -> bool {
 fn desktop_process_running(install_dir: &Path) -> bool {
     processes_in_install_dir(install_dir)
         .into_iter()
-        .any(|(_, name, exe)| name.contains("palebluedot") || exe.contains("palebluedot.exe"))
+        .any(|(_, name, exe, _)| name.contains("palebluedot") || exe.contains("palebluedot.exe"))
 }
 
 fn wait_until_install_dir_unlocked(install_dir: &Path, timeout: Duration) {
@@ -1323,12 +1420,14 @@ fn wait_until_install_dir_unlocked(install_dir: &Path, timeout: Duration) {
     }
 }
 
-fn processes_in_install_dir(install_dir: &Path) -> Vec<(u32, String, String)> {
+fn processes_in_install_dir(install_dir: &Path) -> Vec<(u32, String, String, String)> {
     use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
     let mut sys = System::new();
     sys.refresh_processes_specifics(
         ProcessesToUpdate::All,
-        ProcessRefreshKind::new().with_exe(UpdateKind::Always),
+        ProcessRefreshKind::new()
+            .with_exe(UpdateKind::Always)
+            .with_cmd(UpdateKind::Always),
     );
     let install = normalize_path(install_dir);
     sys.processes()
@@ -1338,7 +1437,13 @@ fn processes_in_install_dir(install_dir: &Path) -> Vec<(u32, String, String)> {
             let path = normalize_path(exe);
             if path.starts_with(&install) {
                 let name = process.name().to_string_lossy().to_ascii_lowercase();
-                Some((pid.as_u32(), name, path))
+                let cmd = process
+                    .cmd()
+                    .iter()
+                    .map(|part| part.to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                Some((pid.as_u32(), name, path, cmd))
             } else {
                 None
             }
@@ -1346,22 +1451,54 @@ fn processes_in_install_dir(install_dir: &Path) -> Vec<(u32, String, String)> {
         .collect()
 }
 
+pub fn is_non_default_runner_cmd(cmd: &str) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    if let Some(port) = runner_port_from_cmd(&lower) {
+        return port != DEFAULT_RUNNER_PORT;
+    }
+    false
+}
+
+fn runner_port_from_cmd(cmd: &str) -> Option<u16> {
+    let markers = ["--port ", "--port=", "-p "];
+    for marker in markers {
+        if let Some(index) = cmd.find(marker) {
+            let rest = cmd[index + marker.len()..].trim_start();
+            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if let Ok(port) = digits.parse::<u16>() {
+                return Some(port);
+            }
+        }
+    }
+    None
+}
+
 fn install_dir_busy(install_dir: &Path) -> bool {
     processes_in_install_dir(install_dir)
         .into_iter()
-        .any(|(pid, name, exe)| {
+        .any(|(pid, name, exe, cmd)| {
             pid != std::process::id()
                 && !is_updater_process_name(&name)
                 && !is_updater_process_name(&exe)
+                && !is_non_default_runner_cmd(&cmd)
         })
 }
 
 fn stop_install_dir_processes(install_dir: &Path, data_dir: &Path) {
-    for (pid, name, exe) in processes_in_install_dir(install_dir) {
+    for (pid, name, exe, cmd) in processes_in_install_dir(install_dir) {
         if pid == std::process::id()
             || is_updater_process_name(&name)
             || is_updater_process_name(&exe)
         {
+            continue;
+        }
+        if is_non_default_runner_cmd(&cmd) {
+            append_updater_log(
+                data_dir,
+                &format!(
+                    "leaving non-default runner pid={pid} name={name} for its own scheduler"
+                ),
+            );
             continue;
         }
         append_updater_log(
@@ -1376,7 +1513,7 @@ fn stop_install_dir_processes(install_dir: &Path, data_dir: &Path) {
             })
             .status();
     }
-    let lock_path = resolve_data_dir().join("runner.lock");
+    let lock_path = data_dir.join("runner.lock");
     if lock_path.is_file() {
         if let Ok(text) = fs::read_to_string(&lock_path) {
             if let Ok(value) = serde_json::from_str::<Value>(&text) {

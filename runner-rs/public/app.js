@@ -119,14 +119,17 @@ document.getElementById("laneForm").addEventListener("submit", async (ev) => {
   await refresh();
 });
 
+async function startUpdate() {
+  await post("/api/update/apply");
+  await refresh();
+}
+
 document.getElementById("checkUpdateBtn").addEventListener("click", async () => {
   await post("/api/update/check");
   await refresh();
 });
-document.getElementById("applyUpdateBtn").addEventListener("click", async () => {
-  await post("/api/update/apply");
-  await refresh();
-});
+document.getElementById("applyUpdateBtn").addEventListener("click", startUpdate);
+document.getElementById("bannerUpdateBtn").addEventListener("click", startUpdate);
 document.getElementById("cancelUpdateBtn").addEventListener("click", async () => {
   await post("/api/update/cancel");
   await refresh();
@@ -139,19 +142,26 @@ document.getElementById("autoUpdateToggle").addEventListener("change", async (ev
 function renderUpdate(status) {
   const update = status.update || {};
   kv(document.getElementById("updateStatus"), [
-    ["Current version", (update.currentVersion || "—") + (update.currentCommit ? " · " + String(update.currentCommit).slice(0, 12) : "")],
-    ["Status", update.label || update.phase || "Idle"],
+    ["This device", update.currentVersion || "—"],
+    ["Status", update.label || update.phase || "Ready"],
     ["Detail", update.message || "—"],
-    ["Available", update.availableVersion ? update.availableVersion + (update.availableCommit ? " · " + String(update.availableCommit).slice(0, 12) : "") : "—"],
-    ["Error", update.error || "—"],
+    ["Newer version", update.phase === "available" || update.availableVersion ? "Ready to install" : "—"],
+    ["Problem", update.error || "—"],
   ]);
   const toggle = document.getElementById("autoUpdateToggle");
   if (document.activeElement !== toggle) toggle.checked = update.autoUpdateConfigured !== false && update.autoUpdate !== false;
   const busy = ["checking", "downloading", "waitingForUnit", "installing"].includes(update.phase);
+  const canUpdate = update.installed !== false && update.offline !== true && update.phase !== "upToDate";
   document.getElementById("checkUpdateBtn").disabled = busy;
-  document.getElementById("applyUpdateBtn").disabled = busy || update.phase === "upToDate" || update.installed === false || update.offline === true;
+  document.getElementById("applyUpdateBtn").disabled = busy || !canUpdate;
+  document.getElementById("bannerUpdateBtn").disabled = busy || !canUpdate;
   document.getElementById("cancelUpdateBtn").classList.toggle("hidden", !["downloading", "waitingForUnit"].includes(update.phase));
-  document.getElementById("updateHint").textContent = update.message || "Installed desktop builds check GitHub for a newer PaleBlueDot-Setup.exe, verify its SHA-256, and wait for the active unit to finish before installing.";
+  document.getElementById("updateHint").textContent = update.message || "When a newer version is ready, click Update. Pale Blue Dot will finish the current work, install the update, and reopen.";
+  const banner = document.getElementById("updateBanner");
+  const showBanner = ["available", "downloading", "waitingForUnit", "installing"].includes(update.phase);
+  banner.classList.toggle("hidden", !showBanner);
+  document.getElementById("bannerUpdateBtn").classList.toggle("hidden", update.phase !== "available");
+  document.getElementById("updateBannerText").textContent = update.message || "Click Update to install it. Pale Blue Dot will finish the current work, then reopen.";
 }
 
 function causeColor(status, causeId) {
@@ -766,6 +776,15 @@ async function boot() {
       window.PBDWebGPU.setPaused(status.paused);
       await window.PBDWebGPU.pump(() => Promise.resolve(status));
     }, 300);
+  }
+  await refresh();
+  try {
+    const status = await fetch("/api/status").then((res) => res.json());
+    if (status.update && status.update.installed && !status.update.offline && (status.update.phase === "idle" || status.update.phase === "disabled")) {
+      await post("/api/update/check");
+    }
+  } catch (err) {
+    console.warn("Update check failed", err);
   }
   await refresh();
   await refreshProgress();

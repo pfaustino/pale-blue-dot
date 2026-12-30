@@ -40,7 +40,7 @@ Name: "{autodesktop}\Pale Blue Dot"; Filename: "{app}\PaleBlueDot.exe"; WorkingD
 Name: "{userstartup}\Pale Blue Dot"; Filename: "{app}\PaleBlueDot.exe"; WorkingDir: "{app}"; Tasks: startup
 
 [Run]
-Filename: "{app}\PaleBlueDot.exe"; Description: "Launch Pale Blue Dot"; Flags: postinstall nowait skipifsilent
+Filename: "{app}\PaleBlueDot.exe"; Description: "Launch Pale Blue Dot"; Flags: postinstall nowait
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\Stop-PaleBlueDot.ps1"""; Flags: runhidden; RunOnceId: "StopPaleBlueDot"

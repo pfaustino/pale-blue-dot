@@ -4,11 +4,12 @@ use pale_blue_dot_rs::canonical::sha256_hex;
 use pale_blue_dot_rs::coordinator::Coordinator;
 use pale_blue_dot_rs::update::{
     append_updater_log, apply_block_reason, apply_update, auto_update_allowed, backoff_delay,
-    download_and_verify, fetch_manifest, is_allowed_update_url, parse_manifest,
-    spawn_detached_command, spawn_detached_updater, update_available, updater_log_path,
-    verify_sha256, wait_for_idle, windows_updater_creation_flags, LocalIdentity, UpdateController,
-    UpdateManifest, WINDOWS_CREATE_BREAKAWAY_FROM_JOB, WINDOWS_CREATE_NEW_PROCESS_GROUP,
-    WINDOWS_CREATE_NO_WINDOW, WINDOWS_DETACHED_PROCESS,
+    download_and_verify, download_verified_update, fetch_manifest, is_allowed_update_url,
+    is_non_default_runner_cmd, is_retryable_update_error, parse_manifest, spawn_detached_command,
+    spawn_detached_updater, update_available, updater_log_path, verify_sha256, wait_for_idle,
+    windows_updater_creation_flags, LocalIdentity, UpdateController, UpdateManifest,
+    WINDOWS_CREATE_BREAKAWAY_FROM_JOB, WINDOWS_CREATE_NEW_PROCESS_GROUP, WINDOWS_CREATE_NO_WINDOW,
+    WINDOWS_DETACHED_PROCESS,
 };
 use serde_json::json;
 use std::fs;
@@ -332,12 +333,12 @@ fn offline_and_non_installed_guards_block_auto_update() {
     assert!(!auto_update_allowed());
     assert!(apply_block_reason()
         .unwrap()
-        .contains("installed desktop app"));
+        .contains("installed Pale Blue Dot app"));
 
     std::env::set_var("PBD_INSTALLED", "1");
     std::env::set_var("PBD_OFFLINE", "1");
     assert!(!auto_update_allowed());
-    assert!(apply_block_reason().unwrap().contains("Offline"));
+    assert!(apply_block_reason().unwrap().to_ascii_lowercase().contains("offline"));
 
     std::env::set_var("PBD_OFFLINE", "0");
     std::env::set_var("PBD_NO_AUTO_UPDATE", "1");
@@ -382,6 +383,7 @@ fn apply_waits_for_active_unit_before_dry_run_install() {
     std::env::set_var("PBD_INSTALLED", "1");
     std::env::remove_var("PBD_OFFLINE");
     std::env::set_var("PBD_UPDATE_DRY_RUN", "1");
+    std::env::set_var("PBD_UPDATE_DOWNLOAD_ATTEMPTS", "1");
     std::env::set_var(
         "PBD_UPDATE_MANIFEST_URL",
         format!("{base}/client-update.json"),
@@ -426,6 +428,7 @@ fn apply_waits_for_active_unit_before_dry_run_install() {
     std::env::set_var("PBD_OFFLINE", "1");
     std::env::remove_var("PBD_INSTALLED");
     std::env::remove_var("PBD_UPDATE_DRY_RUN");
+    std::env::remove_var("PBD_UPDATE_DOWNLOAD_ATTEMPTS");
     std::env::remove_var("PBD_UPDATE_MANIFEST_URL");
     std::env::remove_var("PBD_CLIENT_COMMIT");
     std::env::remove_var("PBD_UPDATE_WAIT_SECS");
@@ -450,6 +453,7 @@ fn checksum_mismatch_records_error_and_releases_update_hold() {
     std::env::set_var("PBD_INSTALLED", "1");
     std::env::remove_var("PBD_OFFLINE");
     std::env::set_var("PBD_UPDATE_DRY_RUN", "1");
+    std::env::set_var("PBD_UPDATE_DOWNLOAD_ATTEMPTS", "1");
     std::env::set_var(
         "PBD_UPDATE_MANIFEST_URL",
         format!("{base}/client-update.json"),
@@ -479,6 +483,7 @@ fn checksum_mismatch_records_error_and_releases_update_hold() {
     std::env::set_var("PBD_OFFLINE", "1");
     std::env::remove_var("PBD_INSTALLED");
     std::env::remove_var("PBD_UPDATE_DRY_RUN");
+    std::env::remove_var("PBD_UPDATE_DOWNLOAD_ATTEMPTS");
     std::env::remove_var("PBD_UPDATE_MANIFEST_URL");
     std::env::remove_var("PBD_CLIENT_COMMIT");
 }
@@ -716,4 +721,196 @@ fn unix_pgid(pid: u32) -> u32 {
     let pgid = unsafe { getpgid(pid as i32) };
     assert!(pgid > 0, "getpgid failed for {pid}");
     pgid as u32
+}
+
+fn spawn_scripted_update_server(
+    installer: Vec<u8>,
+    commit: &str,
+    installer_failures: usize,
+    failure_status: u16,
+    mismatch_bytes: Option<Vec<u8>>,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+    let manifest = manifest_json(&format!("{base}/PaleBlueDot-Setup.exe"), &installer, commit);
+    let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(installer_failures));
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let req = String::from_utf8_lossy(&buf);
+            if req.contains("client-update.json") {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    manifest.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&manifest);
+                continue;
+            }
+            let left = remaining.load(Ordering::SeqCst);
+            if left > 0 {
+                remaining.store(left - 1, Ordering::SeqCst);
+                if let Some(bytes) = mismatch_bytes.as_ref() {
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(bytes);
+                } else {
+                    let body = b"missing";
+                    let header = format!(
+                        "HTTP/1.1 {failure_status} Not Found\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes());
+                    let _ = stream.write_all(body);
+                }
+                continue;
+            }
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                installer.len()
+            );
+            let _ = stream.write_all(header.as_bytes());
+            let _ = stream.write_all(&installer);
+        }
+    });
+    base
+}
+
+#[test]
+fn retryable_update_errors_include_missing_assets_and_hash_mismatch() {
+    assert!(is_retryable_update_error("HTTP 404 Not Found for http://127.0.0.1/PaleBlueDot-Setup.exe"));
+    assert!(is_retryable_update_error("SHA-256 mismatch: expected aa, got bb"));
+    assert!(is_retryable_update_error("installer size mismatch: expected 4, got 3"));
+    assert!(!is_retryable_update_error("update manifest url is not an allowed HTTPS GitHub release URL"));
+}
+
+#[test]
+fn download_retries_a_temporary_404_then_verifies_the_installer() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let installer = b"installer-after-publish".to_vec();
+    let base = spawn_scripted_update_server(installer.clone(), "retry-commit", 2, 404, None);
+    let dir = common::temp_data();
+    std::env::set_var("PBD_UPDATE_MANIFEST_URL", format!("{base}/client-update.json"));
+    std::env::set_var("PBD_UPDATE_DOWNLOAD_ATTEMPTS", "5");
+    std::env::set_var("PBD_UPDATE_DOWNLOAD_RETRY_MS", "10");
+    let (_manifest, path) = download_verified_update(dir.path(), || false).unwrap();
+    assert_eq!(fs::read(path).unwrap(), installer);
+    std::env::remove_var("PBD_UPDATE_MANIFEST_URL");
+    std::env::remove_var("PBD_UPDATE_DOWNLOAD_ATTEMPTS");
+    std::env::remove_var("PBD_UPDATE_DOWNLOAD_RETRY_MS");
+}
+
+#[test]
+fn download_retries_a_temporary_hash_mismatch_and_never_keeps_a_bad_file() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let installer = b"good-installer-bytes".to_vec();
+    let base = spawn_scripted_update_server(
+        installer.clone(),
+        "retry-commit",
+        1,
+        200,
+        Some(b"stale-or-partial-setup".to_vec()),
+    );
+    let dir = common::temp_data();
+    std::env::set_var("PBD_UPDATE_MANIFEST_URL", format!("{base}/client-update.json"));
+    std::env::set_var("PBD_UPDATE_DOWNLOAD_ATTEMPTS", "4");
+    std::env::set_var("PBD_UPDATE_DOWNLOAD_RETRY_MS", "10");
+    let (_manifest, path) = download_verified_update(dir.path(), || false).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), installer);
+    std::env::remove_var("PBD_UPDATE_MANIFEST_URL");
+    std::env::remove_var("PBD_UPDATE_DOWNLOAD_ATTEMPTS");
+    std::env::remove_var("PBD_UPDATE_DOWNLOAD_RETRY_MS");
+}
+
+#[test]
+fn download_gives_up_without_installing_when_the_hash_never_matches() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    let installer = b"expected-installer".to_vec();
+    let base = spawn_scripted_update_server(
+        installer,
+        "bad-commit",
+        8,
+        200,
+        Some(b"never-matching-bytes".to_vec()),
+    );
+    let dir = common::temp_data();
+    std::env::set_var("PBD_UPDATE_MANIFEST_URL", format!("{base}/client-update.json"));
+    std::env::set_var("PBD_UPDATE_DOWNLOAD_ATTEMPTS", "3");
+    std::env::set_var("PBD_UPDATE_DOWNLOAD_RETRY_MS", "10");
+    let err = download_verified_update(dir.path(), || false).unwrap_err();
+    assert!(
+        err.to_string().contains("SHA-256 mismatch") || err.to_string().contains("size mismatch"),
+        "{err}"
+    );
+    assert!(!dir.path().join("updates").join("PaleBlueDot-Setup.exe").exists());
+    std::env::remove_var("PBD_UPDATE_MANIFEST_URL");
+    std::env::remove_var("PBD_UPDATE_DOWNLOAD_ATTEMPTS");
+    std::env::remove_var("PBD_UPDATE_DOWNLOAD_RETRY_MS");
+}
+
+#[test]
+fn non_default_runner_ports_are_left_for_their_own_scheduler() {
+    assert!(!is_non_default_runner_cmd(
+        "pale-blue-dot-rs.exe run --port 4180 --host 127.0.0.1"
+    ));
+    assert!(is_non_default_runner_cmd(
+        "pale-blue-dot-rs.exe run --port 4181 --host 127.0.0.1"
+    ));
+    assert!(is_non_default_runner_cmd(
+        "pale-blue-dot-rs.exe run --port=4181"
+    ));
+}
+
+#[test]
+fn silent_installer_relaunches_the_desktop_app_and_publish_is_atomic() {
+    let iss = fs::read_to_string(
+        common::repo_root()
+            .join("runner")
+            .join("installer")
+            .join("windows")
+            .join("pale-blue-dot.iss"),
+    )
+    .unwrap();
+    assert!(iss.contains("Filename: \"{app}\\PaleBlueDot.exe\""));
+    assert!(!iss.contains("skipifsilent"));
+    let host = fs::read_to_string(
+        common::repo_root()
+            .join("runner")
+            .join("installer")
+            .join("windows")
+            .join("desktop-host")
+            .join("Program.cs"),
+    )
+    .unwrap();
+    assert!(host.contains("PaleBlueDotDesktopHost"));
+    let workflow = fs::read_to_string(
+        common::repo_root()
+            .join(".github")
+            .join("workflows")
+            .join("build-windows-installer.yml"),
+    )
+    .unwrap();
+    let commit_upload = workflow
+        .find("gh release upload pilot-latest \"$COMMIT_EXE\" --clobber")
+        .unwrap();
+    let manifest_upload = workflow
+        .rfind("gh release upload pilot-latest \"$UPDATE\" --clobber")
+        .unwrap();
+    assert!(commit_upload < manifest_upload);
+    assert!(workflow.contains("PaleBlueDot-Setup-${GITHUB_SHA}.exe"));
+    let update_src = fs::read_to_string(
+        common::repo_root()
+            .join("runner-rs")
+            .join("src")
+            .join("update.rs"),
+    )
+    .unwrap();
+    assert!(update_src.contains("relaunch skipped; PaleBlueDot.exe is already running"));
+    assert!(update_src.contains("leaving non-default runner"));
 }

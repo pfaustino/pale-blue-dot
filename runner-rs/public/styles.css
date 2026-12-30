@@ -50,6 +50,20 @@ body {
   color: #ffe7b0;
   font-size: 13px;
 }
+.update-banner {
+  display: flex;
+  justify-content: space-between;
+  gap: 16px;
+  align-items: center;
+  margin: 0 0 18px;
+  padding: 14px 16px;
+  border: 1px solid #4f9cc7;
+  border-radius: 12px;
+  background: #102433;
+}
+.update-banner strong { display: block; font-size: 15px; }
+.update-banner span { color: var(--muted); font-size: 13px; }
+.update-banner.hidden { display: none; }
 
 .top {
   display: flex;

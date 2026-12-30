@@ -71,7 +71,14 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(html.contains("Recent compute times"));
     assert!(html.contains("id=\"sliceLegend\""));
     assert!(html.contains("id=\"updateCard\""));
-    assert!(html.contains("Check for updates"));
+    assert!(html.contains("id=\"updateBanner\""));
+    assert!(html.contains("id=\"bannerUpdateBtn\""));
+    assert!(html.contains("Check for a newer version"));
+    assert!(html.contains(">Update</button>"));
+    assert!(html.contains("A newer version is ready"));
+    let update_card = html.split("id=\"updateCard\"").nth(1).unwrap_or("");
+    assert!(!update_card.contains("SHA-256"));
+    assert!(!update_card.contains("PaleBlueDot-Setup.exe"));
 
     let css = client
         .get(format!("{base}/styles.css"))
