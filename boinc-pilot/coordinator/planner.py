@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,7 @@ from coordinator.catalog import (
 from coordinator.workloads import tier_slices, units_for_tier
 
 DEFAULT_CHUNK_SIZE = 256
+DEFAULT_COUNT_WORKERS = 6
 
 
 class CatalogPlanner:
@@ -231,41 +233,66 @@ class CatalogPlanner:
         with self._lock:
             return generation == self._generation and not stop.is_set()
 
-    def _count_remaining_tiers(self, generation: int, stop: threading.Event) -> None:
-        errors: list[str] = []
+    def _pending_count_tiers(self) -> list[tuple[str, int]]:
+        pending: list[tuple[str, int]] = []
         cause_ids = self._cause_ids()
         if "epilepsy" in cause_ids:
             cause_ids = ["epilepsy"] + [cause_id for cause_id in cause_ids if cause_id != "epilepsy"]
         for cause_id in cause_ids:
             for tier in range(2, self._max_tier(cause_id) + 1):
-                if not self._generation_active(generation, stop):
-                    return
-                if self.tier_counts.get(cause_id, {}).get(tier) is not None:
-                    continue
-                try:
-                    spec = self._tier_spec(cause_id, tier)
-                    if spec.get("records"):
-                        count = count_remote_catalog(spec.get("records"), tier)
-                    else:
-                        count = len(tier_slices(self.project, cause_id, tier, self.offline))
+                if self.tier_counts.get(cause_id, {}).get(tier) is None:
+                    pending.append((cause_id, tier))
+        return pending
+
+    def _count_one_tier(self, cause_id: str, tier: int) -> int:
+        spec = self._tier_spec(cause_id, tier)
+        if spec.get("records"):
+            return count_remote_catalog(spec.get("records"), tier)
+        return len(tier_slices(self.project, cause_id, tier, self.offline))
+
+    def _count_remaining_tiers(self, generation: int, stop: threading.Event) -> None:
+        errors: list[str] = []
+        pending = self._pending_count_tiers()
+        if pending:
+            workers = min(
+                DEFAULT_COUNT_WORKERS,
+                max(1, int(os.environ.get("PBD_CATALOG_COUNT_WORKERS") or DEFAULT_COUNT_WORKERS)),
+                len(pending),
+            )
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = {
+                    pool.submit(self._count_one_tier, cause_id, tier): (cause_id, tier)
+                    for cause_id, tier in pending
+                }
+                for future in as_completed(futures):
+                    cause_id, tier = futures[future]
+                    if not self._generation_active(generation, stop):
+                        return
+                    try:
+                        count = future.result()
+                    except Exception as exc:  # noqa: BLE001 - keep serving materialized units
+                        if not self._generation_active(generation, stop):
+                            return
+                        errors.append(f"{cause_id} tier {tier}: {exc}")
+                        continue
                     if not self._generation_active(generation, stop):
                         return
                     with self._lock:
                         if generation != self._generation or stop.is_set():
                             return
                         self.tier_counts[cause_id][tier] = count
-                except Exception as exc:  # noqa: BLE001 - keep serving materialized units
-                    if not self._generation_active(generation, stop):
-                        return
-                    errors.append(f"{cause_id} tier {tier}: {exc}")
+                        self.error = "; ".join(errors) if errors else None
+                        self.expanding = True
+                        self.ready = False
+                        self._publish_flags()
         with self._lock:
             if generation != self._generation or stop.is_set():
                 return
             self.error = "; ".join(errors) if errors else None
-            self.expanding = bool(errors)
+            self.expanding = bool(errors) or not self._counts_complete()
             self.ready = not errors and self._counts_complete()
             self._publish_flags()
-        if errors:
+        if errors or not self._counts_complete():
             stop.wait(15)
             if self._generation_active(generation, stop):
                 self._count_remaining_tiers(generation, stop)

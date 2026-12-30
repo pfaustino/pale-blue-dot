@@ -1,0 +1,47 @@
+{
+  "physionet": {
+    "https://physionet.org/files/chbmit/1.0.0/RECORDS": "physionet/chbmit-RECORDS",
+    "https://physionet.org/files/gaitndd/1.0.0/RECORDS": "physionet/gaitndd-RECORDS",
+    "https://physionet.org/files/siena-scalp-eeg/1.0.0/RECORDS": "physionet/siena-RECORDS"
+  },
+  "ndbc": {
+    "https://www.ndbc.noaa.gov/data/historical/stdmet/": "ndbc/stdmet-index.html"
+  },
+  "nemar": {
+    "https://data.nemar.org/nm000454/v1.0.2/manifest.json": "nemar/nm000454.json",
+    "https://data.nemar.org/nm001121/v1.0.1/manifest.json": "nemar/nm001121.json",
+    "https://data.nemar.org/nm000402/v1.0.0/manifest.json": "nemar/nm000402.json",
+    "https://data.nemar.org/nm000373/v1.0.0/manifest.json": "nemar/nm000373.json"
+  },
+  "openneuro_prefix": {
+    "ds005873/": "openneuro/ds005873.xml",
+    "ds007095/": "openneuro/ds007095.xml",
+    "ds004100/": "openneuro/ds004100.xml",
+    "ds004752/": "openneuro/ds004752.xml",
+    "ds003876/": "openneuro/ds003876.xml",
+    "ds005398/": "openneuro/ds005398.xml",
+    "ds003555/": "openneuro/ds003555.xml",
+    "ds004944/": "openneuro/ds004944.xml",
+    "ds004504/": "openneuro/ds004504.xml"
+  },
+  "chembl_target_ic50": {
+    "CHEMBL203": "chembl/CHEMBL203-IC50.json",
+    "CHEMBL1824": "chembl/CHEMBL1824-IC50.json",
+    "CHEMBL5145": "chembl/CHEMBL5145-IC50.json",
+    "CHEMBL4247": "chembl/CHEMBL4247-IC50.json",
+    "CHEMBL1862": "chembl/CHEMBL1862-IC50.json",
+    "CHEMBL1075104": "chembl/CHEMBL1075104-IC50.json"
+  },
+  "chembl_assay": {
+    "CHEMBL4296187": "chembl/CHEMBL4296187.json",
+    "CHEMBL4296802": "chembl/CHEMBL4296802.json",
+    "CHEMBL4296184": "chembl/CHEMBL4296184.json",
+    "CHEMBL4296185": "chembl/CHEMBL4296185.json",
+    "CHEMBL4296186": "chembl/CHEMBL4296186.json",
+    "CHEMBL4296189": "chembl/CHEMBL4296189.json",
+    "CHEMBL4296190": "chembl/CHEMBL4296190.json",
+    "CHEMBL4296192": "chembl/CHEMBL4296192.json",
+    "CHEMBL4296193": "chembl/CHEMBL4296193.json",
+    "CHEMBL4296783": "chembl/CHEMBL4296783.json"
+  }
+}

@@ -1,0 +1,23 @@
+name: live-catalog
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+jobs:
+  live-catalog:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Live catalog network check
+        env:
+          PBD_LIVE_CATALOG: "1"
+        run: python3 -m unittest tests.test_coordinator.LiveCatalogTests -v
+        working-directory: boinc-pilot

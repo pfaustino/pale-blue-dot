@@ -1,0 +1,10 @@
+<?xml version="1.0"?>
+<ListBucketResult>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>ds007095/sub-01_ieeg.edf</Key></Contents>
+  <Contents><Key>ds007095/sub-02_ieeg.edf</Key></Contents>
+  <Contents><Key>ds007095/sub-03_ieeg.edf</Key></Contents>
+  <Contents><Key>ds007095/sub-04_ieeg.edf</Key></Contents>
+  <Contents><Key>ds007095/sub-05_ieeg.edf</Key></Contents>
+  <Contents><Key>ds007095/sub-06_ieeg.edf</Key></Contents>
+</ListBucketResult>

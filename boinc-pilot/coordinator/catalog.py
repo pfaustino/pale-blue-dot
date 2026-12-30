@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -15,6 +17,14 @@ SWEEP_STEP_RATIOS = (0.5, 1.0)
 SWEEP_THRESHOLDS = (2.0, 2.5, 3.0, 3.5)
 _FETCH_CACHE: dict[str, bytes] = {}
 _CHEMBL_CACHE: dict[str, list[dict[str, Any]]] = {}
+_CACHE_LOCK = threading.Lock()
+_COUNT_WORKERS = 4
+
+
+def clear_catalog_caches() -> None:
+    with _CACHE_LOCK:
+        _FETCH_CACHE.clear()
+        _CHEMBL_CACHE.clear()
 
 
 def fetch_bytes(
@@ -29,7 +39,8 @@ def fetch_bytes(
     300 s live-catalog wait while catalog_error is still empty. Cap the whole
     call so counting can fail, record the error, and retry.
     """
-    cached = _FETCH_CACHE.get(url)
+    with _CACHE_LOCK:
+        cached = _FETCH_CACHE.get(url)
     if cached is not None:
         return cached
     last_error: Exception | None = None
@@ -44,7 +55,8 @@ def fetch_bytes(
             req = urllib.request.Request(url, headers={"User-Agent": "PaleBlueDotCoordinator/1"})
             with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                 payload = resp.read()
-                _FETCH_CACHE[url] = payload
+                with _CACHE_LOCK:
+                    _FETCH_CACHE[url] = payload
                 return payload
         except Exception as exc:  # noqa: BLE001 - retry flaky catalog upstreams
             last_error = exc
@@ -270,8 +282,10 @@ def _collect_chembl(spec: dict[str, Any]) -> list[dict[str, Any]]:
             str(spec.get("standardType") or ""),
         ]
     )
-    if cache_key in _CHEMBL_CACHE:
-        return _CHEMBL_CACHE[cache_key]
+    with _CACHE_LOCK:
+        cached_activities = _CHEMBL_CACHE.get(cache_key)
+    if cached_activities is not None:
+        return cached_activities
     limit = int(spec.get("pageSize") or 1000)
     activities: list[dict[str, Any]] = []
     offset = 0
@@ -284,7 +298,8 @@ def _collect_chembl(spec: dict[str, Any]) -> list[dict[str, Any]]:
         if not page:
             break
         offset += limit
-    _CHEMBL_CACHE[cache_key] = activities
+    with _CACHE_LOCK:
+        _CHEMBL_CACHE[cache_key] = activities
     return activities
 
 
@@ -545,25 +560,30 @@ def sweep_chunk(
     return [sweep_slice_at(base_slices, spec, index, total) for index in range(start, end)]
 
 
+def _count_record_spec(spec: dict[str, Any], tier: int) -> int:
+    kind = spec.get("kind")
+    if kind == "parameter-sweep":
+        base = 0
+        for source in spec.get("sources") or []:
+            base += count_remote_catalog(source, tier)
+        return base * len(_sweep_configs(spec))
+    if kind == "json-array-batches" and spec.get("expectedCount"):
+        size = int(spec.get("batchSize") or 2000)
+        return (int(spec["expectedCount"]) + size - 1) // size
+    if kind == "chembl-ligand-batches" or kind == "chembl-assay-batches":
+        size = int(spec.get("batchSize") or 32)
+        count = _chembl_total(spec)
+        return (count + size - 1) // size if count else 0
+    return len(load_remote_catalog(spec, tier))
+
+
 def count_remote_catalog(records: Any, tier: int) -> int:
-    total = 0
-    for spec in _list_records(records):
-        kind = spec.get("kind")
-        if kind == "parameter-sweep":
-            base = 0
-            for source in spec.get("sources") or []:
-                base += count_remote_catalog(source, tier)
-            total += base * len(_sweep_configs(spec))
-        elif kind == "json-array-batches" and spec.get("expectedCount"):
-            size = int(spec.get("batchSize") or 2000)
-            total += (int(spec["expectedCount"]) + size - 1) // size
-        elif kind == "chembl-ligand-batches" or kind == "chembl-assay-batches":
-            size = int(spec.get("batchSize") or 32)
-            count = _chembl_total(spec)
-            total += (count + size - 1) // size if count else 0
-        else:
-            total += len(load_remote_catalog(spec, tier))
-    return total
+    specs = _list_records(records)
+    if len(specs) <= 1:
+        return sum(_count_record_spec(spec, tier) for spec in specs)
+    workers = min(_COUNT_WORKERS, len(specs))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return sum(pool.map(lambda spec: _count_record_spec(spec, tier), specs))
 
 
 def load_remote_catalog(records: Any, tier: int) -> list[dict[str, Any]]:

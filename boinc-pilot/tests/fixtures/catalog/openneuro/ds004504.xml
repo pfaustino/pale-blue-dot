@@ -1,0 +1,28 @@
+<?xml version="1.0"?>
+<ListBucketResult>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>ds004504/derivatives/sub-001/eeg/sub-001_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/derivatives/sub-002/eeg/sub-002_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/derivatives/sub-003/eeg/sub-003_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/derivatives/sub-004/eeg/sub-004_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/derivatives/sub-005/eeg/sub-005_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/derivatives/sub-006/eeg/sub-006_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/derivatives/sub-007/eeg/sub-007_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/derivatives/sub-008/eeg/sub-008_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/derivatives/sub-009/eeg/sub-009_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/derivatives/sub-010/eeg/sub-010_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/derivatives/sub-011/eeg/sub-011_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/derivatives/sub-012/eeg/sub-012_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/sub-001/eeg/sub-001_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/sub-002/eeg/sub-002_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/sub-003/eeg/sub-003_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/sub-004/eeg/sub-004_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/sub-005/eeg/sub-005_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/sub-006/eeg/sub-006_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/sub-007/eeg/sub-007_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/sub-008/eeg/sub-008_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/sub-009/eeg/sub-009_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/sub-010/eeg/sub-010_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/sub-011/eeg/sub-011_task-eyesclosed_eeg.set</Key></Contents>
+  <Contents><Key>ds004504/sub-012/eeg/sub-012_task-eyesclosed_eeg.set</Key></Contents>
+</ListBucketResult>
