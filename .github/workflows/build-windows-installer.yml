@@ -62,19 +62,23 @@ jobs:
           const fs = require("fs");
           const crypto = require("crypto");
           const exe = fs.readFileSync("dist/PaleBlueDot-Setup.exe");
+          const commit = process.env.GITHUB_SHA || "";
+          if (!commit) throw new Error("GITHUB_SHA is required to publish client-update.json");
+          const installer = `PaleBlueDot-Setup-${commit}.exe`;
+          fs.copyFileSync("dist/PaleBlueDot-Setup.exe", `dist/${installer}`);
           const manifest = {
             schema: 1,
             version: "0.1.0",
-            commit: process.env.GITHUB_SHA || "",
-            installer: "PaleBlueDot-Setup.exe",
-            url: "https://github.com/pfaustino/pale-blue-dot/releases/download/pilot-latest/PaleBlueDot-Setup.exe",
+            commit,
+            installer,
+            url: `https://github.com/pfaustino/pale-blue-dot/releases/download/pilot-latest/${installer}`,
             size: exe.length,
             sha256: crypto.createHash("sha256").update(exe).digest("hex"),
           };
-          if (!manifest.commit) throw new Error("GITHUB_SHA is required to publish client-update.json");
           fs.writeFileSync("dist/client-update.json", JSON.stringify(manifest) + "\n");
           EOF
           test -f dist/client-update.json
+          test -f "dist/PaleBlueDot-Setup-${GITHUB_SHA}.exe"
       - name: Upload installer
         uses: actions/upload-artifact@v4
         with:
@@ -91,19 +95,38 @@ jobs:
         run: |
           set -euo pipefail
           EXE="dist/PaleBlueDot-Setup.exe"
+          COMMIT_EXE="dist/PaleBlueDot-Setup-${GITHUB_SHA}.exe"
           BUNDLE="dist/boinc/pale-blue-dot-workloads.zip"
           MANIFEST="dist/boinc/boinc-manifest.json"
           UPDATE="dist/client-update.json"
           NOTES="Standalone single-window Windows installer powered by the native pale-blue-dot-rs runner and WebView2 desktop host. Workloads and WGSL shaders download separately from the BOINC bundle."
-          if gh release view pilot-latest >/dev/null 2>&1; then
-            gh release upload pilot-latest "$EXE" "$BUNDLE" "$MANIFEST" "$UPDATE" --clobber
-            gh release edit pilot-latest \
-              --title "Pale Blue Dot Windows Pilot (Latest)" \
-              --notes "$NOTES"
-          else
-            gh release create pilot-latest "$EXE" "$BUNDLE" "$MANIFEST" "$UPDATE" \
+          COMMIT_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/pilot-latest/PaleBlueDot-Setup-${GITHUB_SHA}.exe"
+          EXPECTED_SHA="$(node -e "const fs=require('fs'); const crypto=require('crypto'); process.stdout.write(crypto.createHash('sha256').update(fs.readFileSync(process.argv[1])).digest('hex'))" "$COMMIT_EXE")"
+          if ! gh release view pilot-latest >/dev/null 2>&1; then
+            gh release create pilot-latest "$COMMIT_EXE" "$BUNDLE" "$MANIFEST" \
               --prerelease \
               --title "Pale Blue Dot Windows Pilot (Latest)" \
               --notes "$NOTES" \
               --target "${GITHUB_HEAD_REF:-${GITHUB_REF_NAME}}"
+          else
+            gh release upload pilot-latest "$COMMIT_EXE" --clobber
+            gh release upload pilot-latest "$BUNDLE" "$MANIFEST" --clobber
           fi
+          for i in $(seq 1 30); do
+            if curl -fsSL "$COMMIT_URL" -o /tmp/PaleBlueDot-Setup-commit.exe; then
+              GOT_SHA="$(node -e "const fs=require('fs'); const crypto=require('crypto'); process.stdout.write(crypto.createHash('sha256').update(fs.readFileSync(process.argv[1])).digest('hex'))" /tmp/PaleBlueDot-Setup-commit.exe)"
+              if [ "$GOT_SHA" = "$EXPECTED_SHA" ]; then
+                break
+              fi
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "commit installer asset was not downloadable with the expected SHA-256"
+              exit 1
+            fi
+            sleep 2
+          done
+          gh release upload pilot-latest "$UPDATE" --clobber
+          gh release upload pilot-latest "$EXE" --clobber
+          gh release edit pilot-latest \
+            --title "Pale Blue Dot Windows Pilot (Latest)" \
+            --notes "$NOTES"

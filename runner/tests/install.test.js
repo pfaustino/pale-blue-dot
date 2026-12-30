@@ -44,7 +44,15 @@ describe("installed runner paths and process launch", () => {
     const workflow = fs.readFileSync(path.join(__dirname, "..", "..", ".github", "workflows", "build-windows-installer.yml"), "utf8");
     assert.match(workflow, /client-update\.json/);
     assert.match(workflow, /PaleBlueDot-Setup\.exe/);
+    assert.match(workflow, /PaleBlueDot-Setup-\$\{GITHUB_SHA\}\.exe/);
     assert.match(workflow, /sha256/);
+    const updateUpload = workflow.lastIndexOf('gh release upload pilot-latest "$UPDATE" --clobber');
+    const commitUpload = workflow.indexOf('gh release upload pilot-latest "$COMMIT_EXE" --clobber');
+    const createRelease = workflow.indexOf('gh release create pilot-latest "$COMMIT_EXE"');
+    assert.ok(commitUpload > 0 && updateUpload > commitUpload, "publish the commit installer before client-update.json");
+    assert.ok(createRelease > 0 && !workflow.includes('gh release create pilot-latest "$EXE" "$BUNDLE" "$MANIFEST" "$UPDATE"'));
+    assert.match(iss, /Filename: "\{app\}\\PaleBlueDot\.exe"/);
+    assert.doesNotMatch(iss, /skipifsilent/);
   });
 
   it("restarts an unexpectedly exited desktop runner with backoff", () => {
@@ -54,6 +62,8 @@ describe("installed runner paths and process launch", () => {
     assert.match(host, /Math\.Min\(backoffMs \* 2, 30000\)/);
     assert.match(host, /The local runner exited unexpectedly and is restarting/);
     assert.match(host, /updateHandoff \|\| UpdaterIsRunning\(\)/);
+    const program = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "desktop-host", "Program.cs"), "utf8");
+    assert.match(program, /PaleBlueDotDesktopHost/);
   });
 
   it("lets the desktop host keep PBD_DATA_DIR when the user already set it", () => {

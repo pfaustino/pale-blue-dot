@@ -33,6 +33,13 @@
     </header>
 
     <div id="banner" class="banner hidden"></div>
+    <div id="updateBanner" class="update-banner hidden" role="status">
+      <div>
+        <strong>A newer version is ready</strong>
+        <span id="updateBannerText">Click Update to install it. Pale Blue Dot will finish the current work, then reopen.</span>
+      </div>
+      <button id="bannerUpdateBtn" class="btn" type="button">Update</button>
+    </div>
 
     <section class="card now-working" id="nowWorking" aria-live="polite">
       <div class="now-working-head">
@@ -158,15 +165,15 @@
         <dl id="hardware" class="kv"></dl>
       </article>
       <article class="card" id="updateCard">
-        <h2>Client updates</h2>
+        <h2>App updates</h2>
         <dl id="updateStatus" class="kv"></dl>
         <div class="limits">
-          <button id="checkUpdateBtn" class="btn ghost" type="button">Check for updates</button>
-          <button id="applyUpdateBtn" class="btn" type="button">Update now</button>
+          <button id="checkUpdateBtn" class="btn ghost" type="button">Check for a newer version</button>
+          <button id="applyUpdateBtn" class="btn" type="button">Update</button>
           <button id="cancelUpdateBtn" class="btn ghost hidden" type="button">Cancel update</button>
-          <label class="update-toggle"><input id="autoUpdateToggle" type="checkbox" checked /> Auto-update</label>
+          <label class="update-toggle"><input id="autoUpdateToggle" type="checkbox" checked /> Install updates automatically</label>
         </div>
-        <p class="hint" id="updateHint">Installed desktop builds check GitHub for a newer PaleBlueDot-Setup.exe, verify its SHA-256, and wait for the active unit to finish before installing.</p>
+        <p class="hint" id="updateHint">When a newer version is ready, click Update. Pale Blue Dot will finish the current work, install the update, and reopen.</p>
       </article>
       <article class="card">
         <h2>GPU compute lane</h2>
