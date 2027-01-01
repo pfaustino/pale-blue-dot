@@ -313,6 +313,87 @@ function maintainAfterUnit(dataDir) {
   return maintain(dataDir, 0);
 }
 
+function validCauseId(cause) {
+  const trimmed = String(cause || "").trim();
+  return Boolean(trimmed) && !trimmed.startsWith(".") && !trimmed.includes("/") && !trimmed.includes("\\") && !trimmed.includes("..");
+}
+
+function cachedCauseIds(dataDir) {
+  const cfg = config(dataDir);
+  if (!fs.existsSync(cfg.dir)) return [];
+  const causes = [];
+  for (const name of fs.readdirSync(cfg.dir)) {
+    const causePath = path.join(cfg.dir, name);
+    try {
+      if (!fs.statSync(causePath).isDirectory()) continue;
+    } catch {
+      continue;
+    }
+    if (validCauseId(name)) causes.push(name);
+  }
+  return causes.sort();
+}
+
+function cleanupFinishedCauses(dataDir, causes) {
+  const cfg = config(dataDir);
+  ensureDir(cfg.dir);
+  const lock = acquireLock(path.join(cfg.dir, ".cache.lock"));
+  try {
+    const allowed = new Set((causes || []).filter(validCauseId));
+    const files = listCacheFiles(cfg.dir);
+    const protectedSet = protectedPaths(cfg.dir);
+    let used = files.reduce((sum, file) => sum + file.bytes, 0);
+    const removed = [];
+    if (!allowed.size) return { removed, usedBytes: used };
+    for (const file of files) {
+      const rel = path.relative(cfg.dir, file.path).split(path.sep).join("/");
+      const cause = rel.split("/")[0];
+      if (!allowed.has(cause)) continue;
+      if (protectedSet.has(file.path)) continue;
+      try {
+        fs.unlinkSync(file.path);
+        used -= file.bytes;
+        removed.push(file.path);
+      } catch {
+        // another runner may already have removed it
+      }
+    }
+    for (const cause of allowed) {
+      const causeDir = path.join(cfg.dir, cause);
+      if (!fs.existsSync(causeDir)) continue;
+      let leftover = [];
+      try {
+        leftover = fs.readdirSync(causeDir).map((name) => path.join(causeDir, name));
+      } catch {
+        continue;
+      }
+      if (leftover.some((filePath) => protectedSet.has(filePath))) continue;
+      for (const filePath of leftover) {
+        if (path.basename(filePath) === "manifest.json") {
+          try {
+            fs.unlinkSync(filePath);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      try {
+        fs.rmdirSync(causeDir);
+      } catch {
+        // directory still holds protected or in-progress files
+      }
+    }
+    try {
+      writePins(cfg.dir);
+    } catch {
+      // ignore
+    }
+    return { removed, usedBytes: used };
+  } finally {
+    lock.release();
+  }
+}
+
 function statusJson(dataDir) {
   const cfg = config(dataDir);
   const files = listCacheFiles(cfg.dir);
@@ -387,6 +468,9 @@ module.exports = {
   protectUnits,
   maintain,
   maintainAfterUnit,
+  validCauseId,
+  cachedCauseIds,
+  cleanupFinishedCauses,
   statusJson,
   atomicWrite,
   touch,

@@ -60,6 +60,33 @@ describe("dataset cache config and eviction", () => {
     assert.equal(fs.existsSync(oldFile), false);
   });
 
+  it("deletes exhausted-cause downloads and keeps active or open-unit files", () => {
+    const dir = tempDir();
+    process.env.PBD_DATASET_CACHE_GB = "20";
+    process.env.PBD_DATASET_MIN_FREE_GB = "0";
+    const epilepsy = path.join(dir, "datasets", "epilepsy");
+    const parkinsons = path.join(dir, "datasets", "parkinsons");
+    const lung = path.join(dir, "datasets", "lung-cancer");
+    fs.mkdirSync(epilepsy, { recursive: true });
+    fs.mkdirSync(parkinsons, { recursive: true });
+    fs.mkdirSync(lung, { recursive: true });
+    const active = path.join(epilepsy, "still-needed.edf");
+    const finished = path.join(parkinsons, "parkinsons.data");
+    const openUnit = path.join(lung, "chembl-egfr-ic50.json");
+    fs.writeFileSync(active, Buffer.alloc(2000, 1));
+    fs.writeFileSync(finished, Buffer.alloc(2000, 2));
+    fs.writeFileSync(openUnit, Buffer.alloc(2000, 3));
+    cache.protectUnits(dir, [{
+      status: "queued",
+      researchCause: "lung-cancer",
+      slice: { file: "chembl-egfr-ic50.json", id: "egfr" },
+    }]);
+    cache.cleanupFinishedCauses(dir, ["parkinsons", "lung-cancer"]);
+    assert.equal(fs.existsSync(active), true);
+    assert.equal(fs.existsSync(finished), false);
+    assert.equal(fs.existsSync(openUnit), true);
+  });
+
   it("shares one cache across two data dirs", async () => {
     const root = tempDir();
     const shared = path.join(root, "shared");
