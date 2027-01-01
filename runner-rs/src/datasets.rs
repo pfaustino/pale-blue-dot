@@ -156,7 +156,7 @@ pub fn get_dataset(
     offline: bool,
     fixture: Option<&Path>,
 ) -> Result<DatasetFile> {
-    let cache_root = dataset_cache::cache_dir(data_dir);
+    let cache_root = dataset_cache::resolve_access_path(&dataset_cache::cache_dir(data_dir));
     let cause_dir = cache_root.join(cause_id);
     ensure_dir(&cause_dir)?;
     let dest = cause_dir.join(file_name);

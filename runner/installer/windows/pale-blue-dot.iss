@@ -42,8 +42,8 @@ Name: "{userstartup}\Pale Blue Dot"; Filename: "{app}\PaleBlueDot.exe"; WorkingD
 
 [Run]
 ; PrivilegesRequired=lowest makes Inno Setup pass Redirection Guard to [Run] children.
-; Launch through WMI/Explorer so PaleBlueDot.exe starts like a normal user launch
-; and can follow a user-created dataset junction.
+; Launch through Task Scheduler or Explorer so PaleBlueDot.exe gets a normal
+; user token. WMI Win32_Process.Create keeps the installer's Redirection Guard.
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File ""{app}\Launch-PaleBlueDot.ps1"""; Description: "Launch Pale Blue Dot"; Flags: postinstall nowait runhidden
 
 [UninstallRun]

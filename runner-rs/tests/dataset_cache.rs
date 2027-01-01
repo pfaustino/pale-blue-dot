@@ -275,6 +275,40 @@ fn status_json_reports_cap_and_cache_dir() {
     assert_eq!(status["capGb"], 20.0);
     assert_eq!(status["fileCount"], 1);
     assert!(status["dir"].as_str().unwrap().ends_with("datasets"));
+    assert!(status["freeBytes"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn status_json_shows_symlink_target_and_free_space() {
+    let _lock = env_lock();
+    let dir = common::temp_data();
+    let real = dir.path().join("real-datasets");
+    let link = dir.path().join("datasets");
+    fs::create_dir_all(&real).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J", &link.to_string_lossy(), &real.to_string_lossy()])
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not create dataset junction");
+    }
+    let _env = EnvGuard::set(&[
+        ("PBD_DATASET_CACHE_DIR", Some(link.to_str().unwrap())),
+        ("PBD_DATASET_CACHE_GB", Some("20")),
+        ("PBD_DATASET_MIN_FREE_GB", Some("5")),
+    ]);
+    let status = dataset_cache::status_json(dir.path());
+    assert_eq!(status["dir"].as_str().unwrap(), link.to_str().unwrap());
+    let resolved = status["resolvedDir"].as_str().unwrap();
+    assert!(resolved.ends_with("real-datasets"), "{resolved}");
+    assert!(status["freeBytes"].as_u64().unwrap() > 0);
+    assert_eq!(
+        dataset_cache::resolve_access_path(&link),
+        dataset_cache::resolve_access_path(&real)
+    );
 }
 
 #[test]

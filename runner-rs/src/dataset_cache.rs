@@ -88,9 +88,61 @@ pub fn cache_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("datasets")
 }
 
+/// Follow a junction or symlink by reading the link itself, then use the real
+/// folder. A process that inherited Redirection Guard cannot traverse a
+/// user-created junction, but it can still open the target path directly.
+pub fn resolve_access_path(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..8 {
+        let Ok(meta) = fs::symlink_metadata(&current) else {
+            break;
+        };
+        if !is_link_or_reparse(&meta) {
+            break;
+        }
+        let Ok(target) = fs::read_link(&current) else {
+            break;
+        };
+        current = if target.is_absolute() {
+            target
+        } else {
+            current
+                .parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(target)
+        };
+    }
+    strip_verbatim_prefix(&current)
+}
+
+fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        return meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(stripped) = text.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
 pub fn config(data_dir: &Path) -> CacheConfig {
     CacheConfig {
-        dir: cache_dir(data_dir),
+        dir: resolve_access_path(&cache_dir(data_dir)),
         cap_bytes: gb_to_bytes(env_gb("PBD_DATASET_CACHE_GB", DEFAULT_CAP_GB)),
         min_free_bytes: gb_to_bytes(env_gb("PBD_DATASET_MIN_FREE_GB", DEFAULT_MIN_FREE_GB)),
     }
@@ -209,6 +261,7 @@ pub fn prepare_for_download(data_dir: &Path, extra_needed: u64) -> Result<EvictR
 }
 
 pub fn status_json(data_dir: &Path) -> Value {
+    let configured = cache_dir(data_dir);
     let cfg = config(data_dir);
     let files = list_cache_files(&cfg.dir);
     let used: u64 = files.iter().map(|f| f.bytes).sum();
@@ -230,7 +283,8 @@ pub fn status_json(data_dir: &Path) -> Value {
         ));
     }
     json!({
-        "dir": cfg.dir,
+        "dir": configured,
+        "resolvedDir": cfg.dir,
         "capGb": cfg.cap_bytes as f64 / GB,
         "capBytes": cfg.cap_bytes,
         "minFreeGb": cfg.min_free_bytes as f64 / GB,
@@ -406,26 +460,66 @@ fn evict_locked(cfg: &CacheConfig, extra_needed: u64, _aggressive: bool) -> Resu
 }
 
 pub fn free_bytes(path: &Path) -> Option<u64> {
-    let probe = if path.exists() {
-        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+    let probe = if path.exists() || fs::symlink_metadata(path).is_ok() {
+        resolve_access_path(path)
     } else {
-        path.parent()
-            .unwrap_or(path)
-            .canonicalize()
-            .unwrap_or_else(|_| path.parent().unwrap_or(path).to_path_buf())
+        resolve_access_path(path.parent().unwrap_or(path))
     };
+    #[cfg(windows)]
+    if let Some(bytes) = windows_free_bytes(&probe) {
+        return Some(bytes);
+    }
+    let probe_text = normalize_mount_text(&probe);
     let disks = sysinfo::Disks::new_with_refreshed_list();
     let mut best: Option<(usize, u64)> = None;
     for disk in disks.list() {
-        let mount = disk.mount_point();
-        if probe.starts_with(mount) {
-            let len = mount.as_os_str().len();
-            if best.map(|(best_len, _)| len > best_len).unwrap_or(true) {
-                best = Some((len, disk.available_space()));
+        let mount = normalize_mount_text(disk.mount_point());
+        if probe_text.starts_with(&mount) {
+            if best.map(|(best_len, _)| mount.len() > best_len).unwrap_or(true) {
+                best = Some((mount.len(), disk.available_space()));
             }
         }
     }
     best.map(|(_, bytes)| bytes)
+}
+
+fn normalize_mount_text(path: &Path) -> String {
+    let text = strip_verbatim_prefix(path).to_string_lossy().replace('/', "\\");
+    if cfg!(windows) {
+        text.to_ascii_lowercase()
+    } else {
+        text
+    }
+}
+
+#[cfg(windows)]
+fn windows_free_bytes(path: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            directory: *const u16,
+            free_to_caller: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut free_to_caller = 0u64;
+    let mut total = 0u64;
+    let mut total_free = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_to_caller,
+            &mut total,
+            &mut total_free,
+        )
+    };
+    if ok != 0 {
+        Some(free_to_caller)
+    } else {
+        None
+    }
 }
 
 fn pid_running(pid: u32) -> bool {
