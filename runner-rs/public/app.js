@@ -159,8 +159,11 @@ let pendingStoragePath = "";
 
 function renderStorage(status) {
   const storage = status.storage || status.datasetCache || {};
+  const folder = storage.dir && storage.resolvedDir && storage.resolvedDir !== storage.dir
+    ? storage.dir + " -> " + storage.resolvedDir
+    : (storage.dir || "—");
   kv(document.getElementById("storageStatus"), [
-    ["Folder", storage.dir || "—"],
+    ["Folder", folder],
     ["Downloads", fmtBytes(storage.usedBytes) + (storage.fileCount != null ? " · " + storage.fileCount + " files" : "")],
     ["Free space on that drive", storage.freeBytes == null ? "—" : fmtBytes(storage.freeBytes)],
     ["Status", storage.message || "Ready"],

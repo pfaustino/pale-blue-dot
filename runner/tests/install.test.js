@@ -55,8 +55,10 @@ describe("installed runner paths and process launch", () => {
     assert.match(iss, /PrivilegesRequired=lowest/);
     assert.doesNotMatch(iss, /skipifsilent/);
     const launch = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "Launch-PaleBlueDot.ps1"), "utf8");
-    assert.match(launch, /Win32_Process/);
+    assert.match(launch, /schtasks\.exe/);
     assert.match(launch, /explorer\.exe/);
+    assert.doesNotMatch(launch, /Win32_Process/);
+    assert.match(launch, /GetProcessMitigationPolicy/);
   });
 
   it("restarts an unexpectedly exited desktop runner with backoff", () => {
@@ -71,7 +73,9 @@ describe("installed runner paths and process launch", () => {
     assert.match(program, /RelaunchCurrentProcessIfGuarded/);
     const clean = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "desktop-host", "CleanLaunch.cs"), "utf8");
     assert.match(clean, /GetProcessMitigationPolicy/);
-    assert.match(clean, /Win32_Process/);
+    assert.match(clean, /schtasks\.exe/);
+    assert.doesNotMatch(clean, /Win32_Process/);
+    assert.match(clean, /RecentMarker/);
     const hostForm = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "desktop-host", "MainForm.cs"), "utf8");
     assert.match(hostForm, /FolderBrowserDialog/);
     assert.match(hostForm, /pickFolder/);
