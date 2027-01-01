@@ -76,11 +76,6 @@ pauseBtn.addEventListener("click", async () => {
   await refresh();
 });
 
-document.getElementById("queueBtn").addEventListener("click", async () => {
-  await post("/api/queue", { count: 3 });
-  await refresh();
-});
-
 document.getElementById("continuousBtn").addEventListener("click", async () => {
   const enabled = document.getElementById("continuousBtn").dataset.enabled === "1";
   await post("/api/continuous", { continuous: !enabled });
@@ -638,8 +633,8 @@ function render(status) {
   }
 
   pauseBtn.dataset.paused = status.paused ? "1" : "0";
-  pauseBtn.textContent = status.paused ? "Resume" : "Pause";
-  pauseBtn.className = "btn " + (status.paused ? "resume" : "pause");
+  pauseBtn.textContent = status.paused ? "Resume lending" : "Stop lending";
+  pauseBtn.className = "btn ghost";
   const holdingWork = Boolean(status.power && status.power.holdingWork);
   if (window.PBDWebGPU) window.PBDWebGPU.setPaused(status.paused || holdingWork);
 
@@ -671,7 +666,7 @@ function render(status) {
       activeEmpty.textContent = status.catalogProgress || "Catalog complete.";
     } else if (!status.continuous && status.queueDrained) {
       activeEmpty.textContent =
-        "All queued work units are complete. Click Queue +3 Units or enable Continuous Mode to keep lending compute.";
+        "All queued work units are complete. Turn Continuous Mode on to keep lending compute.";
     } else {
       activeEmpty.textContent = "Waiting for the coordinator to assign a unit.";
     }

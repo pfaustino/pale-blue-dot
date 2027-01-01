@@ -87,7 +87,8 @@ The dashboard **Power and comfort** card stores these settings in
   **Pause** holds computing the same way an activity pause does. **Use
   automatic pause** restores the saved "pause while in use" behavior. This
   choice is not written to `state.json`; restarting the runner returns to
-  automatic pause. The header **Pause** button still stops lending entirely.
+  automatic pause. The header **Stop lending** button still stops lending
+  entirely. Continuous Mode keeps work flowing without a Queue button.
 
 Non-Windows builds compile the same settings and dashboard; OS wake-lock
 and idle detection are no-ops there.

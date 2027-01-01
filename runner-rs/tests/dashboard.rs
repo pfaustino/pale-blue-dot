@@ -85,6 +85,14 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(html.contains(">Update</button>"));
     assert!(html.contains("A newer version is ready"));
     assert!(html.contains("id=\"pauseBtn\""));
+    assert!(html.contains("Stop lending"));
+    assert!(html.contains("id=\"continuousBtn\""));
+    assert!(!html.contains("Queue +3 Units"));
+    assert!(!html.contains("id=\"queueBtn\""));
+    let header = html.split("id=\"nowWorking\"").next().unwrap_or("");
+    assert!(header.contains("Stop lending"));
+    assert!(!header.contains(">Pause</button>"));
+    assert!(!header.contains("Queue +3"));
     assert!(html.contains("id=\"causeSelect\""));
     assert!(html.contains("id=\"laneSelect\""));
     assert!(html.contains("id=\"settingsGrid\""));
@@ -165,6 +173,11 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(app_js.contains("activityHold"));
     assert!(app_js.contains("holdMessage"));
     assert!(app_js.contains("Unpause"));
+    assert!(app_js.contains("Stop lending"));
+    assert!(app_js.contains("Resume lending"));
+    assert!(app_js.contains("Turn Continuous Mode on to keep lending compute."));
+    assert!(!app_js.contains("queueBtn"));
+    assert!(!app_js.contains("Queue +3 Units"));
     assert!(app_js.contains("/api/storage/change"));
     assert!(html.contains("Change folder"));
     assert!(html.contains("Storage location"));
