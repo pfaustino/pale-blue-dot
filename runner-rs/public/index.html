@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Pale Blue Dot Runner</title>
+    <title>Pale Blue Dot</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
   </head>
@@ -14,19 +14,16 @@
     </div>
     <header class="top">
       <div>
-        <p class="eyebrow">Local pilot coordinator</p>
-        <h1>Pale Blue Dot Runner</h1>
+        <p class="eyebrow">Lend My Device &amp; Earn</p>
+        <h1>Pale Blue Dot</h1>
         <p class="sub">
-          Real work units, host-enforced sandbox, duplicate SHA-256 verification, append-only ledger.
+          This device lends compute to open research. Pause anytime. Results stay on this machine until they are confirmed.
         </p>
       </div>
       <div class="top-actions">
         <button id="pauseBtn" class="btn pause" type="button">Pause</button>
         <button id="queueBtn" class="btn" type="button">Queue +3 Units</button>
         <button id="continuousBtn" class="btn ghost" type="button">Continuous Mode: On</button>
-        <label class="cause-picker">Research Cause
-          <select id="causeSelect"></select>
-        </label>
         <a class="btn ghost" href="/api/export.csv">Export CSV</a>
         <a class="btn ghost" href="/api/export.json">Export JSON</a>
       </div>
@@ -41,10 +38,10 @@
       <button id="bannerUpdateBtn" class="btn" type="button">Update</button>
     </div>
 
-    <section class="card now-working" id="nowWorking" aria-live="polite">
+    <section class="card now-working status-area" id="nowWorking" aria-live="polite">
       <div class="now-working-head">
         <div>
-          <p class="eyebrow">Lend My Device &amp; Earn</p>
+          <p class="eyebrow">Live status</p>
           <h2 id="nowWorkingTitle">Now working on</h2>
           <p id="nowWorkingStudy" class="sub">Waiting for the next work unit.</p>
         </div>
@@ -58,46 +55,62 @@
         <div id="nowWorkingBar" class="live-bar-fill indeterminate"></div>
       </div>
       <p id="nowWorkingDetail" class="hint">Something will move here every second while this device is lending compute.</p>
-      <div id="nowWorkingStats" class="live-stats"></div>
-      <p id="nowWorkingLast" class="hint"></p>
+      <div class="status-area-body">
+        <div class="status-area-main">
+          <div id="nowWorkingStats" class="live-stats"></div>
+          <p id="nowWorkingLast" class="hint"></p>
+          <div class="current-task" id="currentTask">
+            <div class="live-head">
+              <h2>Current task</h2>
+              <span id="liveState" class="pill">idle</span>
+            </div>
+            <div id="activeEmpty" class="empty">Waiting for the coordinator to assign a unit.</div>
+            <p id="laneReason" class="hint"></p>
+            <div id="activeBody" class="hidden">
+              <dl id="activeMeta" class="kv wide"></dl>
+              <details class="history-drawer">
+                <summary>Worker log</summary>
+                <pre id="liveLog" class="log"></pre>
+              </details>
+            </div>
+          </div>
+        </div>
+        <aside id="gpuReadout" class="gpu-readout unavailable" aria-live="polite">
+          <svg class="gpu-ring" viewBox="0 0 72 72" aria-hidden="true">
+            <circle class="gpu-ring-track" cx="36" cy="36" r="28"></circle>
+            <circle id="gpuRingValue" class="gpu-ring-value" cx="36" cy="36" r="28"></circle>
+            <text id="gpuRingLabel" x="36" y="40" text-anchor="middle">—</text>
+          </svg>
+          <div class="gpu-readout-copy">
+            <p class="eyebrow">GPU</p>
+            <p id="gpuReadoutName" class="gpu-readout-name">GPU unavailable</p>
+            <p id="gpuReadoutMeta" class="gpu-readout-meta"></p>
+            <span id="gpuLaneBadge" class="pill hidden"></span>
+          </div>
+        </aside>
+      </div>
       <div class="activity-wrap">
         <p class="eyebrow">Recent activity</p>
         <ol id="activityLog" class="activity-log"></ol>
       </div>
     </section>
 
-    <div class="mission-row">
-      <section id="researchBanner" class="research-banner">
-        <div>
-          <p class="eyebrow" id="researchKicker">Active Mission</p>
-          <h2 id="researchHeadline"><span id="researchLead">Active Mission</span> <span id="researchCauseName" class="mission-cause">Research</span></h2>
-          <p id="researchContext" class="mission-context"></p>
-          <p id="researchStudy" class="sub"></p>
-          <p id="researchDataset" class="hint"></p>
-          <span id="researchLicense" class="pill"></span>
-          <p id="researchSlice" class="hint"></p>
-        </div>
-        <div class="research-change">
-          <label class="cause-picker">Switch Research
-            <select id="causeSelectBanner"></select>
-          </label>
-          <button id="changeResearchBtn" class="btn" type="button">Change</button>
-        </div>
-      </section>
-      <aside id="gpuReadout" class="gpu-readout unavailable" aria-live="polite">
-        <svg class="gpu-ring" viewBox="0 0 72 72" aria-hidden="true">
-          <circle class="gpu-ring-track" cx="36" cy="36" r="28"></circle>
-          <circle id="gpuRingValue" class="gpu-ring-value" cx="36" cy="36" r="28"></circle>
-          <text id="gpuRingLabel" x="36" y="40" text-anchor="middle">—</text>
-        </svg>
-        <div class="gpu-readout-copy">
-          <p class="eyebrow">GPU</p>
-          <p id="gpuReadoutName" class="gpu-readout-name">GPU unavailable</p>
-          <p id="gpuReadoutMeta" class="gpu-readout-meta"></p>
-          <span id="gpuLaneBadge" class="pill hidden"></span>
-        </div>
-      </aside>
-    </div>
+    <section id="researchBanner" class="research-banner">
+      <div>
+        <p class="eyebrow" id="researchKicker">Active Mission</p>
+        <h2 id="researchHeadline"><span id="researchLead">Active Mission</span> <span id="researchCauseName" class="mission-cause">Research</span></h2>
+        <p id="researchContext" class="mission-context"></p>
+        <p id="researchStudy" class="sub"></p>
+        <p id="researchDataset" class="hint"></p>
+        <span id="researchLicense" class="pill"></span>
+      </div>
+      <div class="research-change">
+        <label class="cause-picker">Research cause
+          <select id="causeSelect"></select>
+        </label>
+        <button id="changeResearchBtn" class="btn" type="button">Change</button>
+      </div>
+    </section>
 
     <section class="card progress-dash" id="progressDash">
       <div class="progress-hero">
@@ -154,7 +167,7 @@
       </details>
     </section>
 
-    <section class="grid">
+    <section class="grid" id="settingsGrid">
       <article class="card">
         <h2>Coordinator</h2>
         <dl id="coordinator" class="kv"></dl>
@@ -199,7 +212,7 @@
         <p class="hint" id="updateHint">When a newer version is ready, click Update. Pale Blue Dot will finish the current work, install the update, and reopen.</p>
       </article>
       <article class="card">
-        <h2>GPU compute lane</h2>
+        <h2>Compute lane</h2>
         <dl id="gpu" class="kv"></dl>
         <form id="laneForm" class="limits">
           <label>Compute Lane
@@ -211,7 +224,7 @@
           </label>
           <button class="btn" type="submit">Apply lane</button>
         </form>
-        <p class="hint">Auto uses Docker GPU when NVIDIA passthrough works, otherwise the dashboard WebGPU shader. CPU Only keeps the existing CPU runner.</p>
+        <p class="hint">Auto uses the GPU when it is available, otherwise the CPU runner. Live GPU load stays in the status area above.</p>
       </article>
       <article class="card" id="powerCard">
         <h2>Power and comfort</h2>
@@ -237,26 +250,10 @@
         <p class="hint">Docker enforces CPU and RAM on the host. Local Process Mode applies a wall-clock timeout and a best-effort memory watch.</p>
       </article>
       <article class="card">
-        <h2>Volunteer Open-Science Pilot</h2>
-        <p class="pilot-disclaimer-inline"><strong>Phase 1 Simulated Credits</strong> — Volunteer Open-Science Pilot — No Real Payouts Yet. Real payout is $0.00. Real payouts coming in Phase 2.</p>
+        <h2>Lend My Device &amp; Earn</h2>
         <dl id="credits" class="kv"></dl>
-        <p class="hint">Phase 1 Pilot Credits — Simulated. Open-science volunteer datasets (no paid researcher escrow attached yet). Estimated paid-tier value uses verified unique compute time at $0.17/hr. These figures are not cash.</p>
+        <p class="hint">Phase 1 Pilot Credits — Simulated. Open-science volunteer datasets (no paid research escrow attached yet). Estimated paid-tier value uses verified unique compute time at $0.17/hr. These figures are not cash.</p>
       </article>
-    </section>
-
-    <section class="card live">
-      <div class="live-head">
-        <h2>Active work unit</h2>
-        <span id="liveState" class="pill">idle</span>
-      </div>
-      <div id="activeEmpty" class="empty">Waiting for the coordinator to assign a unit.</div>
-      <p id="laneReason" class="hint"></p>
-      <div id="activeBody" class="hidden">
-        <dl id="activeMeta" class="kv wide"></dl>
-        <div class="bar"><div id="progressBar"></div></div>
-        <p id="progressLabel" class="hint"></p>
-        <pre id="liveLog" class="log"></pre>
-      </div>
     </section>
 
     <section class="card">

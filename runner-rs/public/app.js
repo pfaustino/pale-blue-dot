@@ -105,10 +105,7 @@ document.getElementById("causeSelect").addEventListener("change", async () => {
   await changeResearch(document.getElementById("causeSelect").value);
 });
 document.getElementById("changeResearchBtn").addEventListener("click", async () => {
-  await changeResearch(document.getElementById("causeSelectBanner").value);
-});
-document.getElementById("causeSelectBanner").addEventListener("change", async () => {
-  await changeResearch(document.getElementById("causeSelectBanner").value);
+  await changeResearch(document.getElementById("causeSelect").value);
 });
 
 document.getElementById("laneForm").addEventListener("submit", async (ev) => {
@@ -506,13 +503,8 @@ function render(status) {
     ["Node", hw.node],
   ]);
 
-  const gpu = status.gpu || {};
   const lane = status.computeLane || {};
   kv(document.getElementById("gpu"), [
-    ["Model", gpu.name || (status.computeLane && status.computeLane.webgpu ? "WebGPU adapter" : "No GPU detected")],
-    ["VRAM", gpu.vramTotalMb != null ? gpu.vramTotalMb + " MB" + (gpu.vramUsedMb != null ? " (" + gpu.vramUsedMb + " MB used)" : "") : "—"],
-    ["Utilization", gpu.utilizationGpu != null ? gpu.utilizationGpu + "%" : "—"],
-    ["Temperature", gpu.temperatureC != null ? gpu.temperatureC + " °C" : "—"],
     ["Active lane", (status.active && status.active.computeLane) || lane.active || "—"],
     ["Preference", lane.preference || "auto"],
     ["Lane status", (lane.selected && lane.selected.reason) || "—"],
@@ -522,16 +514,13 @@ function render(status) {
   const laneSelect = document.getElementById("laneSelect");
   if (document.activeElement !== laneSelect && lane.preference) laneSelect.value = lane.preference;
   const causeSelect = document.getElementById("causeSelect");
-  const causeSelectBanner = document.getElementById("causeSelectBanner");
   if (status.researchCauses && causeSelect.options.length !== status.researchCauses.length) {
     const options = status.researchCauses
       .map((c) => "<option value='" + c.id + "'>" + c.cause + "</option>")
       .join("");
     causeSelect.innerHTML = options;
-    causeSelectBanner.innerHTML = options;
   }
   if (document.activeElement !== causeSelect && status.researchCause) causeSelect.value = status.researchCause;
-  if (document.activeElement !== causeSelectBanner && status.researchCause) causeSelectBanner.value = status.researchCause;
   const currentCause = (status.researchCauses || []).find((c) => c.id === status.researchCause) || {};
   const missionLead = currentCause.missionLead || "";
   const missionName = currentCause.missionName || currentCause.cause || "Research";
@@ -543,8 +532,6 @@ function render(status) {
   document.getElementById("researchStudy").textContent = mission.studyTitle || currentCause.studyTitle || "";
   document.getElementById("researchDataset").textContent = mission.dataset || currentCause.dataset || "";
   document.getElementById("researchLicense").textContent = mission.license || currentCause.license || "";
-  const sliceLine = document.getElementById("researchSlice");
-  if (sliceLine) sliceLine.textContent = status.catalogProgress || "";
 
   renderPowerSettings(status);
 
@@ -628,7 +615,7 @@ function render(status) {
       activeEmpty.textContent = status.catalogProgress || "Catalog complete.";
     } else if (!status.continuous && status.queueDrained) {
       activeEmpty.textContent =
-        "All queued work units are complete. Click Queue +3 Units or enable Continuous Mode to keep crunching.";
+        "All queued work units are complete. Click Queue +3 Units or enable Continuous Mode to keep lending compute.";
     } else {
       activeEmpty.textContent = "Waiting for the coordinator to assign a unit.";
     }
@@ -640,26 +627,13 @@ function render(status) {
     activeEmpty.classList.add("hidden");
     activeBody.classList.remove("hidden");
     kv(document.getElementById("activeMeta"), [
-      ["Research", (a.researchLabel || "Lung Cancer") + " — " + (a.studyTitle || "Phase 1 Pilot")],
-      ["Workload", a.workload || a.studyTitle || "—"],
-      ["Slice", a.sliceProgress || a.inputLabel || "—"],
-      ["Input", a.inputLabel || a.dataset || "—"],
-      ["Result", a.resultSummary || (a.progress && a.progress.note) || "running"],
       ["Unit", a.unitId],
       ["Role", a.role],
-      ["Elapsed", fmtMs(a.elapsedMs)],
+      ["Input", a.inputLabel || a.dataset || "—"],
+      ["Result", a.resultSummary || (a.progress && a.progress.note) || "running"],
       ["PID", a.pid],
       ["Container", a.containerName || "—"],
-      ["Lane", a.computeLane === "webgpu" ? "WebGPU · Universal Loader" : a.computeLane || "—"],
-      ["GPU", a.gpuName || "—"],
     ]);
-    const live = status.liveProgress || {};
-    const pct = live.percent != null ? live.percent : (a.progress && a.progress.percent != null ? a.progress.percent : 0);
-    document.getElementById("progressBar").style.width = pct + "%";
-    document.getElementById("progressLabel").textContent =
-      (live.phaseLabel || (a.progress
-        ? a.progress.completedSteps + " / " + a.progress.totalSteps + " steps (" + pct + "%)"
-        : "starting worker")) + (status.paused ? " — paused" : "");
     document.getElementById("liveLog").textContent = (a.logs || [])
       .map((row) => row.line)
       .join("\n");
@@ -802,7 +776,7 @@ function renderLiveProgress(live) {
   const rows = [];
   rows.push(["Elapsed", fmtDuration(elapsed)]);
   rows.push(["Time left", live.etaMs != null ? fmtEta(live.etaMs) : "—"]);
-  if (live.laneLabel) rows.push(["Using", live.laneLabel + (live.gpuName ? " · " + live.gpuName : "")]);
+  if (live.laneLabel) rows.push(["Using", live.laneLabel]);
   if (live.phase === "downloading" || (live.download && live.download.bytesDone)) {
     const done = live.download && live.download.bytesDone;
     const total = live.download && live.download.bytesTotal;
