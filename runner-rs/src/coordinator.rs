@@ -1,11 +1,12 @@
 use crate::boinc::{ensure_workload_bundle, read_shader, WAITING};
 use crate::canonical::hash_result;
 use crate::catalog::{
-    expansion_slices, max_tier, records_spec, slice_at, slices_for, tier_label, tier_mission, unit_labels,
+    expansion_slices, max_tier, records_spec, slice_at, slices_for, tier_label, tier_mission,
+    unit_labels,
 };
+use crate::dataset_cache;
 use crate::gpu::{bytes_from_i32, global_gpu, gpu_snapshot, i32_from_bytes};
 use crate::hardware::{detect_gpus, hardware_profile};
-use crate::dataset_cache;
 use crate::jobs::{finish_job, prepare_job};
 use crate::kernels;
 use crate::ledger::Ledger;
@@ -26,6 +27,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const POSTED_USD_PER_HOUR: f64 = 0.2;
 const CRUNCHER_SHARE: f64 = 0.85;
 const CREDIT_USD: f64 = 0.001;
+/// Recent units kept in `/api/status`. Open work is always included.
+const STATUS_UNIT_LIMIT: usize = 80;
+const STATUS_LEDGER_LIMIT: usize = 100;
+const UNITS_PAGE_MAX: usize = 200;
 
 #[derive(Clone)]
 pub struct Coordinator {
@@ -145,7 +150,9 @@ impl Coordinator {
     }
 
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, Inner> {
-        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     fn note_supervisor_restart(&self) {
@@ -189,23 +196,22 @@ impl Coordinator {
     pub fn heartbeat_tick(&self) {
         let snapshot = {
             let inner = self.lock_inner();
-            if !inner.coordinator_connected {
-                None
-            } else {
-                inner.remote.clone().map(|client| {
-                    (
-                        client,
-                        inner.research_cause.clone(),
-                        inner.leased_unit_id.clone(),
-                        inner.last_heartbeat_ms,
-                        inner.preference.clone(),
-                    )
-                })
-            }
+            inner.remote.clone().map(|client| {
+                (
+                    client,
+                    inner.research_cause.clone(),
+                    inner.leased_unit_id.clone(),
+                    inner.last_heartbeat_ms,
+                    inner.preference.clone(),
+                    inner.coordinator_connected,
+                )
+            })
         };
-        if let Some((client, cause, leased, last_heartbeat_ms, preference)) = snapshot {
+        if let Some((client, cause, leased, last_heartbeat_ms, preference, connected)) = snapshot {
             let now = now_ms();
-            if last_heartbeat_ms == 0 || now.saturating_sub(last_heartbeat_ms) >= 30_000 {
+            if connected
+                && (last_heartbeat_ms == 0 || now.saturating_sub(last_heartbeat_ms) >= 30_000)
+            {
                 let (lane, gpu_name) = crate::remote::compute_lane_for_preference(&preference);
                 if client
                     .register_with_compute(&cause, false, Some(&lane), gpu_name.as_deref())
@@ -529,6 +535,11 @@ impl Coordinator {
         self.lock_inner().ledger.to_json()
     }
 
+    pub fn units_page(&self, offset: usize, limit: usize) -> Value {
+        let inner = self.lock_inner();
+        inner.units_page(offset, limit)
+    }
+
     pub fn ledger_csv(&self) -> String {
         self.lock_inner().ledger.to_csv()
     }
@@ -552,12 +563,66 @@ impl Coordinator {
         read_shader(dir, id).ok().map(|(src, _)| src)
     }
 
+    /// Load the workload bundle, register with the coordinator, and refresh
+    /// catalog stats. Does not lease or compute. Returns false when workloads
+    /// are not ready yet.
+    fn sync_presence(&self, data_dir: &Path) -> Result<bool> {
+        let bundle = ensure_workload_bundle(data_dir);
+        let mut inner = self.lock_inner();
+        match bundle {
+            Ok(ready) => {
+                inner.project_dir = Some(ready.project_dir.clone());
+                inner.boinc_waiting = false;
+                inner.boinc_error = None;
+                inner.adopt_bundle_if_changed(&ready)?;
+                inner.recover_interrupted_units();
+                inner.requeue_download_failures()?;
+                if ready.source.contains("coordinator-unavailable") {
+                    inner.coordinator_status =
+                        "The coordinator is temporarily unavailable, possibly during a deploy. Cached workloads are still loaded.".into();
+                }
+                if inner.research_cause.is_empty() {
+                    inner.research_cause = normalize_cause(&default_cause_id());
+                } else {
+                    inner.research_cause = normalize_cause(&inner.research_cause);
+                }
+                inner.sync_remote()?;
+                inner.heartbeat_remote();
+                inner.sync_generation_from_coordinator();
+                inner.drop_stale_remote_units();
+                Ok(true)
+            }
+            Err(err) => {
+                inner.boinc_waiting = true;
+                inner.boinc_error = Some(err.to_string());
+                inner.coordinator_connected = false;
+                if coordinator_base().is_some() {
+                    inner.coordinator_status =
+                        "The coordinator is temporarily unavailable, possibly during a deploy. The runner will keep retrying.".into();
+                    inner.verification_status =
+                        "Cross-checking is paused until the coordinator is reachable again.".into();
+                }
+                inner.push_log(&format!("{WAITING}: {err}"));
+                Ok(false)
+            }
+        }
+    }
+
     pub fn tick(&self) -> Result<()> {
         let (paused, update_hold, storage_hold, data_dir) = {
             let inner = self.lock_inner();
-            (inner.paused, inner.update_hold, inner.storage_hold, inner.data_dir.clone())
+            (
+                inner.paused,
+                inner.update_hold,
+                inner.storage_hold,
+                inner.data_dir.clone(),
+            )
         };
         power::set_user_paused(paused);
+        // Pause, activity hold, and Stop lending only block leasing and compute.
+        // Registration, catalog/manifest fetch, and heartbeats still run so the
+        // dashboard stays populated and the coordinator sees this device online.
+        let workloads_ready = self.sync_presence(&data_dir)?;
         if paused {
             power::set_useful_work(false);
             progress::set_paused(true);
@@ -570,7 +635,9 @@ impl Coordinator {
         }
         if storage_hold {
             power::set_useful_work(false);
-            progress::waiting_for_work("Waiting to change the download folder after this unit finishes.");
+            progress::waiting_for_work(
+                "Waiting to change the download folder after this unit finishes.",
+            );
             return Ok(());
         }
         let decision = power::refresh();
@@ -582,56 +649,22 @@ impl Coordinator {
             inner.coordinator_status = decision.hold.message().to_string();
             return Ok(());
         }
+        if !workloads_ready {
+            return Ok(());
+        }
         progress::clear_activity_hold();
         progress::set_paused(false);
-        let bundle = ensure_workload_bundle(&data_dir);
         {
             let mut inner = self.lock_inner();
             if inner.paused || inner.update_hold || inner.storage_hold {
                 return Ok(());
             }
-            match bundle {
-                Ok(ready) => {
-                    inner.project_dir = Some(ready.project_dir.clone());
-                    inner.boinc_waiting = false;
-                    inner.boinc_error = None;
-                    inner.adopt_bundle_if_changed(&ready)?;
-                    inner.recover_interrupted_units();
-                    inner.requeue_download_failures()?;
-                    if ready.source.contains("coordinator-unavailable") {
-                        inner.coordinator_status =
-                            "The coordinator is temporarily unavailable, possibly during a deploy. Cached workloads are still loaded.".into();
-                    }
-                    if inner.research_cause.is_empty() {
-                        inner.research_cause = normalize_cause(&default_cause_id());
-                    } else {
-                        inner.research_cause = normalize_cause(&inner.research_cause);
-                    }
-                    inner.sync_remote()?;
-                    inner.heartbeat_remote();
-                    inner.sync_generation_from_coordinator();
-                    inner.drop_stale_remote_units();
-                    if inner.remote.is_none() && inner.units.is_empty() {
-                        let count = std::env::var("PBD_QUEUE")
-                            .ok()
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(3);
-                        inner.queue_units(count)?;
-                    }
-                }
-                Err(err) => {
-                    inner.boinc_waiting = true;
-                    inner.boinc_error = Some(err.to_string());
-                    inner.coordinator_connected = false;
-                    if coordinator_base().is_some() {
-                        inner.coordinator_status =
-                            "The coordinator is temporarily unavailable, possibly during a deploy. The runner will keep retrying.".into();
-                        inner.verification_status =
-                            "Cross-checking is paused until the coordinator is reachable again.".into();
-                    }
-                    inner.push_log(&format!("{WAITING}: {err}"));
-                    return Ok(());
-                }
+            if inner.remote.is_none() && inner.units.is_empty() {
+                let count = std::env::var("PBD_QUEUE")
+                    .ok()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(3);
+                inner.queue_units(count)?;
             }
         }
         self.refresh_quorum_batch(8)?;
@@ -673,7 +706,12 @@ impl Coordinator {
         power::reset_throttled_wait();
         let computed = Self::run_assigned_job_with_timeout(&job);
         let mut inner = self.lock_inner();
-        if computed.as_ref().err().map(|err| err.to_string().contains("unit timed out")).unwrap_or(false) {
+        if computed
+            .as_ref()
+            .err()
+            .map(|err| err.to_string().contains("unit timed out"))
+            .unwrap_or(false)
+        {
             inner.abandon_timed_out_unit(&job)?;
             inner.evict_dataset_cache();
             drop(inner);
@@ -909,6 +947,71 @@ impl Inner {
             .collect()
     }
 
+    fn status_units<'a>(&self, units: &[&'a Value]) -> Vec<&'a Value> {
+        let mut verified_seen = 0usize;
+        let mut keep_verified = vec![false; units.len()];
+        for (index, unit) in units.iter().enumerate().rev() {
+            if unit.get("status").and_then(|v| v.as_str()) == Some("verified") {
+                if verified_seen < STATUS_UNIT_LIMIT {
+                    keep_verified[index] = true;
+                    verified_seen += 1;
+                }
+            }
+        }
+        units
+            .iter()
+            .enumerate()
+            .filter(|(index, unit)| {
+                let status = unit.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                status != "verified" || keep_verified[*index]
+            })
+            .map(|(_, unit)| *unit)
+            .collect()
+    }
+
+    fn slice_unit_index(&self, cause: &str) -> HashMap<(u64, u64), &Value> {
+        let mut index = HashMap::new();
+        for unit in self.dashboard_units() {
+            if unit.get("researchCause").and_then(|v| v.as_str()) != Some(cause) {
+                continue;
+            }
+            let slice_index = unit
+                .get("slice")
+                .and_then(|slice| slice.get("index"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    unit.get("unitIndex")
+                        .and_then(|v| v.as_u64())
+                        .map(|n| n.saturating_sub(1))
+                });
+            let Some(slice_index) = slice_index else {
+                continue;
+            };
+            let tier = unit_tier(unit).unwrap_or(1) as u64;
+            index.insert((tier, slice_index), unit);
+        }
+        index
+    }
+
+    fn units_page(&self, offset: usize, limit: usize) -> Value {
+        let units = self.dashboard_units();
+        let total = units.len();
+        let limit = limit.clamp(1, UNITS_PAGE_MAX);
+        let offset = offset.min(total);
+        let page: Vec<Value> = units
+            .into_iter()
+            .skip(offset)
+            .take(limit)
+            .map(slim_dashboard_unit)
+            .collect();
+        json!({
+            "offset": offset,
+            "limit": limit,
+            "total": total,
+            "units": page,
+        })
+    }
+
     fn sync_generation_from_coordinator(&mut self) {
         let Some(client) = self.remote.clone() else {
             return;
@@ -945,7 +1048,12 @@ impl Inner {
             .manifest
             .get("sha256")
             .and_then(|v| v.as_str())
-            .or_else(|| ready.manifest.get("workload_sha256").and_then(|v| v.as_str()))
+            .or_else(|| {
+                ready
+                    .manifest
+                    .get("workload_sha256")
+                    .and_then(|v| v.as_str())
+            })
             .unwrap_or("")
             .to_string();
         let next_generation = ready
@@ -1020,7 +1128,8 @@ impl Inner {
             return;
         };
         let Some(unit_id) = self.units.iter().find_map(|unit| {
-            if unit.get("researchCause").and_then(|v| v.as_str()) != Some(self.research_cause.as_str())
+            if unit.get("researchCause").and_then(|v| v.as_str())
+                != Some(self.research_cause.as_str())
             {
                 return None;
             }
@@ -1047,7 +1156,10 @@ impl Inner {
             self.renew_pending_remote_lease();
             return Ok(());
         }
-        if self.next_assignment().is_some_and(|(_, role)| role == "verify") {
+        if self
+            .next_assignment()
+            .is_some_and(|(_, role)| role == "verify")
+        {
             return Ok(());
         }
         // Always confirm the coordinator lease before computing a remote unit.
@@ -1091,7 +1203,12 @@ impl Inner {
         if needs_register {
             let allow_switch = self.allow_cause_switch || self.registered_cause.is_none();
             let (lane, gpu_name) = crate::remote::compute_lane_for_preference(&self.preference);
-            match client.register_with_compute(&cause, allow_switch, Some(&lane), gpu_name.as_deref()) {
+            match client.register_with_compute(
+                &cause,
+                allow_switch,
+                Some(&lane),
+                gpu_name.as_deref(),
+            ) {
                 Ok(_) => {
                     self.registered_cause = Some(cause.clone());
                     self.allow_cause_switch = false;
@@ -1235,7 +1352,8 @@ impl Inner {
         if let Some(index) = self.units.iter().position(|u| {
             Self::is_remote(u)
                 && self.current_generation_unit(u)
-                && u.get("researchCause").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
+                && u.get("researchCause").and_then(|v| v.as_str())
+                    == Some(self.research_cause.as_str())
                 && u.get("status").and_then(|v| v.as_str()) == Some("quarantined")
                 && u.get("compute").map(|v| v.is_null()).unwrap_or(true)
         }) {
@@ -1256,7 +1374,9 @@ impl Inner {
                 {
                     self.coordinator_status =
                         "The coordinator leased work for a different workload bundle. Reloading before computing.".into();
-                    self.push_log("Dropped lease whose bundle generation did not match the loaded bundle");
+                    self.push_log(
+                        "Dropped lease whose bundle generation did not match the loaded bundle",
+                    );
                     return Ok(());
                 }
                 if let Some(index) = self.units.iter().position(|u| {
@@ -1625,9 +1745,10 @@ impl Inner {
             progress::waiting_for_work(&self.download_retry_message());
             return;
         }
-        let pending = self.units.iter().any(|unit| {
-            unit.get("status").and_then(|v| v.as_str()) == Some("awaiting_quorum")
-        });
+        let pending = self
+            .units
+            .iter()
+            .any(|unit| unit.get("status").and_then(|v| v.as_str()) == Some("awaiting_quorum"));
         if pending {
             progress::waiting_for_confirmation();
         } else if self.boinc_waiting {
@@ -1777,9 +1898,11 @@ impl Inner {
             .and_then(|active| active.get("unitId"))
             .and_then(|v| v.as_str())
         {
-            if let Some(unit) = self.dashboard_units().into_iter().find(|unit| {
-                unit.get("unitId").and_then(|v| v.as_str()) == Some(active_id)
-            }) {
+            if let Some(unit) = self
+                .dashboard_units()
+                .into_iter()
+                .find(|unit| unit.get("unitId").and_then(|v| v.as_str()) == Some(active_id))
+            {
                 if unit_tier(unit) == Some(tier) {
                     if let Some(index) = unit
                         .get("slice")
@@ -2214,7 +2337,9 @@ impl Inner {
             .to_string();
         let started = now_ms();
         if Self::is_remote(&unit) && !self.current_generation_unit(&unit) {
-            return Err(anyhow!("refusing to execute a remote unit from an older bundle generation"));
+            return Err(anyhow!(
+                "refusing to execute a remote unit from an older bundle generation"
+            ));
         }
         self.units[index]["status"] = json!(if role == "verify" {
             "verifying"
@@ -2253,8 +2378,13 @@ impl Inner {
         progress::begin_unit(
             &unit_id,
             &cause,
-            unit.get("researchLabel").and_then(|v| v.as_str()).unwrap_or(""),
-            labels.get("studyTitle").and_then(|v| v.as_str()).unwrap_or(""),
+            unit.get("researchLabel")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
+            labels
+                .get("studyTitle")
+                .and_then(|v| v.as_str())
+                .unwrap_or(""),
             &slice_label,
             role,
             &lane,
@@ -2307,9 +2437,11 @@ impl Inner {
 
     fn abandon_timed_out_unit(&mut self, job: &AssignedJob) -> Result<()> {
         let unit_id = job.unit_id.clone();
-        if let Some(index) = self.units.iter().position(|unit| {
-            unit.get("unitId").and_then(|v| v.as_str()) == Some(unit_id.as_str())
-        }) {
+        if let Some(index) = self
+            .units
+            .iter()
+            .position(|unit| unit.get("unitId").and_then(|v| v.as_str()) == Some(unit_id.as_str()))
+        {
             self.units[index]["status"] = json!("abandoned");
             self.units[index]["abandonReason"] = json!("timeout");
         }
@@ -2321,10 +2453,11 @@ impl Inner {
         self.leased_unit_id = None;
         self.active = None;
         progress::fail_unit(&format!("{unit_id} timed out and was released."));
-        self.coordinator_status = format!(
-            "{unit_id} timed out and was released so this device can take other work."
-        );
-        self.push_log(&format!("{unit_id} timed out; released the lease and moved on"));
+        self.coordinator_status =
+            format!("{unit_id} timed out and was released so this device can take other work.");
+        self.push_log(&format!(
+            "{unit_id} timed out; released the lease and moved on"
+        ));
         self.save()?;
         Ok(())
     }
@@ -2387,7 +2520,8 @@ impl Inner {
                         )?;
                         progress::begin_submit();
                         let result_bytes = crate::result_upload::canonical_result_bytes(&output);
-                        let upload = if result_bytes.len() > crate::result_upload::RESULT_MAX_BYTES {
+                        let upload = if result_bytes.len() > crate::result_upload::RESULT_MAX_BYTES
+                        {
                             self.push_log(&format!(
                                 "{unit_id} result is {} bytes; submitting the hash only (limit {})",
                                 result_bytes.len(),
@@ -2489,7 +2623,9 @@ impl Inner {
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     if compute_hash != digest {
-                        progress::fail_unit("The second check did not match, so this unit was set aside.");
+                        progress::fail_unit(
+                            "The second check did not match, so this unit was set aside.",
+                        );
                         self.quarantine(
                             index,
                             "duplicate_mismatch",
@@ -2545,9 +2681,10 @@ impl Inner {
                 }
             }
         }
-        let unit = self.units.iter().find(|unit| {
-            unit.get("unitId").and_then(|v| v.as_str()) == Some(unit_id.as_str())
-        });
+        let unit = self
+            .units
+            .iter()
+            .find(|unit| unit.get("unitId").and_then(|v| v.as_str()) == Some(unit_id.as_str()));
         let slice_label = unit
             .and_then(|unit| {
                 unit.get("slice")
@@ -2557,10 +2694,8 @@ impl Inner {
                     .map(|s| s.to_string())
             })
             .unwrap_or_else(|| unit_id.clone());
-        let awaiting = unit
-            .and_then(|u| u.get("status"))
-            .and_then(|v| v.as_str())
-            == Some("awaiting_quorum");
+        let awaiting =
+            unit.and_then(|u| u.get("status")).and_then(|v| v.as_str()) == Some("awaiting_quorum");
         if succeeded {
             progress::complete_unit(&unit_id, &slice_label, elapsed, awaiting);
         } else {
@@ -2595,7 +2730,10 @@ impl Inner {
         ) {
             Ok(lease) if lease.work_unit_id == unit_id => {
                 self.leased_unit_id = Some(unit_id.to_string());
-                let result_path = self.data_dir.join("results").join(format!("{unit_id}.json"));
+                let result_path = self
+                    .data_dir
+                    .join("results")
+                    .join(format!("{unit_id}.json"));
                 let upload = crate::result_upload::load_result_file(&result_path)
                     .ok()
                     .and_then(|value| crate::result_upload::prepare_upload(&value).ok())
@@ -2779,7 +2917,11 @@ impl Inner {
                 keep.push(unit);
                 continue;
             }
-            let unit_id = unit.get("unitId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let unit_id = unit
+                .get("unitId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             let stored_reason = unit
                 .get("quarantineReason")
                 .and_then(|v| v.as_str())
@@ -2855,16 +2997,22 @@ impl Inner {
             .iter()
             .map(|c| self.dashboard_catalog(&c.id, &c.cause, c.id == self.research_cause))
             .collect();
+        let dashboard_units = self.dashboard_units();
+        let units_total = dashboard_units.len();
         let units: Vec<Value> = self
-            .dashboard_units()
+            .status_units(&dashboard_units)
             .into_iter()
             .map(slim_dashboard_unit)
             .collect();
+        let units_truncated = units_total > units.len();
         let catalog_complete = catalogs
             .iter()
             .map(|catalog| {
                 let size = catalog.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-                let verified = catalog.get("verified").and_then(|v| v.as_u64()).unwrap_or(0);
+                let verified = catalog
+                    .get("verified")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
                 (
                     catalog
                         .get("id")
@@ -2875,9 +3023,9 @@ impl Inner {
                 )
             })
             .collect::<serde_json::Map<_, _>>();
-        let active_catalog = catalogs
-            .iter()
-            .find(|catalog| catalog.get("id").and_then(|v| v.as_str()) == Some(self.research_cause.as_str()));
+        let active_catalog = catalogs.iter().find(|catalog| {
+            catalog.get("id").and_then(|v| v.as_str()) == Some(self.research_cause.as_str())
+        });
         let catalog_tier = active_catalog
             .and_then(|catalog| catalog.get("tierLabel").and_then(|v| v.as_str()))
             .unwrap_or("Tier 1")
@@ -2973,12 +3121,25 @@ impl Inner {
             "coordinatorCatalog": self.coordinator_configured(),
             "catalogs": catalogs,
             "units": units,
+            "unitsTotal": units_total,
+            "unitsTruncated": units_truncated,
             "legacyLocalUnits": if self.coordinator_configured() {
                 json!(self.units.iter().filter(|unit| !Self::is_remote(unit)).count())
             } else {
                 json!(0)
             },
-            "ledger": self.ledger.entries.iter().rev().take(100).cloned().collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>(),
+            "ledger": self
+                .ledger
+                .entries
+                .iter()
+                .rev()
+                .take(STATUS_LEDGER_LIMIT)
+                .map(slim_dashboard_ledger_entry)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>(),
+            "ledgerTruncated": self.ledger.entries.len() > STATUS_LEDGER_LIMIT,
             "ledgerLength": self.ledger.entries.len(),
             "ledgerTip": self.ledger.last_hash(),
             "coordinatorLogs": self.logs.iter().rev().take(40).cloned().collect::<Vec<_>>(),
@@ -3022,7 +3183,11 @@ impl Inner {
         } else if include_slices {
             verified_slice_count(&slices, &self.dashboard_units(), cause_id)
         } else {
-            verified_slice_count(&self.active_slices(cause_id), &self.dashboard_units(), cause_id)
+            verified_slice_count(
+                &self.active_slices(cause_id),
+                &self.dashboard_units(),
+                cause_id,
+            )
         };
         let tier = if self.coordinator_configured() {
             self.current_coordinator_tier(cause_id)
@@ -3052,13 +3217,32 @@ impl Inner {
             },
             "mapScope": if self.coordinator_configured() { "device" } else { "local" },
             "slices": if include_slices {
-                slices.iter().enumerate().map(|(index, s)| json!({
-                    "index": s.get("index").cloned().unwrap_or(json!(index)),
-                    "id": s.get("id"),
-                    "label": s.get("label"),
-                    "progress": s.get("progress"),
-                    "tier": s.get("tier").cloned().unwrap_or(json!(tier)),
-                })).collect::<Vec<_>>()
+                let unit_index = self.slice_unit_index(cause_id);
+                slices.iter().enumerate().map(|(index, s)| {
+                    let slice_index = s.get("index").and_then(|v| v.as_u64()).unwrap_or(index as u64);
+                    let slice_tier = s.get("tier").and_then(|v| v.as_u64()).unwrap_or(tier as u64);
+                    let unit = unit_index.get(&(slice_tier, slice_index)).copied();
+                    json!({
+                        "index": slice_index,
+                        "id": s.get("id"),
+                        "label": s.get("label"),
+                        "progress": s.get("progress"),
+                        "tier": slice_tier,
+                        "unitId": unit.and_then(|u| u.get("unitId")).cloned().unwrap_or(Value::Null),
+                        "status": unit.and_then(|u| u.get("status")).cloned().unwrap_or(Value::Null),
+                        "displayStatus": unit
+                            .and_then(|u| u.get("status"))
+                            .and_then(|v| v.as_str())
+                            .map(display_status)
+                            .unwrap_or(""),
+                        "resultSummary": unit.and_then(|u| u.get("resultSummary")).cloned().unwrap_or(Value::Null),
+                        "elapsedMs": unit
+                            .and_then(|u| u.get("compute"))
+                            .and_then(|c| c.get("elapsedMs"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                    })
+                }).collect::<Vec<_>>()
             } else {
                 Vec::<Value>::new()
             },
@@ -3112,7 +3296,10 @@ fn catalog_progress_text(catalog: Option<&Value>, coordinator: bool) -> String {
     let Some(catalog) = catalog else {
         return "0 of 0 verified".into();
     };
-    let verified = catalog.get("verified").and_then(|v| v.as_u64()).unwrap_or(0);
+    let verified = catalog
+        .get("verified")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
     let total = catalog.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
     let pending = catalog.get("pending").and_then(|v| v.as_u64()).unwrap_or(0);
     let tier = catalog
@@ -3122,7 +3309,10 @@ fn catalog_progress_text(catalog: Option<&Value>, coordinator: bool) -> String {
     if total > 0 && verified >= total {
         format!("Catalog complete: {verified}/{total} slices processed")
     } else if coordinator {
-        let tier_size = catalog.get("tierSize").and_then(|v| v.as_u64()).unwrap_or(0);
+        let tier_size = catalog
+            .get("tierSize")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let mut text = format!(
             "All tiers · {verified} of {total} verified by the coordinator · current tier: {tier}"
         );
@@ -3246,6 +3436,26 @@ fn display_status(status: &str) -> &'static str {
     }
 }
 
+fn slim_dashboard_ledger_entry(entry: &crate::ledger::LedgerEntry) -> Value {
+    let payload = &entry.payload;
+    json!({
+        "seq": entry.seq,
+        "ts": entry.ts,
+        "type": entry.kind,
+        "payload": {
+            "unitId": payload.get("unitId").cloned().unwrap_or(Value::Null),
+            "role": payload.get("role").cloned().unwrap_or(Value::Null),
+            "sha256": payload.get("sha256").cloned().unwrap_or(Value::Null),
+            "credits": payload.get("credits").cloned().unwrap_or(Value::Null),
+            "usd": payload.get("usd").cloned().unwrap_or(Value::Null),
+            "reason": payload.get("reason").cloned().unwrap_or(Value::Null),
+            "researchCause": payload.get("researchCause").cloned().unwrap_or(Value::Null),
+        },
+        "prevHash": entry.prev_hash,
+        "hash": entry.hash,
+    })
+}
+
 fn slim_dashboard_unit(unit: &Value) -> Value {
     let status = unit.get("status").and_then(|v| v.as_str()).unwrap_or("");
     let mut slice = unit.get("slice").cloned().unwrap_or(Value::Null);
@@ -3259,7 +3469,10 @@ fn slim_dashboard_unit(unit: &Value) -> Value {
             slice["tier"] = json!(tier);
         }
     }
-    let cause_id = unit.get("researchCause").and_then(|v| v.as_str()).unwrap_or("");
+    let cause_id = unit
+        .get("researchCause")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let labels = unit_labels(cause_id, unit);
     json!({
         "unitId": unit.get("unitId"),
@@ -3496,7 +3709,10 @@ mod finished_cause_cleanup_tests {
 
         assert!(epilepsy.exists(), "active unfinished cause datasets stay");
         assert!(!parkinsons.exists(), "exhausted cause datasets are deleted");
-        assert!(lung.exists(), "open-unit files stay even after the cause catalog is done");
+        assert!(
+            lung.exists(),
+            "open-unit files stay even after the cause catalog is done"
+        );
 
         match previous_url {
             Some(value) => std::env::set_var("PBD_BOINC_SERVER_URL", value),

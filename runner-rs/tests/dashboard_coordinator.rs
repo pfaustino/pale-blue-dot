@@ -15,7 +15,11 @@ fn guard() -> std::sync::MutexGuard<'static, ()> {
 }
 
 fn write_state(dir: &std::path::Path, state: Value) {
-    fs::write(dir.join("state.json"), serde_json::to_string_pretty(&state).unwrap()).unwrap();
+    fs::write(
+        dir.join("state.json"),
+        serde_json::to_string_pretty(&state).unwrap(),
+    )
+    .unwrap();
 }
 
 fn leftover_local_state(slice: &Value) -> Value {
@@ -229,8 +233,19 @@ fn large_legacy_state_status_stays_responsive() {
     let started = Instant::now();
     let status = coordinator.status();
     let elapsed = started.elapsed();
-    assert_eq!(status["units"].as_array().unwrap().len(), 2000);
+    assert_eq!(status["unitsTotal"], 2000);
+    assert_eq!(status["unitsTruncated"], true);
+    assert!(status["units"].as_array().unwrap().len() <= 80);
     assert!(status["units"][0].get("sweep").is_none());
+    let encoded = serde_json::to_vec(&status).unwrap();
+    assert!(
+        encoded.len() < 1_500_000,
+        "capped status payload was {} bytes",
+        encoded.len()
+    );
+    let page = coordinator.units_page(0, 50);
+    assert_eq!(page["total"], 2000);
+    assert_eq!(page["units"].as_array().unwrap().len(), 50);
     assert!(
         elapsed.as_millis() < 3000,
         "large local status took {elapsed:?}"
@@ -323,15 +338,20 @@ fn coordinator_units_without_slice_tier_use_the_unit_id() {
     let status = coordinator.status();
     std::env::remove_var("PBD_BOINC_SERVER_URL");
     assert_eq!(status["units"][0]["slice"]["tier"], 2);
-    assert_eq!(status["catalogs"].as_array().unwrap().iter().find(|c| c["id"] == "epilepsy").unwrap()["tier"], 2);
+    assert_eq!(
+        status["catalogs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["id"] == "epilepsy")
+            .unwrap()["tier"],
+        2
+    );
     assert!(status["catalogProgress"]
         .as_str()
         .unwrap()
         .contains("current tier:"));
-    assert!(status["catalogProgress"]
-        .as_str()
-        .unwrap()
-        .contains("686"));
+    assert!(status["catalogProgress"].as_str().unwrap().contains("686"));
 }
 
 #[test]
@@ -376,12 +396,18 @@ fn coordinator_slice_map_orders_tiles_by_index_and_caps_large_tiers() {
         .find(|catalog| catalog["id"] == "epilepsy")
         .unwrap();
     let slices = epilepsy["slices"].as_array().unwrap();
-    let indexes: Vec<u64> = slices.iter().map(|slice| slice["index"].as_u64().unwrap()).collect();
+    let indexes: Vec<u64> = slices
+        .iter()
+        .map(|slice| slice["index"].as_u64().unwrap())
+        .collect();
     assert_eq!(indexes, (0..indexes.len() as u64).collect::<Vec<_>>());
     assert_eq!(slices[1]["id"], "unit-slice-1");
     assert_eq!(slices[3]["id"], "unit-slice-3");
     assert_eq!(slices[5]["id"], "unit-slice-5");
-    assert!(epilepsy["mapLabel"].as_str().unwrap().contains("This device"));
+    assert!(epilepsy["mapLabel"]
+        .as_str()
+        .unwrap()
+        .contains("This device"));
 
     let mut large = leftover_local_state(&json!({"id": "legacy", "index": 0}));
     large["units"].as_array_mut().unwrap().push(json!({
@@ -414,7 +440,10 @@ fn coordinator_slice_map_orders_tiles_by_index_and_caps_large_tiers() {
     let slices = epilepsy["slices"].as_array().unwrap();
     assert!(slices.len() <= 2048, "map has {} tiles", slices.len());
     assert!(slices.iter().any(|slice| slice["index"] == 10000));
-    let indexes: Vec<u64> = slices.iter().map(|slice| slice["index"].as_u64().unwrap()).collect();
+    let indexes: Vec<u64> = slices
+        .iter()
+        .map(|slice| slice["index"].as_u64().unwrap())
+        .collect();
     let mut ordered = indexes.clone();
     ordered.sort_unstable();
     assert_eq!(indexes, ordered);
