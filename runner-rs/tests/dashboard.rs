@@ -149,6 +149,8 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(app_js.contains("/api/research-cause"));
     assert!(app_js.contains("/api/power-settings"));
     assert!(app_js.contains("renderPowerSettings"));
+    assert!(app_js.contains("activityHold"));
+    assert!(app_js.contains("holdMessage"));
     assert!(app_js.contains("/api/storage/change"));
     assert!(html.contains("Change folder"));
     assert!(html.contains("Storage location"));

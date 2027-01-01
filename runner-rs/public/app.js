@@ -597,11 +597,14 @@ function render(status) {
   const liveState = document.getElementById("liveState");
   const activeEmpty = document.getElementById("activeEmpty");
   const activeBody = document.getElementById("activeBody");
+  const holdMessage = (status.power && status.power.holdMessage) || "";
   if (!status.active) {
-    liveState.textContent = status.paused ? "paused" : "idle";
-    liveState.className = "pill" + (status.paused ? " pause" : "");
+    liveState.textContent = status.paused ? "paused" : holdMessage ? "held" : "idle";
+    liveState.className = "pill" + (status.paused || holdMessage ? " pause" : "");
     activeEmpty.classList.remove("hidden");
-    if (status.boincWaiting) {
+    if (holdMessage) {
+      activeEmpty.textContent = holdMessage;
+    } else if (status.boincWaiting) {
       activeEmpty.textContent = status.boincStatus || "Waiting for BOINC scheduling server";
     } else if (lane.selected && lane.selected.waiting) {
       activeEmpty.textContent = lane.selected.reason;
@@ -622,8 +625,8 @@ function render(status) {
     activeBody.classList.add("hidden");
   } else {
     const a = status.active;
-    liveState.textContent = status.paused ? "paused" : a.role;
-    liveState.className = "pill " + (status.paused ? "pause" : "run");
+    liveState.textContent = status.paused ? "paused" : holdMessage || a.role;
+    liveState.className = "pill " + (status.paused || holdMessage ? "pause" : "run");
     activeEmpty.classList.add("hidden");
     activeBody.classList.remove("hidden");
     kv(document.getElementById("activeMeta"), [
@@ -745,8 +748,12 @@ function renderLiveProgress(live) {
   study.textContent = live.sliceLabel || live.studyTitle || live.detail || "Waiting for the next work unit.";
   const holdMessage = live.activityHold ? (live.phaseLabel || live.detail) : "";
   phaseEl.textContent = holdMessage || live.phaseLabel || "Waiting for work";
-  phaseEl.className = "pill" + (live.paused ? " pause" : busy ? " run" : "");
-  pulse.className = "pulse-dot" + (busy && !live.paused ? "" : " idle");
+  phaseEl.className = "pill" + (live.paused || live.activityHold ? " pause" : busy ? " run" : "");
+  pulse.className = "pulse-dot" + (busy && !live.paused && !live.activityHold ? "" : " idle");
+  if (holdMessage) {
+    title.textContent = holdMessage;
+    study.textContent = live.sliceLabel || live.studyTitle || "Lending will resume when this computer is free.";
+  }
   pulse.dataset.pulse = String(live.pulse || 0);
 
   const current = phaseIndex(live.phase);
