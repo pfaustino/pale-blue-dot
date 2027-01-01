@@ -130,7 +130,7 @@ which of those has been run.
 
 - [x] Design docs: spec, architecture, economics, trust, legal, roadmap
 - [x] One-page researcher offer (`PILOT-OFFER.md`)
-- [ ] List of ten researcher names
+- [x] List of ten researcher names (`RESEARCHERS.md`)
 - [x] BOINC verdict, including the sandbox gap (`BOINC-VERDICT.md`)
 - [x] Phase 0.5 harness (`boinc-pilot/`)
 - [x] Live BOINC quorum on a stock server
