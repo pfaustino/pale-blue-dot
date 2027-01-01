@@ -10,6 +10,7 @@ use crate::jobs::{finish_job, prepare_job};
 use crate::kernels;
 use crate::ledger::Ledger;
 use crate::paths::{offline, resolve_data_dir};
+use crate::power::{self, PowerSettings};
 use crate::progress;
 use crate::project::{self, cause_by_id, default_cause_id, normalize_cause, rollover_order};
 use crate::remote::{coordinator_base, LeaseGuard, RemoteClient, RemoteError};
@@ -68,6 +69,7 @@ struct Inner {
     storage_hold: bool,
     last_heartbeat_ms: u64,
     leased_unit_id: Option<String>,
+    power_settings: PowerSettings,
 }
 
 impl Coordinator {
@@ -110,8 +112,10 @@ impl Coordinator {
             storage_hold: false,
             last_heartbeat_ms: 0,
             leased_unit_id: None,
+            power_settings: PowerSettings::from_json(&json!({})),
         };
         inner.load_state();
+        power::apply_settings(inner.power_settings.clone());
         inner.remember_configured_coordinator();
         if inner.ledger.entries.is_empty() {
             inner.ledger.append(
@@ -438,13 +442,25 @@ impl Coordinator {
     pub fn pause(&self) -> Value {
         let mut inner = self.lock_inner();
         inner.paused = true;
+        power::set_user_paused(true);
+        power::set_useful_work(false);
         inner.status_now()
     }
 
     pub fn resume(&self) -> Value {
         let mut inner = self.lock_inner();
         inner.paused = false;
+        power::set_user_paused(false);
         inner.status_now()
+    }
+
+    pub fn set_power_settings(&self, patch: &Value) -> Result<Value> {
+        let mut inner = self.lock_inner();
+        inner.power_settings.apply_patch(patch);
+        inner.save()?;
+        power::apply_settings(inner.power_settings.clone());
+        inner.push_log("Power and comfort settings updated");
+        Ok(inner.status_now())
     }
 
     pub fn set_continuous(&self, enabled: bool) -> Result<Value> {
@@ -506,18 +522,32 @@ impl Coordinator {
             let inner = self.lock_inner();
             (inner.paused, inner.update_hold, inner.storage_hold, inner.data_dir.clone())
         };
+        power::set_user_paused(paused);
         if paused {
+            power::set_useful_work(false);
             progress::set_paused(true);
             return Ok(());
         }
         if update_hold {
+            power::set_useful_work(false);
             progress::waiting_for_work("Waiting to install an update after this unit finishes.");
             return Ok(());
         }
         if storage_hold {
+            power::set_useful_work(false);
             progress::waiting_for_work("Waiting to change the download folder after this unit finishes.");
             return Ok(());
         }
+        let decision = power::refresh();
+        if !decision.work_allowed() {
+            power::set_useful_work(false);
+            progress::set_activity_hold(decision.hold.message());
+            let mut inner = self.lock_inner();
+            inner.renew_pending_remote_lease();
+            inner.coordinator_status = decision.hold.message().to_string();
+            return Ok(());
+        }
+        progress::clear_activity_hold();
         progress::set_paused(false);
         let bundle = ensure_workload_bundle(&data_dir);
         {
@@ -574,6 +604,14 @@ impl Coordinator {
         if inner.paused || inner.update_hold || inner.storage_hold {
             return Ok(());
         }
+        let decision = power::refresh();
+        if !decision.work_allowed() {
+            power::set_useful_work(false);
+            progress::set_activity_hold(decision.hold.message());
+            inner.renew_pending_remote_lease();
+            inner.coordinator_status = decision.hold.message().to_string();
+            return Ok(());
+        }
         if inner.download_retry_waiting() {
             inner.renew_pending_remote_lease();
             inner.coordinator_status = inner.download_retry_message();
@@ -586,14 +624,17 @@ impl Coordinator {
             inner.advance_continuous()?;
         }
         let Some((index, role)) = inner.next_assignment() else {
+            power::set_useful_work(false);
             inner.note_live_idle();
             return Ok(());
         };
+        power::set_useful_work(true);
         dataset_cache::protect_units(&inner.data_dir, &inner.units);
         let _ = dataset_cache::prepare_for_download(&inner.data_dir, 0);
         let mut job = inner.begin_execute(index, &role)?;
         let lease_guard = job.take_lease_guard();
         drop(inner);
+        power::reset_throttled_wait();
         let computed = Self::run_assigned_job_with_timeout(&job);
         let mut inner = self.lock_inner();
         if computed.as_ref().err().map(|err| err.to_string().contains("unit timed out")).unwrap_or(false) {
@@ -621,14 +662,19 @@ impl Coordinator {
             .unwrap_or_else(|_| Err(anyhow!("compute panicked")));
             let _ = tx.send(result);
         });
-        match rx.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(anyhow!(
-                "unit timed out after {}s",
-                timeout.as_secs()
-            )),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                Err(anyhow!("compute worker stopped before returning a result"))
+        let started = std::time::Instant::now();
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(250)) {
+                Ok(result) => return result,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(anyhow!("compute worker stopped before returning a result"));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let held = power::throttled_wait();
+                    if started.elapsed().saturating_sub(held) >= timeout {
+                        return Err(anyhow!("unit timed out after {}s", timeout.as_secs()));
+                    }
+                }
             }
         }
     }
@@ -671,6 +717,7 @@ impl Coordinator {
         let uniform = params_bytes(&prepared.params);
         let resident_key = prepared.resident_key.clone();
         let shader_id = prepared.shader_id.clone();
+        crate::power::wait_while_throttled();
         let gpu_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let mut gpu = global_gpu();
             let gpu = gpu.as_mut().ok_or_else(|| anyhow!("GPU missing"))?;
@@ -1418,6 +1465,9 @@ impl Inner {
                 if let Some(p) = state.get("preference").and_then(|v| v.as_str()) {
                     self.preference = p.to_string();
                 }
+                if let Some(power) = state.get("powerSettings") {
+                    self.power_settings = PowerSettings::from_json(power);
+                }
                 if let Some(map) = state.get("causeCursors").and_then(|v| v.as_object()) {
                     for (k, v) in map {
                         self.cause_cursors
@@ -1474,6 +1524,7 @@ impl Inner {
             "researchCause": self.research_cause,
             "continuous": self.continuous,
             "preference": self.preference,
+            "powerSettings": self.power_settings.to_json(),
             "causeCursors": self.cause_cursors,
             "catalogComplete": self.catalog_complete,
             "causeTiers": self.cause_tiers,
@@ -1497,6 +1548,11 @@ impl Inner {
     fn note_live_idle(&self) {
         if self.paused {
             progress::set_paused(true);
+            return;
+        }
+        let hold = power::hold_reason_now();
+        if hold != crate::power::HoldReason::None {
+            progress::set_activity_hold(hold.message());
             return;
         }
         if self.download_retry_waiting() {
@@ -2772,6 +2828,7 @@ impl Inner {
             "sandbox": {"mode": "native", "label": "Native Rust runner", "docker": false, "dockerGpu": false},
             "limits": {"cpus": rayon::current_num_threads(), "memoryMb": 512, "pidsLimit": 64},
             "paused": self.paused,
+            "power": power::status_json(),
             "continuous": self.continuous,
             "queueDrained": false,
             "preset": std::env::var("PBD_PRESET").unwrap_or_else(|_| "demo".into()),

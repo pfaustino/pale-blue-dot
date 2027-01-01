@@ -124,6 +124,7 @@ impl GpuCompute {
         if !self.available {
             return Err(anyhow!("GPU adapter is unavailable"));
         }
+        crate::power::wait_while_throttled();
         let device = self.device.as_ref().unwrap();
         let queue = self.queue.as_ref().unwrap();
         let binding_limit = device.limits().max_storage_buffer_binding_size as usize;

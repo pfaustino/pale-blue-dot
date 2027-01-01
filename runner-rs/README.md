@@ -64,6 +64,28 @@ Useful environment variables match the Node runner: `PBD_DATA_DIR`,
 `PBD_OFFLINE`, `PBD_BOINC_SERVER_URL`, `PBD_BOINC_MANIFEST_URL`,
 `PBD_RESEARCH_CAUSE`, `PBD_COMPUTE_LANE`, `PBD_FIXTURE_DIR`.
 
+## Power and comfort
+
+The dashboard **Power and comfort** card stores these settings in
+`state.json`. Defaults:
+
+- Keep this computer awake while work is running, when plugged in: **on**.
+  Windows uses a system wake request and does **not** keep the display on.
+  The wake lock is released when lending is paused, when the runner is idle
+  with no work, and when the app exits.
+- Also keep awake on battery: **off**. A laptop on battery may sleep.
+- Keep working on battery: **off**. Heavy CPU/GPU work waits until the
+  machine is plugged in, unless you turn this on.
+- Pause while I'm using this computer: **on**. Recent mouse or keyboard
+  input pauses new work and eases off CPU/GPU between compute chunks so the
+  machine stays responsive. Full speed resumes after **2 minutes** of no
+  input (adjustable from 1 to 30 minutes). The current research cause does
+  not change. An in-flight GPU dispatch is allowed to finish; leases keep
+  renewing while work is held.
+
+Non-Windows builds compile the same settings and dashboard; OS wake-lock
+and idle detection are no-ops there.
+
 Downloaded research datasets are a re-downloadable cache, not installer
 payload. The runner keeps that cache under `PBD_DATASET_CACHE_GB` (default
 20). Least-recently-used files are removed before a download and after each

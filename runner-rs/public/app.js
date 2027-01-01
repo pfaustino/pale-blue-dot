@@ -119,6 +119,22 @@ document.getElementById("laneForm").addEventListener("submit", async (ev) => {
   await refresh();
 });
 
+const powerForm = document.getElementById("powerForm");
+if (powerForm) {
+  powerForm.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const minutes = Number(document.getElementById("idleResumeMinutes").value) || 2;
+    await post("/api/power-settings", {
+      keepAwakePluggedIn: document.getElementById("keepAwakePluggedIn").checked,
+      keepAwakeOnBattery: document.getElementById("keepAwakeOnBattery").checked,
+      runOnBattery: document.getElementById("runOnBattery").checked,
+      pauseWhileInUse: document.getElementById("pauseWhileInUse").checked,
+      idleResumeSeconds: Math.round(minutes * 60),
+    });
+    await refresh();
+  });
+}
+
 async function startUpdate() {
   await post("/api/update/apply");
   await refresh();
@@ -439,6 +455,34 @@ function renderGpuReadout(status) {
   }
 }
 
+function renderPowerSettings(status) {
+  const power = status.power || {};
+  const settings = power.settings || {};
+  const statusEl = document.getElementById("powerStatus");
+  if (statusEl) {
+    const hold = power.holdMessage || (power.holdingWork ? "Paused" : "Running when work is available");
+    kv(statusEl, [
+      ["Right now", hold || (power.keepAwake ? "Keeping this computer awake while work runs" : "Ready")],
+      ["Power", power.onBattery ? "On battery" : "Plugged in"],
+      ["Sleep", power.wakeLockHeld || power.keepAwake ? "Staying awake while work runs" : "Can sleep when idle"],
+    ]);
+  }
+  const focused = document.activeElement;
+  const setCheck = (id, value) => {
+    const el = document.getElementById(id);
+    if (el && focused !== el) el.checked = Boolean(value);
+  };
+  setCheck("keepAwakePluggedIn", settings.keepAwakePluggedIn !== false);
+  setCheck("keepAwakeOnBattery", settings.keepAwakeOnBattery === true);
+  setCheck("runOnBattery", settings.runOnBattery === true);
+  setCheck("pauseWhileInUse", settings.pauseWhileInUse !== false);
+  const idleInput = document.getElementById("idleResumeMinutes");
+  if (idleInput && focused !== idleInput) {
+    const secs = Number(settings.idleResumeSeconds || power.idleResumeSeconds || 120);
+    idleInput.value = String(Math.max(1, Math.round(secs / 60)));
+  }
+}
+
 function render(status) {
   renderGpuReadout(status);
   renderProgress(status);
@@ -502,6 +546,8 @@ function render(status) {
   const sliceLine = document.getElementById("researchSlice");
   if (sliceLine) sliceLine.textContent = status.catalogProgress || "";
 
+  renderPowerSettings(status);
+
   kv(document.getElementById("sandbox"), [
     ["Mode", status.sandbox.mode === "docker" ? "Docker --network=none" : "Local Process"],
     ["Network", status.sandbox.mode === "docker" ? "none" : "host process (no container)"],
@@ -554,7 +600,8 @@ function render(status) {
   pauseBtn.dataset.paused = status.paused ? "1" : "0";
   pauseBtn.textContent = status.paused ? "Resume" : "Pause";
   pauseBtn.className = "btn " + (status.paused ? "resume" : "pause");
-  if (window.PBDWebGPU) window.PBDWebGPU.setPaused(status.paused);
+  const holdingWork = Boolean(status.power && status.power.holdingWork);
+  if (window.PBDWebGPU) window.PBDWebGPU.setPaused(status.paused || holdingWork);
 
   const continuousBtn = document.getElementById("continuousBtn");
   continuousBtn.dataset.enabled = status.continuous ? "1" : "0";
@@ -722,7 +769,8 @@ function renderLiveProgress(live) {
     ? "Now working on " + (live.researchLabel || live.studyTitle || "this work unit")
     : "Now working on";
   study.textContent = live.sliceLabel || live.studyTitle || live.detail || "Waiting for the next work unit.";
-  phaseEl.textContent = live.phaseLabel || "Waiting for work";
+  const holdMessage = live.activityHold ? (live.phaseLabel || live.detail) : "";
+  phaseEl.textContent = holdMessage || live.phaseLabel || "Waiting for work";
   phaseEl.className = "pill" + (live.paused ? " pause" : busy ? " run" : "");
   pulse.className = "pulse-dot" + (busy && !live.paused ? "" : " idle");
   pulse.dataset.pulse = String(live.pulse || 0);
@@ -849,7 +897,7 @@ async function boot() {
     setInterval(() => window.PBDWebGPU.hello(), 1500);
     setInterval(async () => {
       const status = await refresh();
-      window.PBDWebGPU.setPaused(status.paused);
+      window.PBDWebGPU.setPaused(status.paused || (status.power && status.power.holdingWork));
       await window.PBDWebGPU.pump(() => Promise.resolve(status));
     }, 300);
   }

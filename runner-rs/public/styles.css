@@ -246,6 +246,8 @@ td { white-space: normal; }
   color: var(--muted);
   font-size: 13px;
 }
+.power-settings { flex-direction: column; align-items: stretch; }
+.power-settings .update-toggle { max-width: 42rem; }
 .limits input {
   background: #08141c;
   color: var(--text);
