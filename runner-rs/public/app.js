@@ -333,20 +333,15 @@ function renderProgress(status) {
   const total = activeCatalog.size || 0;
   const pct = total ? Math.round((verified / total) * 1000) / 10 : 0;
   const noun = (activeCause && activeCause.noun) || "slices";
-  document.getElementById("heroTitle").textContent = (activeCatalog.cause || "Research") + " progress";
+  document.getElementById("heroTitle").textContent = (activeCatalog.cause || "Research") + " is " + Math.round(pct) + "% complete";
   if (status.coordinatorCatalog) {
     const tierSize = activeCatalog.tierSize != null ? Number(activeCatalog.tierSize) : (activeCatalog.slices || []).length;
     document.getElementById("heroMeta").textContent =
-      "All tiers · " + verified + " of " + total + " " + noun + " verified by the coordinator · " +
-      pct.toFixed(1) + "% · current tier: " + (activeCatalog.tierLabel || status.catalogTier || "Tier 1") +
-      (tierSize && String(activeCatalog.tierLabel || "").indexOf(String(tierSize)) === -1
-        ? " (" + tierSize + " " + noun + ")"
-        : "") +
-      (pending ? " · this device: " + pending + " waiting for confirmation" : "");
+      verified + " of " + total + " " + noun + " verified" +
+      (pending ? " · " + pending + " waiting for confirmation" : "");
   } else {
     document.getElementById("heroMeta").textContent =
-      (status.catalogTier || activeCatalog.tierLabel || "Tier 1") + " · " +
-      verified + " of " + total + " " + noun + " · " + pct.toFixed(1) + "%";
+      verified + " of " + total + " " + noun + " verified";
   }
   const sliceMapTitle = document.getElementById("sliceMapTitle");
   if (sliceMapTitle) {
@@ -527,12 +522,137 @@ function renderPowerSettings(status) {
   }
 }
 
+let lastStatus = null;
+
+function glanceFrom(status, live) {
+  if (!status) {
+    return {
+      key: "offline",
+      label: "Offline",
+      title: "Can't reach this device",
+      sentence: "The dashboard cannot talk to the runner right now.",
+    };
+  }
+  const cause = (live && (live.researchLabel || live.studyTitle)) || status.researchLabel || "this cause";
+  if (status.paused) {
+    return {
+      key: "stopped",
+      label: "Stopped",
+      title: cause,
+      sentence: "Lending is stopped. Resume when you want this device to work again.",
+    };
+  }
+  const hold = (status.power && status.power.hold) || "none";
+  const holdMessage = (status.power && status.power.holdMessage) || "";
+  if (hold === "user_active" || (live && live.activityHold && hold !== "manual" && hold !== "on_battery")) {
+    return {
+      key: "paused",
+      label: "Paused",
+      title: cause,
+      sentence: "Paused because you're using this computer.",
+    };
+  }
+  if (hold === "manual" || (status.power && status.power.activityOverride === "hold")) {
+    return {
+      key: "paused",
+      label: "Paused",
+      title: cause,
+      sentence: "Paused by you.",
+    };
+  }
+  if (hold === "on_battery") {
+    return {
+      key: "paused",
+      label: "Paused",
+      title: cause,
+      sentence: holdMessage || "Paused while this computer is on battery.",
+    };
+  }
+  if (status.coordinatorUrl && status.coordinatorConnected === false) {
+    return {
+      key: "error",
+      label: "Offline",
+      title: cause,
+      sentence: status.coordinatorStatus || "Can't reach the coordinator. This device will keep trying.",
+    };
+  }
+  const busy = live && (live.unitId || ["leasing", "downloading", "verifying_hash", "preparing", "computing", "hashing", "submitting"].includes(live.phase));
+  if (busy && !(live && live.paused)) {
+    return {
+      key: "working",
+      label: "Working",
+      title: cause,
+      sentence: "This device is lending compute right now.",
+    };
+  }
+  return {
+    key: "idle",
+    label: "Idle",
+    title: cause,
+    sentence: "Idle, waiting for work.",
+  };
+}
+
+function renderHero(status, live) {
+  const hero = document.getElementById("nowWorking");
+  const glance = glanceFrom(status, live || lastLiveProgress);
+  if (hero) hero.dataset.glance = glance.key;
+  const label = document.getElementById("glanceLabel");
+  const sentence = document.getElementById("glanceSentence");
+  const title = document.getElementById("nowWorkingTitle");
+  if (label) label.textContent = glance.label;
+  if (sentence) sentence.textContent = glance.sentence;
+  if (title) title.textContent = glance.title;
+
+  const balances = (status && status.balances) || {};
+  const todayEl = document.getElementById("contribToday");
+  const totalEl = document.getElementById("contribTotal");
+  const earnEl = document.getElementById("contribEarn");
+  if (todayEl) todayEl.textContent = String(balances.verifiedToday != null ? balances.verifiedToday : 0);
+  if (totalEl) totalEl.textContent = String(balances.verifiedUniqueSlices != null ? balances.verifiedUniqueSlices : 0);
+  if (earnEl) earnEl.textContent = "$" + Number(balances.realUsd || 0).toFixed(2);
+  syncGlanceChrome(glance);
+}
+
+function syncGlanceChrome(glance) {
+  const phaseEl = document.getElementById("nowWorkingPhase");
+  const detail = document.getElementById("nowWorkingDetail");
+  const pulse = document.getElementById("nowWorkingPulse");
+  const steps = document.getElementById("nowWorkingSteps");
+  const barWrap = document.getElementById("nowWorkingBarWrap");
+  const quiet = glance.key === "idle" || glance.key === "stopped" || glance.key === "offline";
+  if (steps) steps.classList.toggle("hidden", quiet);
+  if (barWrap) barWrap.classList.toggle("hidden", quiet && glance.key !== "working");
+  if (glance.key === "stopped") {
+    if (phaseEl) {
+      phaseEl.textContent = "Lending stopped";
+      phaseEl.className = "pill pause";
+    }
+    if (detail) detail.textContent = "Lending is stopped.";
+    if (pulse) pulse.className = "pulse-dot idle";
+  } else if (glance.key === "idle") {
+    if (phaseEl) {
+      phaseEl.textContent = "Waiting for work";
+      phaseEl.className = "pill";
+    }
+    if (detail) detail.textContent = "Waiting for the next piece of work.";
+    if (pulse) pulse.className = "pulse-dot idle";
+  } else if (glance.key === "paused") {
+    if (pulse) pulse.className = "pulse-dot idle";
+  } else if (glance.key === "working") {
+    if (barWrap) barWrap.classList.remove("hidden");
+    if (steps) steps.classList.remove("hidden");
+  }
+}
+
 function render(status) {
+  lastStatus = status;
   renderGpuReadout(status);
   renderProgress(status);
   renderUpdate(status);
   renderStorage(status);
   renderActivityOverride(status);
+  renderHero(status, lastLiveProgress);
   kv(document.getElementById("coordinator"), [
     ["Connection", status.coordinatorConnected ? "Connected" : (status.coordinatorUrl ? "Not connected" : "Not configured")],
     ["Coordinator", status.coordinatorUrl || "pilot-latest GitHub release"],
@@ -611,8 +731,8 @@ function render(status) {
   ]);
 
   const notices = [];
-  if (status.sandbox.mode !== "docker") {
-    notices.push("Local Process Mode (install Docker for full container isolation)");
+  if (status.sandbox.mode !== "docker" && status.sandbox.mode !== "native") {
+    notices.push("This device is running without full container isolation.");
   }
   if (status.recoveryNotice && status.recoveryNotice.message) {
     notices.push(status.recoveryNotice.message);
@@ -790,19 +910,17 @@ function renderLiveProgress(live) {
   if (!title) return;
 
   const busy = live.unitId || ["leasing", "downloading", "verifying_hash", "preparing", "computing", "hashing", "submitting"].includes(live.phase);
-  title.textContent = busy
-    ? "Now working on " + (live.researchLabel || live.studyTitle || "this work unit")
-    : "Now working on";
-  study.textContent = live.sliceLabel || live.studyTitle || live.detail || "Waiting for the next work unit.";
+  title.textContent = live.researchLabel || live.studyTitle || (lastStatus && lastStatus.researchLabel) || "Waiting for work";
+  study.textContent = live.sliceLabel || (busy ? (live.studyTitle || live.detail || "Working on this slice.") : "No slice is running right now.");
   const holdMessage = live.activityHold ? (live.phaseLabel || live.detail) : "";
   phaseEl.textContent = holdMessage || live.phaseLabel || "Waiting for work";
   phaseEl.className = "pill" + (live.paused || live.activityHold ? " pause" : busy ? " run" : "");
   pulse.className = "pulse-dot" + (busy && !live.paused && !live.activityHold ? "" : " idle");
   if (holdMessage) {
-    title.textContent = holdMessage;
     study.textContent = live.sliceLabel || live.studyTitle || "Lending will resume when this computer is free.";
   }
   pulse.dataset.pulse = String(live.pulse || 0);
+  renderHero(lastStatus, live);
 
   const current = phaseIndex(live.phase);
   steps.innerHTML = (live.steps || [])
@@ -815,18 +933,25 @@ function renderLiveProgress(live) {
   if (live.determinate && live.percent != null) {
     bar.classList.remove("indeterminate");
     bar.style.width = Math.max(2, live.percent) + "%";
-  } else {
+  } else if (busy && !live.paused && !live.activityHold) {
     bar.classList.add("indeterminate");
     bar.style.width = "";
+  } else {
+    bar.classList.remove("indeterminate");
+    bar.style.width = "0";
   }
 
   const elapsed = live.elapsedMs || 0;
-  detail.textContent =
-    (live.detail || live.phaseLabel || "Working") +
-    " · " +
-    fmtDuration(elapsed) +
-    " elapsed" +
-    (live.etaMs != null ? " · about " + fmtEta(live.etaMs) + " left" : "");
+  if (!busy && !live.activityHold && !live.paused) {
+    detail.textContent = live.detail || live.phaseLabel || "Waiting for work.";
+  } else {
+    detail.textContent =
+      (live.detail || live.phaseLabel || "Working") +
+      " · " +
+      fmtDuration(elapsed) +
+      " elapsed" +
+      (live.etaMs != null ? " · about " + fmtEta(live.etaMs) + " left" : "");
+  }
 
   const rows = [];
   rows.push(["Elapsed", fmtDuration(elapsed)]);
@@ -884,12 +1009,19 @@ function tickLiveClock() {
   });
   const detail = document.getElementById("nowWorkingDetail");
   if (detail) {
-    detail.textContent =
-      (live.detail || live.phaseLabel || "Working") +
-      " · " +
-      fmtDuration(live.elapsedMs) +
-      " elapsed" +
-      (live.etaMs != null ? " · about " + fmtEta(Math.max(0, live.etaMs - extra)) + " left" : "");
+    const glance = glanceFrom(lastStatus, live);
+    if (glance.key === "stopped") {
+      detail.textContent = "Lending is stopped.";
+    } else if (glance.key === "idle") {
+      detail.textContent = "Waiting for the next piece of work.";
+    } else {
+      detail.textContent =
+        (live.detail || live.phaseLabel || "Working") +
+        " · " +
+        fmtDuration(live.elapsedMs) +
+        " elapsed" +
+        (live.etaMs != null ? " · about " + fmtEta(Math.max(0, live.etaMs - extra)) + " left" : "");
+    }
   }
   const pulse = document.getElementById("nowWorkingPulse");
   if (pulse && pulse.classList.contains("idle") === false) {
@@ -909,10 +1041,16 @@ async function refreshProgress() {
 }
 
 async function refresh() {
-  const res = await fetch("/api/status");
-  const status = await res.json();
-  render(status);
-  return status;
+  try {
+    const res = await fetch("/api/status");
+    if (!res.ok) throw new Error("status " + res.status);
+    const status = await res.json();
+    render(status);
+    return status;
+  } catch (err) {
+    renderHero(null, lastLiveProgress);
+    throw err;
+  }
 }
 
 async function boot() {
@@ -925,12 +1063,20 @@ async function boot() {
     await window.PBDWebGPU.hello();
     setInterval(() => window.PBDWebGPU.hello(), 1500);
     setInterval(async () => {
-      const status = await refresh();
-      window.PBDWebGPU.setPaused(status.paused || (status.power && status.power.holdingWork));
-      await window.PBDWebGPU.pump(() => Promise.resolve(status));
+      try {
+        const status = await refresh();
+        window.PBDWebGPU.setPaused(status.paused || (status.power && status.power.holdingWork));
+        await window.PBDWebGPU.pump(() => Promise.resolve(status));
+      } catch (err) {
+        console.warn("status refresh failed", err);
+      }
     }, 300);
   }
-  await refresh();
+  try {
+    await refresh();
+  } catch (err) {
+    console.warn("status refresh failed", err);
+  }
   try {
     const status = await fetch("/api/status").then((res) => res.json());
     if (status.update && status.update.installed && !status.update.offline && (status.update.phase === "idle" || status.update.phase === "disabled")) {
@@ -939,9 +1085,15 @@ async function boot() {
   } catch (err) {
     console.warn("Update check failed", err);
   }
-  await refresh();
+  try {
+    await refresh();
+  } catch (err) {
+    console.warn("status refresh failed", err);
+  }
   await refreshProgress();
-  setInterval(refresh, 400);
+  setInterval(() => {
+    refresh().catch((err) => console.warn("status refresh failed", err));
+  }, 400);
   setInterval(refreshProgress, 1000);
   setInterval(tickLiveClock, 1000);
 }

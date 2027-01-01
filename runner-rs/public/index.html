@@ -12,19 +12,11 @@
       <strong>Volunteer Open-Science Pilot — No Real Payouts Yet</strong>
       <span>Phase 1 Simulated Credits are estimates only. Real payouts are $0.00 in this pilot. Real payouts are planned for Phase 2.</span>
     </div>
+
     <header class="top">
       <div>
         <p class="eyebrow">Lend My Device &amp; Earn</p>
         <h1>Pale Blue Dot</h1>
-        <p class="sub">
-          This device lends compute to open research. Pause computing anytime. Results stay on this machine until they are confirmed.
-        </p>
-      </div>
-      <div class="top-actions">
-        <button id="pauseBtn" class="btn ghost" type="button">Stop lending</button>
-        <button id="continuousBtn" class="btn ghost" type="button">Continuous Mode: On</button>
-        <a class="btn ghost" href="/api/export.csv">Export CSV</a>
-        <a class="btn ghost" href="/api/export.json">Export JSON</a>
       </div>
     </header>
 
@@ -37,249 +29,287 @@
       <button id="bannerUpdateBtn" class="btn" type="button">Update</button>
     </div>
 
-    <section class="card now-working status-area" id="nowWorking" aria-live="polite">
-      <div class="now-working-head">
-        <div>
-          <p class="eyebrow">Live status</p>
-          <h2 id="nowWorkingTitle">Now working on</h2>
-          <p id="nowWorkingStudy" class="sub">Waiting for the next work unit.</p>
-        </div>
-        <div class="now-working-live">
-          <span id="nowWorkingPulse" class="pulse-dot" aria-hidden="true"></span>
+    <section class="hero status-area now-working" id="nowWorking" aria-live="polite">
+      <div class="hero-status">
+        <div class="hero-status-row">
+          <span id="nowWorkingPulse" class="pulse-dot idle" aria-hidden="true"></span>
+          <p id="glanceLabel" class="glance-label">Idle</p>
           <span id="nowWorkingPhase" class="pill">Waiting for work</span>
+        </div>
+        <h2 id="nowWorkingTitle">Waiting for work</h2>
+        <p id="glanceSentence" class="glance-sentence">This device is ready and waiting for the next piece of work.</p>
+        <p id="nowWorkingStudy" class="hero-slice">No slice is running right now.</p>
+        <ol id="nowWorkingSteps" class="phase-steps"></ol>
+        <div class="live-bar" id="nowWorkingBarWrap">
+          <div id="nowWorkingBar" class="live-bar-fill"></div>
+        </div>
+        <p id="nowWorkingDetail" class="hint">Something will move here every second while this device is lending compute.</p>
+        <p id="nowWorkingLast" class="hint"></p>
+      </div>
+
+      <div class="hero-goal">
+        <div class="goal-ring-wrap">
+          <svg id="progressRing" class="progress-ring" viewBox="0 0 120 120" aria-hidden="true">
+            <circle class="ring-track" cx="60" cy="60" r="46"></circle>
+            <circle id="ringValue" class="ring-value" cx="60" cy="60" r="46"></circle>
+            <text id="ringLabel" x="60" y="64" text-anchor="middle">0%</text>
+          </svg>
+          <div>
+            <p class="eyebrow">Cause goal</p>
+            <h2 id="heroTitle">Research progress</h2>
+            <p id="heroMeta" class="hero-meta">0 of 0 slices verified</p>
+            <div class="hero-bar"><div id="heroBar"></div></div>
+            <p class="hint" id="causeStayHint">This device stays on this cause until it is fully finished.</p>
+          </div>
+        </div>
+        <div class="contrib-grid">
+          <div>
+            <p class="eyebrow">Today</p>
+            <p id="contribToday" class="contrib-value">0</p>
+            <p class="hint">verified units</p>
+          </div>
+          <div>
+            <p class="eyebrow">All time</p>
+            <p id="contribTotal" class="contrib-value">0</p>
+            <p class="hint">verified units</p>
+          </div>
+          <div>
+            <p class="eyebrow">Earnings</p>
+            <p id="contribEarn" class="contrib-value">$0.00</p>
+            <p class="hint">No real payouts yet</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="hero-controls">
+        <div class="primary-controls" id="primaryControls">
           <button id="activityOverrideBtn" class="btn pause" type="button">Pause</button>
           <button id="activityAutoBtn" class="btn ghost hidden" type="button">Use automatic pause</button>
+          <button id="pauseBtn" class="btn ghost" type="button">Stop lending</button>
         </div>
-      </div>
-      <p id="activityOverrideHint" class="hint hidden"></p>
-      <ol id="nowWorkingSteps" class="phase-steps"></ol>
-      <div class="live-bar" id="nowWorkingBarWrap">
-        <div id="nowWorkingBar" class="live-bar-fill indeterminate"></div>
-      </div>
-      <p id="nowWorkingDetail" class="hint">Something will move here every second while this device is lending compute.</p>
-      <div class="status-area-body">
-        <div class="status-area-main">
-          <div id="nowWorkingStats" class="live-stats"></div>
-          <p id="nowWorkingLast" class="hint"></p>
-          <div class="current-task" id="currentTask">
-            <div class="live-head">
-              <h2>Current task</h2>
-              <span id="liveState" class="pill">idle</span>
-            </div>
-            <div id="activeEmpty" class="empty">Waiting for the coordinator to assign a unit.</div>
-            <p id="laneReason" class="hint"></p>
-            <div id="activeBody" class="hidden">
-              <dl id="activeMeta" class="kv wide"></dl>
-              <details class="history-drawer">
-                <summary>Worker log</summary>
-                <pre id="liveLog" class="log"></pre>
-              </details>
-            </div>
-          </div>
+        <p id="activityOverrideHint" class="hint hidden"></p>
+        <div class="cause-secondary">
+          <label class="cause-picker">Cause
+            <select id="causeSelect"></select>
+          </label>
+          <button id="changeResearchBtn" class="btn ghost" type="button">Change cause</button>
         </div>
-        <aside id="gpuReadout" class="gpu-readout unavailable" aria-live="polite">
-          <svg class="gpu-ring" viewBox="0 0 72 72" aria-hidden="true">
-            <circle class="gpu-ring-track" cx="36" cy="36" r="28"></circle>
-            <circle id="gpuRingValue" class="gpu-ring-value" cx="36" cy="36" r="28"></circle>
-            <text id="gpuRingLabel" x="36" y="40" text-anchor="middle">—</text>
-          </svg>
-          <div class="gpu-readout-copy">
-            <p class="eyebrow">GPU</p>
-            <p id="gpuReadoutName" class="gpu-readout-name">GPU unavailable</p>
-            <p id="gpuReadoutMeta" class="gpu-readout-meta"></p>
-            <span id="gpuLaneBadge" class="pill hidden"></span>
-          </div>
-        </aside>
-      </div>
-      <div class="activity-wrap">
-        <p class="eyebrow">Recent activity</p>
-        <ol id="activityLog" class="activity-log"></ol>
       </div>
     </section>
 
-    <section id="researchBanner" class="research-banner">
-      <div>
-        <p class="eyebrow" id="researchKicker">Active Mission</p>
-        <h2 id="researchHeadline"><span id="researchLead">Active Mission</span> <span id="researchCauseName" class="mission-cause">Research</span></h2>
-        <p id="researchContext" class="mission-context"></p>
-        <p id="researchStudy" class="sub"></p>
-        <p id="researchDataset" class="hint"></p>
-        <span id="researchLicense" class="pill"></span>
-      </div>
-      <div class="research-change">
-        <label class="cause-picker">Research cause
-          <select id="causeSelect"></select>
-        </label>
-        <button id="changeResearchBtn" class="btn" type="button">Change</button>
-      </div>
-    </section>
+    <details id="detailsPanel" class="details-panel">
+      <summary>Details</summary>
+      <p class="hint details-lead">Device information, history, and settings. The live picture stays above.</p>
 
-    <section class="card progress-dash" id="progressDash">
-      <div class="progress-hero">
-        <svg id="progressRing" class="progress-ring" viewBox="0 0 120 120" aria-hidden="true">
-          <circle class="ring-track" cx="60" cy="60" r="46"></circle>
-          <circle id="ringValue" class="ring-value" cx="60" cy="60" r="46"></circle>
-          <text id="ringLabel" x="60" y="64" text-anchor="middle">0%</text>
+      <section id="researchBanner" class="research-banner">
+        <div>
+          <p class="eyebrow" id="researchKicker">Current cause</p>
+          <h2 id="researchHeadline"><span id="researchLead">Helping</span> <span id="researchCauseName" class="mission-cause">Research</span></h2>
+          <p id="researchContext" class="mission-context"></p>
+          <p id="researchStudy" class="sub"></p>
+          <p id="researchDataset" class="hint"></p>
+          <span id="researchLicense" class="pill"></span>
+        </div>
+      </section>
+
+      <section class="card progress-dash" id="progressDash">
+        <div id="causeBars" class="cause-bars"></div>
+        <div class="tile-head">
+          <h2 id="sliceMapTitle">Slice map</h2>
+          <div class="legend" id="sliceLegend">
+            <span><i class="swatch verified"></i>Verified <b data-count="verified">0</b></span>
+            <span><i class="swatch running"></i>Running <b data-count="running">0</b></span>
+            <span><i class="swatch pending"></i>Waiting for confirmation <b data-count="pending">0</b></span>
+            <span><i class="swatch queued"></i>Queued <b data-count="queued">0</b></span>
+            <span><i class="swatch idle"></i>Not started <b data-count="idle">0</b></span>
+            <span><i class="swatch failed"></i>Quarantined <b data-count="failed">0</b></span>
+          </div>
+        </div>
+        <div id="sliceMap" class="slice-map"></div>
+        <div id="sliceTip" class="slice-tip hidden"></div>
+        <h2 class="spark-title">Recent compute times</h2>
+        <p class="hint" id="sparkHint">Each bar is how long one recent unit took to compute. Taller bars took longer. This is not units finished per minute.</p>
+        <svg id="sparkline" class="sparkline" viewBox="0 0 640 120" role="img" aria-label="Recent unit compute times"></svg>
+        <div id="recentCards" class="recent-cards"></div>
+        <details id="historyDrawer" class="history-drawer">
+          <summary>Detailed Unit History</summary>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Unit</th>
+                  <th>Research</th>
+                  <th>Workload / Input</th>
+                  <th>Result</th>
+                  <th>Status</th>
+                  <th>Duration</th>
+                  <th>SHA-256</th>
+                  <th>Compute</th>
+                  <th>Verify</th>
+                </tr>
+              </thead>
+              <tbody id="unitsBody"></tbody>
+            </table>
+          </div>
+        </details>
+      </section>
+
+      <section class="card" id="currentTask">
+        <div class="live-head">
+          <h2>Current task</h2>
+          <span id="liveState" class="pill">idle</span>
+        </div>
+        <div id="activeEmpty" class="empty">Waiting for the coordinator to assign a unit.</div>
+        <p id="laneReason" class="hint"></p>
+        <div id="activeBody" class="hidden">
+          <dl id="activeMeta" class="kv wide"></dl>
+          <details class="history-drawer">
+            <summary>Worker log</summary>
+            <pre id="liveLog" class="log"></pre>
+          </details>
+        </div>
+        <div id="nowWorkingStats" class="live-stats"></div>
+        <div class="activity-wrap">
+          <p class="eyebrow">Recent activity</p>
+          <ol id="activityLog" class="activity-log"></ol>
+        </div>
+      </section>
+
+      <aside id="gpuReadout" class="gpu-readout unavailable" aria-live="polite">
+        <svg class="gpu-ring" viewBox="0 0 72 72" aria-hidden="true">
+          <circle class="gpu-ring-track" cx="36" cy="36" r="28"></circle>
+          <circle id="gpuRingValue" class="gpu-ring-value" cx="36" cy="36" r="28"></circle>
+          <text id="gpuRingLabel" x="36" y="40" text-anchor="middle">—</text>
         </svg>
-        <div class="hero-copy">
-          <p class="eyebrow">Catalog progress</p>
-          <h2 id="heroTitle">Research progress</h2>
-          <p id="heroMeta" class="hero-meta">0 of 0 slices</p>
-          <div class="hero-bar"><div id="heroBar"></div></div>
+        <div class="gpu-readout-copy">
+          <p class="eyebrow">Graphics chip</p>
+          <p id="gpuReadoutName" class="gpu-readout-name">GPU unavailable</p>
+          <p id="gpuReadoutMeta" class="gpu-readout-meta"></p>
+          <span id="gpuLaneBadge" class="pill hidden"></span>
         </div>
-      </div>
-      <div id="causeBars" class="cause-bars"></div>
-      <div class="tile-head">
-        <h2 id="sliceMapTitle">Slice map</h2>
-        <div class="legend" id="sliceLegend">
-          <span><i class="swatch verified"></i>Verified <b data-count="verified">0</b></span>
-          <span><i class="swatch running"></i>Running <b data-count="running">0</b></span>
-          <span><i class="swatch pending"></i>Waiting for confirmation <b data-count="pending">0</b></span>
-          <span><i class="swatch queued"></i>Queued <b data-count="queued">0</b></span>
-          <span><i class="swatch idle"></i>Not started <b data-count="idle">0</b></span>
-          <span><i class="swatch failed"></i>Quarantined <b data-count="failed">0</b></span>
-        </div>
-      </div>
-      <div id="sliceMap" class="slice-map"></div>
-      <div id="sliceTip" class="slice-tip hidden"></div>
-      <h2 class="spark-title">Recent compute times</h2>
-      <p class="hint" id="sparkHint">Each bar is how long one recent unit took to compute. Taller bars took longer. This is not units finished per minute.</p>
-      <svg id="sparkline" class="sparkline" viewBox="0 0 640 120" role="img" aria-label="Recent unit compute times"></svg>
-      <div id="recentCards" class="recent-cards"></div>
-      <details id="historyDrawer" class="history-drawer">
-        <summary>Detailed Unit History</summary>
-        <div class="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Unit</th>
-                <th>Research</th>
-                <th>Workload / Input</th>
-                <th>Result</th>
-                <th>Status</th>
-                <th>Duration</th>
-                <th>SHA-256</th>
-                <th>Compute</th>
-                <th>Verify</th>
-              </tr>
-            </thead>
-            <tbody id="unitsBody"></tbody>
-          </table>
-        </div>
-      </details>
-    </section>
+      </aside>
 
-    <section class="grid" id="settingsGrid">
-      <article class="card">
-        <h2>Coordinator</h2>
-        <dl id="coordinator" class="kv"></dl>
-        <p class="hint" id="coordinatorHint">When a coordinator is configured, two independent devices must return the same SHA-256 before a work unit is verified.</p>
-      </article>
-      <article class="card">
-        <h2>This machine</h2>
-        <dl id="hardware" class="kv"></dl>
-      </article>
-      <article class="card" id="storageCard">
-        <h2>Storage location</h2>
-        <dl id="storageStatus" class="kv"></dl>
-        <div id="storageMoveWrap" class="hidden">
-          <div class="bar"><div id="storageMoveBar"></div></div>
-          <p id="storageMoveLabel" class="hint"></p>
-        </div>
-        <div class="limits">
-          <button id="changeFolderBtn" class="btn" type="button">Change folder…</button>
-        </div>
-        <div id="storagePickerFallback" class="limits hidden">
-          <label>Folder for downloaded research data
-            <input id="storagePathInput" type="text" spellcheck="false" placeholder="D:\Pale Blue Dot data" />
-          </label>
-          <button id="storagePathContinueBtn" class="btn" type="button">Continue</button>
-        </div>
-        <div id="storageChoice" class="limits hidden">
-          <button id="storageMoveBtn" class="btn" type="button">Move existing downloads</button>
-          <button id="storageFreshBtn" class="btn ghost" type="button">Start fresh in the new folder</button>
-        </div>
-        <p class="hint" id="storageHint">Downloaded research data can be large. You can keep it on this computer or move it to another drive. Your results and this device’s identity stay where they are.</p>
-        <p class="hint" id="storageError"></p>
-      </article>
-      <article class="card" id="updateCard">
-        <h2>App updates</h2>
-        <dl id="updateStatus" class="kv"></dl>
-        <div class="limits">
-          <button id="checkUpdateBtn" class="btn ghost" type="button">Check for a newer version</button>
-          <button id="applyUpdateBtn" class="btn" type="button">Update</button>
-          <button id="cancelUpdateBtn" class="btn ghost hidden" type="button">Cancel update</button>
-          <label class="update-toggle"><input id="autoUpdateToggle" type="checkbox" checked /> Install updates automatically</label>
-        </div>
-        <p class="hint" id="updateHint">When a newer version is ready, click Update. Pale Blue Dot will finish the current work, install the update, and reopen.</p>
-      </article>
-      <article class="card">
-        <h2>Compute lane</h2>
-        <dl id="gpu" class="kv"></dl>
-        <form id="laneForm" class="limits">
-          <label>Compute Lane
-            <select id="laneSelect">
-              <option value="auto">Auto (GPU preferred)</option>
-              <option value="gpu">GPU Only</option>
-              <option value="cpu">CPU Only</option>
-            </select>
-          </label>
-          <button class="btn" type="submit">Apply lane</button>
-        </form>
-        <p class="hint">Auto uses the GPU when it is available, otherwise the CPU runner. Live GPU load stays in the status area above.</p>
-      </article>
-      <article class="card" id="powerCard">
-        <h2>Power and comfort</h2>
-        <dl id="powerStatus" class="kv"></dl>
-        <form id="powerForm" class="limits power-settings">
-          <label class="update-toggle"><input id="keepAwakePluggedIn" type="checkbox" checked /> Keep this computer awake while work is running (when plugged in)</label>
-          <label class="update-toggle"><input id="keepAwakeOnBattery" type="checkbox" /> Also keep awake on battery</label>
-          <label class="update-toggle"><input id="runOnBattery" type="checkbox" /> Keep working on battery</label>
-          <label class="update-toggle"><input id="pauseWhileInUse" type="checkbox" checked /> Pause while I'm using this computer</label>
-          <label>Resume after idle minutes <input id="idleResumeMinutes" name="idleResumeMinutes" type="number" min="1" max="30" step="1" value="2" /></label>
-          <button class="btn" type="submit">Save power settings</button>
-        </form>
-        <p class="hint">While work is running, Pale Blue Dot can keep the computer from sleeping. The screen can still turn off. By default a laptop on battery is allowed to sleep and heavy computing waits until it is plugged in. If you move the mouse or type, computing eases off so the computer stays responsive, then resumes after you leave it idle.</p>
-      </article>
-      <article class="card">
-        <h2>Sandbox and limits</h2>
-        <dl id="sandbox" class="kv"></dl>
-        <form id="limitsForm" class="limits">
-          <label>CPU cores <input id="cpus" name="cpus" type="number" min="0.1" max="32" step="0.1" value="1" /></label>
-          <label>Memory MB <input id="memoryMb" name="memoryMb" type="number" min="64" max="65536" step="64" value="512" /></label>
-          <button class="btn" type="submit">Apply limits</button>
-        </form>
-        <p class="hint">Docker enforces CPU and RAM on the host. Local Process Mode applies a wall-clock timeout and a best-effort memory watch.</p>
-      </article>
-      <article class="card">
-        <h2>Lend My Device &amp; Earn</h2>
-        <dl id="credits" class="kv"></dl>
-        <p class="hint">Phase 1 Pilot Credits — Simulated. Open-science volunteer datasets (no paid research escrow attached yet). Estimated paid-tier value uses verified unique compute time at $0.17/hr. These figures are not cash.</p>
-      </article>
-    </section>
+      <section class="grid" id="settingsGrid">
+        <article class="card">
+          <h2>Coordinator</h2>
+          <dl id="coordinator" class="kv"></dl>
+          <p class="hint" id="coordinatorHint">When a coordinator is configured, two independent devices must return the same SHA-256 before a work unit is verified.</p>
+        </article>
+        <article class="card">
+          <h2>This machine</h2>
+          <dl id="hardware" class="kv"></dl>
+        </article>
+        <article class="card" id="storageCard">
+          <h2>Storage location</h2>
+          <dl id="storageStatus" class="kv"></dl>
+          <div id="storageMoveWrap" class="hidden">
+            <div class="bar"><div id="storageMoveBar"></div></div>
+            <p id="storageMoveLabel" class="hint"></p>
+          </div>
+          <div class="limits">
+            <button id="changeFolderBtn" class="btn" type="button">Change folder…</button>
+          </div>
+          <div id="storagePickerFallback" class="limits hidden">
+            <label>Folder for downloaded research data
+              <input id="storagePathInput" type="text" spellcheck="false" placeholder="D:\Pale Blue Dot data" />
+            </label>
+            <button id="storagePathContinueBtn" class="btn" type="button">Continue</button>
+          </div>
+          <div id="storageChoice" class="limits hidden">
+            <button id="storageMoveBtn" class="btn" type="button">Move existing downloads</button>
+            <button id="storageFreshBtn" class="btn ghost" type="button">Start fresh in the new folder</button>
+          </div>
+          <p class="hint" id="storageHint">Downloaded research data can be large. You can keep it on this computer or move it to another drive. Your results and this device’s identity stay where they are.</p>
+          <p class="hint" id="storageError"></p>
+        </article>
+        <article class="card" id="updateCard">
+          <h2>App updates</h2>
+          <dl id="updateStatus" class="kv"></dl>
+          <div class="limits">
+            <button id="checkUpdateBtn" class="btn ghost" type="button">Check for a newer version</button>
+            <button id="applyUpdateBtn" class="btn" type="button">Update</button>
+            <button id="cancelUpdateBtn" class="btn ghost hidden" type="button">Cancel update</button>
+            <label class="update-toggle"><input id="autoUpdateToggle" type="checkbox" checked /> Install updates automatically</label>
+          </div>
+          <p class="hint" id="updateHint">When a newer version is ready, click Update. Pale Blue Dot will finish the current work, install the update, and reopen.</p>
+        </article>
+        <article class="card">
+          <h2>Compute lane</h2>
+          <dl id="gpu" class="kv"></dl>
+          <form id="laneForm" class="limits">
+            <label>Compute Lane
+              <select id="laneSelect">
+                <option value="auto">Auto (GPU preferred)</option>
+                <option value="gpu">GPU Only</option>
+                <option value="cpu">CPU Only</option>
+              </select>
+            </label>
+            <button class="btn" type="submit">Apply lane</button>
+          </form>
+          <p class="hint">Auto uses the GPU when it is available, otherwise the CPU. This computer can lend compute with the CPU alone.</p>
+        </article>
+        <article class="card" id="powerCard">
+          <h2>Power and comfort</h2>
+          <dl id="powerStatus" class="kv"></dl>
+          <form id="powerForm" class="limits power-settings">
+            <label class="update-toggle"><input id="keepAwakePluggedIn" type="checkbox" checked /> Keep this computer awake while work is running (when plugged in)</label>
+            <label class="update-toggle"><input id="keepAwakeOnBattery" type="checkbox" /> Also keep awake on battery</label>
+            <label class="update-toggle"><input id="runOnBattery" type="checkbox" /> Keep working on battery</label>
+            <label class="update-toggle"><input id="pauseWhileInUse" type="checkbox" checked /> Pause while I'm using this computer</label>
+            <label>Resume after idle minutes <input id="idleResumeMinutes" name="idleResumeMinutes" type="number" min="1" max="30" step="1" value="2" /></label>
+            <button class="btn" type="submit">Save power settings</button>
+          </form>
+          <p class="hint">While work is running, Pale Blue Dot can keep the computer from sleeping. The screen can still turn off. By default a laptop on battery is allowed to sleep and heavy computing waits until it is plugged in. If you move the mouse or type, computing eases off so the computer stays responsive, then resumes after you leave it idle.</p>
+        </article>
+        <article class="card">
+          <h2>Sandbox and limits</h2>
+          <dl id="sandbox" class="kv"></dl>
+          <form id="limitsForm" class="limits">
+            <label>CPU cores <input id="cpus" name="cpus" type="number" min="0.1" max="32" step="0.1" value="1" /></label>
+            <label>Memory MB <input id="memoryMb" name="memoryMb" type="number" min="64" max="65536" step="64" value="512" /></label>
+            <button class="btn" type="submit">Apply limits</button>
+          </form>
+          <p class="hint">Docker enforces CPU and RAM on the host. Local Process Mode applies a wall-clock timeout and a best-effort memory watch.</p>
+        </article>
+        <article class="card">
+          <h2>Lend My Device &amp; Earn</h2>
+          <dl id="credits" class="kv"></dl>
+          <p class="hint">Phase 1 Pilot Credits — Simulated. Open-science volunteer datasets (no paid research escrow attached yet). Estimated paid-tier value uses verified unique compute time at $0.17/hr. These figures are not cash.</p>
+        </article>
+        <article class="card">
+          <h2>Work flow</h2>
+          <div class="limits">
+            <button id="continuousBtn" class="btn ghost" type="button">Continuous Mode: On</button>
+            <a class="btn ghost" href="/api/export.csv">Export CSV</a>
+            <a class="btn ghost" href="/api/export.json">Export JSON</a>
+          </div>
+          <p class="hint">Continuous Mode keeps asking for the next unit on this cause. Export saves this device’s history.</p>
+        </article>
+      </section>
 
-    <section class="card">
-      <details class="history-drawer">
-        <summary>Append-only ledger</summary>
-      <h2 class="hidden">Append-only ledger</h2>
-      <p class="hint">Each row is hash-chained to the previous entry. Balances are derived from credit_granted events.</p>
-      <div class="table-wrap">
-        <table>
-          <thead>
-            <tr>
-              <th>Seq</th>
-              <th>Time</th>
-              <th>Event</th>
-              <th>Unit</th>
-              <th>Detail</th>
-              <th>Entry hash</th>
-            </tr>
-          </thead>
-          <tbody id="ledgerBody"></tbody>
-        </table>
-      </div>
-      </details>
-    </section>
+      <section class="card">
+        <details class="history-drawer">
+          <summary>Append-only ledger</summary>
+          <h2 class="hidden">Append-only ledger</h2>
+          <p class="hint">Each row is hash-chained to the previous entry. Balances are derived from credit_granted events.</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Seq</th>
+                  <th>Time</th>
+                  <th>Event</th>
+                  <th>Unit</th>
+                  <th>Detail</th>
+                  <th>Entry hash</th>
+                </tr>
+              </thead>
+              <tbody id="ledgerBody"></tbody>
+            </table>
+          </div>
+        </details>
+      </section>
+    </details>
 
     <script src="/gpu-readout.js"></script>
     <script src="/webgpu-resident.js"></script>

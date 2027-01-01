@@ -63,7 +63,11 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(html.contains("id=\"gpuReadout\""));
     assert!(html.contains("id=\"progressDash\""));
     assert!(html.contains("id=\"nowWorking\""));
-    assert!(html.contains("Now working on"));
+    assert!(html.contains("id=\"glanceLabel\""));
+    assert!(html.contains("id=\"glanceSentence\""));
+    assert!(html.contains("Cause goal"));
+    assert!(html.contains("id=\"contribToday\""));
+    assert!(html.contains("id=\"contribTotal\""));
     assert!(html.contains("Lend My Device"));
     assert!(html.contains("id=\"activityLog\""));
     assert!(html.contains("id=\"coordinator\""));
@@ -73,6 +77,7 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(html.contains("id=\"updateCard\""));
     assert!(html.contains("id=\"storageCard\""));
     assert!(html.contains("id=\"powerCard\""));
+    assert!(html.contains("id=\"detailsPanel\""));
     assert!(html.contains("Keep this computer awake while work is running"));
     assert!(html.contains("Pause while I'm using this computer"));
     assert!(html.contains("Keep working on battery"));
@@ -90,7 +95,7 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(!html.contains("Queue +3 Units"));
     assert!(!html.contains("id=\"queueBtn\""));
     let header = html.split("id=\"nowWorking\"").next().unwrap_or("");
-    assert!(header.contains("Stop lending"));
+    assert!(!header.contains("Stop lending"));
     assert!(!header.contains(">Pause</button>"));
     assert!(!header.contains("Queue +3"));
     assert!(html.contains("id=\"causeSelect\""));
@@ -103,16 +108,23 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(!html.contains("Researcher"));
     assert_eq!(html.matches("id=\"causeSelect\"").count(), 1);
     let status_start = html.find("id=\"nowWorking\"").expect("status area");
-    let status_end = html.find("id=\"researchBanner\"").expect("research banner");
+    let status_end = html.find("id=\"detailsPanel\"").expect("details panel");
     let status_area = &html[status_start..status_end];
     assert!(status_area.contains("id=\"nowWorkingPulse\""));
     assert!(status_area.contains("id=\"nowWorkingBar\""));
-    assert!(status_area.contains("id=\"gpuReadout\""));
-    assert!(status_area.contains("id=\"activityLog\""));
-    assert!(status_area.contains("id=\"currentTask\""));
-    assert!(status_area.contains("id=\"liveLog\""));
     assert!(status_area.contains("id=\"activityOverrideBtn\""));
+    assert!(status_area.contains("id=\"pauseBtn\""));
+    assert!(status_area.contains("Stop lending"));
+    assert!(status_area.contains("id=\"causeSelect\""));
     assert!(status_area.contains("Unpause") || status_area.contains(">Pause</button>"));
+    assert!(!status_area.contains("id=\"gpuReadout\""));
+    assert!(!status_area.contains("id=\"activityLog\""));
+    assert!(!status_area.contains("id=\"liveLog\""));
+    let details = html.split("id=\"detailsPanel\"").nth(1).unwrap_or("");
+    assert!(details.contains("id=\"gpuReadout\""));
+    assert!(details.contains("id=\"activityLog\""));
+    assert!(details.contains("id=\"currentTask\""));
+    assert!(details.contains("id=\"liveLog\""));
     let update_card = html.split("id=\"updateCard\"").nth(1).unwrap_or("");
     assert!(!update_card.contains("SHA-256"));
     assert!(!update_card.contains("PaleBlueDot-Setup.exe"));
@@ -175,6 +187,9 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(app_js.contains("Unpause"));
     assert!(app_js.contains("Stop lending"));
     assert!(app_js.contains("Resume lending"));
+    assert!(app_js.contains("Paused because you're using this computer."));
+    assert!(app_js.contains("Idle, waiting for work."));
+    assert!(app_js.contains("verifiedToday"));
     assert!(app_js.contains("Turn Continuous Mode on to keep lending compute."));
     assert!(!app_js.contains("queueBtn"));
     assert!(!app_js.contains("Queue +3 Units"));
@@ -244,6 +259,7 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(status["update"]["phase"].as_str().unwrap().len() > 0);
     assert_eq!(status["balances"]["realUsd"], 0);
     assert_eq!(status["balances"]["simulated"], true);
+    assert!(status["balances"]["verifiedToday"].as_u64().is_some());
     assert!(status["researchCauses"].as_array().unwrap().len() >= 7);
     assert!(status["hardware"]["cpuModel"].as_str().unwrap().len() > 0);
 
