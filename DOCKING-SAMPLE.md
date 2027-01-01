@@ -52,6 +52,11 @@ A local coordinator with `PBD_OFFLINE=1` leased `neglected-diseases-t1-0000` to 
 devices. Matching digests verified the unit. Production coordinator data was not
 changed.
 
+A coordinator that cannot pack locally still starts from the currently published
+`pilot-latest` bundle. That published bundle keeps serving the previous causes
+until a new bundle that contains this sample is republished. This change does
+not publish that bundle and does not deploy the coordinator.
+
 ## Measured throughput and cost
 
 Measured on 1 January 2027 on this Linux VM: Intel Xeon, 4 cores, Vina pinned to

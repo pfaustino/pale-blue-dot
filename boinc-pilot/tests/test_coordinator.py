@@ -25,7 +25,15 @@ from coordinator.app import CoordinatorApp, serve  # noqa: E402
 from coordinator.catalog import fetch_text, sweep_chunk  # noqa: E402
 from coordinator.planner import CatalogPlanner  # noqa: E402
 from coordinator.store import Store  # noqa: E402
-from coordinator.workloads import CAUSE_IDS, sha256_file, unit_labels, units_for_tier  # noqa: E402
+from coordinator.workloads import (  # noqa: E402
+    BASELINE_CAUSE_IDS,
+    CAUSE_IDS,
+    seed_units_from_project,
+    sha256_file,
+    unit_labels,
+    units_for_tier,
+)
+from coordinator.workloads import _validate_project  # noqa: E402
 try:
     from tests.catalog_fixtures import catalog_fixture_http  # noqa: E402
 except ImportError:  # unittest discover -s tests
@@ -219,6 +227,23 @@ class CoordinatorTests(unittest.TestCase):
             },
         )
         self.assertEqual(stale_ad["dataset"], "OpenNeuro ds004504 raw")
+
+    def test_published_bundle_without_new_cause_still_starts(self) -> None:
+        project = {
+            "causes": [{"id": cause_id} for cause_id in BASELINE_CAUSE_IDS],
+            "catalogs": {
+                cause_id: {
+                    "maxTier": 1,
+                    "tiers": {"1": {"slices": [{"id": cause_id + "-slice"}], "offlineSlices": [{"id": cause_id + "-slice"}]}},
+                }
+                for cause_id in BASELINE_CAUSE_IDS
+            },
+        }
+        _validate_project(project)
+        units = seed_units_from_project(project, offline=True, max_tier=1)
+        self.assertEqual({unit["cause_id"] for unit in units}, set(BASELINE_CAUSE_IDS))
+        with self.assertRaises(RuntimeError):
+            _validate_project({"causes": [{"id": "lung-cancer"}]})
 
     def test_neglected_diseases_vina_unit_leases_and_verifies_by_quorum(self) -> None:
         digest = "c78264983230ae34a81ce28cf188ba74defb526839235a446b181714251e87b7"
