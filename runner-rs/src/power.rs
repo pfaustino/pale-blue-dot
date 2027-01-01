@@ -165,6 +165,7 @@ pub enum HoldReason {
     None,
     UserActive,
     OnBattery,
+    Manual,
 }
 
 impl HoldReason {
@@ -173,6 +174,7 @@ impl HoldReason {
             Self::None => "none",
             Self::UserActive => "user_active",
             Self::OnBattery => "on_battery",
+            Self::Manual => "manual",
         }
     }
 
@@ -181,6 +183,47 @@ impl HoldReason {
             Self::None => "",
             Self::UserActive => "Paused while you're using your computer",
             Self::OnBattery => "Paused while this computer is on battery",
+            Self::Manual => "Paused",
+        }
+    }
+}
+
+/// Session-only choice that overrides automatic pause-while-in-use.
+/// Not saved in `state.json`; a restart returns to automatic pause.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ActivityOverride {
+    /// Pause while the computer is in use, using saved Power and comfort settings.
+    #[default]
+    Auto,
+    /// Keep computing even while the mouse or keyboard is active.
+    Run,
+    /// Hold computing the same way an activity pause does, even if the machine is idle.
+    Hold,
+}
+
+impl ActivityOverride {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Run => "run",
+            Self::Hold => "hold",
+        }
+    }
+
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Auto => "",
+            Self::Run => "Keeping work running while you use this computer",
+            Self::Hold => "Paused",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "automatic" => Some(Self::Auto),
+            "run" | "unpause" | "unpaused" => Some(Self::Run),
+            "hold" | "pause" | "paused" => Some(Self::Hold),
+            _ => None,
         }
     }
 }
@@ -206,9 +249,26 @@ pub fn decide(
     useful_work: bool,
     user_paused: bool,
 ) -> PowerDecision {
+    decide_with_override(
+        settings,
+        signals,
+        useful_work,
+        user_paused,
+        ActivityOverride::Auto,
+    )
+}
+
+/// Same policy as [`decide`], with a session Unpause/Pause override.
+pub fn decide_with_override(
+    settings: &PowerSettings,
+    signals: &dyn MachineSignals,
+    useful_work: bool,
+    user_paused: bool,
+    activity: ActivityOverride,
+) -> PowerDecision {
     let on_battery = signals.on_battery();
     let millis_since_input = signals.millis_since_input();
-    let hold = hold_reason(settings, on_battery, millis_since_input);
+    let hold = hold_reason(settings, on_battery, millis_since_input, activity);
     let keep_awake = useful_work
         && !user_paused
         && hold == HoldReason::None
@@ -229,9 +289,16 @@ fn hold_reason(
     settings: &PowerSettings,
     on_battery: bool,
     millis_since_input: Option<u64>,
+    activity: ActivityOverride,
 ) -> HoldReason {
+    if activity == ActivityOverride::Hold {
+        return HoldReason::Manual;
+    }
     if on_battery && !settings.run_on_battery {
         return HoldReason::OnBattery;
+    }
+    if activity == ActivityOverride::Run {
+        return HoldReason::None;
     }
     if settings.pause_while_in_use {
         if let Some(idle_ms) = millis_since_input {
@@ -249,6 +316,7 @@ struct Runtime {
     signals: Arc<dyn MachineSignals>,
     useful_work: bool,
     user_paused: bool,
+    activity: ActivityOverride,
     last: PowerDecision,
     wake_held: bool,
 }
@@ -264,6 +332,7 @@ fn runtime() -> &'static Mutex<Runtime> {
             signals,
             useful_work: false,
             user_paused: false,
+            activity: ActivityOverride::Auto,
             last,
             wake_held: false,
         })
@@ -302,6 +371,16 @@ pub fn set_user_paused(paused: bool) {
     refresh_locked(&mut rt);
 }
 
+pub fn set_activity_override(activity: ActivityOverride) {
+    let mut rt = lock_runtime();
+    rt.activity = activity;
+    refresh_locked(&mut rt);
+}
+
+pub fn activity_override() -> ActivityOverride {
+    lock_runtime().activity
+}
+
 pub fn refresh() -> PowerDecision {
     let mut rt = lock_runtime();
     refresh_locked(&mut rt);
@@ -324,6 +403,7 @@ pub fn status_json() -> Value {
     let rt = lock_runtime();
     let decision = rt.last.clone();
     let settings = rt.settings.clone();
+    let activity = rt.activity;
     drop(rt);
     json!({
         "settings": settings.to_json(),
@@ -335,6 +415,8 @@ pub fn status_json() -> Value {
         "keepAwake": decision.keep_awake,
         "wakeLockHeld": wake_lock_held(),
         "idleResumeSeconds": settings.idle_resume_secs,
+        "activityOverride": activity.id(),
+        "activityOverrideMessage": activity.message(),
     })
 }
 
@@ -391,11 +473,12 @@ pub fn shutdown() {
 }
 
 fn refresh_locked(rt: &mut Runtime) {
-    rt.last = decide(
+    rt.last = decide_with_override(
         &rt.settings,
         rt.signals.as_ref(),
         rt.useful_work,
         rt.user_paused,
+        rt.activity,
     );
 }
 
@@ -433,6 +516,7 @@ pub fn reset_for_tests() {
     rt.signals = Arc::new(AlwaysIdlePluggedIn);
     rt.useful_work = false;
     rt.user_paused = false;
+    rt.activity = ActivityOverride::Auto;
     refresh_locked(&mut rt);
     drop(rt);
     apply_wake_lock(false);
@@ -748,5 +832,84 @@ mod tests {
             "Paused while you're using your computer"
         );
         assert!(HoldReason::OnBattery.message().contains("battery"));
+        assert_eq!(HoldReason::Manual.message(), "Paused");
+    }
+
+    #[test]
+    fn unpause_override_allows_work_while_the_computer_is_in_use() {
+        let settings = default_settings();
+        let signals = MockSignals::new(100, false);
+        let held = decide(&settings, &signals, true, false);
+        assert_eq!(held.hold, HoldReason::UserActive);
+
+        let running = decide_with_override(&settings, &signals, true, false, ActivityOverride::Run);
+        assert_eq!(running.hold, HoldReason::None);
+        assert!(running.work_allowed());
+        assert!(running.keep_awake);
+    }
+
+    #[test]
+    fn unpause_override_does_not_skip_battery_hold() {
+        let settings = default_settings();
+        let signals = MockSignals::new(100, true);
+        let decision =
+            decide_with_override(&settings, &signals, true, false, ActivityOverride::Run);
+        assert_eq!(decision.hold, HoldReason::OnBattery);
+        assert!(!decision.work_allowed());
+    }
+
+    #[test]
+    fn manual_pause_holds_work_even_when_idle() {
+        let settings = default_settings();
+        let signals = MockSignals::new(10 * 60 * 1000, false);
+        let idle = decide(&settings, &signals, true, false);
+        assert_eq!(idle.hold, HoldReason::None);
+
+        let paused = decide_with_override(&settings, &signals, true, false, ActivityOverride::Hold);
+        assert_eq!(paused.hold, HoldReason::Manual);
+        assert!(!paused.work_allowed());
+        assert!(!paused.keep_awake);
+    }
+
+    #[test]
+    fn clearing_override_restores_pause_while_in_use() {
+        let settings = default_settings();
+        let signals = MockSignals::new(100, false);
+        let auto = decide_with_override(&settings, &signals, true, false, ActivityOverride::Auto);
+        assert_eq!(auto.hold, HoldReason::UserActive);
+        assert_eq!(
+            ActivityOverride::parse("unpause"),
+            Some(ActivityOverride::Run)
+        );
+        assert_eq!(
+            ActivityOverride::parse("pause"),
+            Some(ActivityOverride::Hold)
+        );
+        assert_eq!(
+            ActivityOverride::parse("auto"),
+            Some(ActivityOverride::Auto)
+        );
+    }
+
+    #[test]
+    fn wait_while_throttled_unblocks_after_unpause() {
+        let _g = guard();
+        let _progress = crate::progress::lock_for_tests();
+        reset_for_tests();
+        let signals = MockSignals::new(0, false);
+        set_signals_for_tests(Arc::new(signals.clone()));
+        apply_settings(PowerSettings {
+            pause_while_in_use: true,
+            run_on_battery: true,
+            ..PowerSettings::default()
+        });
+        let waiter = thread::spawn(|| {
+            wait_while_throttled();
+        });
+        thread::sleep(Duration::from_millis(80));
+        assert!(!waiter.is_finished());
+        set_activity_override(ActivityOverride::Run);
+        waiter.join().unwrap();
+        reset_for_tests();
     }
 }

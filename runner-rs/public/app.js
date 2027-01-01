@@ -76,11 +76,6 @@ pauseBtn.addEventListener("click", async () => {
   await refresh();
 });
 
-document.getElementById("queueBtn").addEventListener("click", async () => {
-  await post("/api/queue", { count: 3 });
-  await refresh();
-});
-
 document.getElementById("continuousBtn").addEventListener("click", async () => {
   const enabled = document.getElementById("continuousBtn").dataset.enabled === "1";
   await post("/api/continuous", { continuous: !enabled });
@@ -129,6 +124,24 @@ if (powerForm) {
       idleResumeSeconds: Math.round(minutes * 60),
     });
     await refresh();
+  });
+}
+
+const activityOverrideBtn = document.getElementById("activityOverrideBtn");
+const activityAutoBtn = document.getElementById("activityAutoBtn");
+if (activityOverrideBtn) {
+  activityOverrideBtn.addEventListener("click", async () => {
+    const next = activityOverrideBtn.dataset.action === "unpause" ? "run" : "hold";
+    await post("/api/activity-override", { override: next });
+    await refresh();
+    await refreshProgress();
+  });
+}
+if (activityAutoBtn) {
+  activityAutoBtn.addEventListener("click", async () => {
+    await post("/api/activity-override", { override: "auto" });
+    await refresh();
+    await refreshProgress();
   });
 }
 
@@ -452,14 +465,48 @@ function renderGpuReadout(status) {
   }
 }
 
+function renderActivityOverride(status) {
+  const btn = document.getElementById("activityOverrideBtn");
+  const autoBtn = document.getElementById("activityAutoBtn");
+  const hint = document.getElementById("activityOverrideHint");
+  if (!btn) return;
+  const power = status.power || {};
+  const override = power.activityOverride || "auto";
+  const hold = power.hold || "none";
+  const heldForActivity = hold === "user_active" || hold === "manual" || override === "hold";
+  btn.dataset.action = heldForActivity ? "unpause" : "pause";
+  btn.textContent = heldForActivity ? "Unpause" : "Pause";
+  btn.className = "btn " + (heldForActivity ? "resume" : "pause");
+  btn.disabled = Boolean(status.paused);
+  if (autoBtn) autoBtn.classList.toggle("hidden", override === "auto");
+  if (hint) {
+    if (override === "run" && hold !== "on_battery") {
+      hint.textContent = "Keeping work running while you use this computer. This lasts until you Pause, switch back to automatic pause, or restart.";
+      hint.classList.remove("hidden");
+    } else if (override === "hold") {
+      hint.textContent = "Computing is paused. Unpause to keep working, or switch back to automatic pause.";
+      hint.classList.remove("hidden");
+    } else {
+      hint.textContent = "";
+      hint.classList.add("hidden");
+    }
+  }
+}
+
 function renderPowerSettings(status) {
   const power = status.power || {};
   const settings = power.settings || {};
   const statusEl = document.getElementById("powerStatus");
   if (statusEl) {
     const hold = power.holdMessage || (power.holdingWork ? "Paused" : "Running when work is available");
+    const session = power.activityOverride === "run"
+      ? "Unpaused for this session"
+      : power.activityOverride === "hold"
+        ? "Paused for this session"
+        : "Automatic pause while using this computer";
     kv(statusEl, [
       ["Right now", hold || (power.keepAwake ? "Keeping this computer awake while work runs" : "Ready")],
+      ["This session", session],
       ["Power", power.onBattery ? "On battery" : "Plugged in"],
       ["Sleep", power.wakeLockHeld || power.keepAwake ? "Staying awake while work runs" : "Can sleep when idle"],
     ]);
@@ -485,6 +532,7 @@ function render(status) {
   renderProgress(status);
   renderUpdate(status);
   renderStorage(status);
+  renderActivityOverride(status);
   kv(document.getElementById("coordinator"), [
     ["Connection", status.coordinatorConnected ? "Connected" : (status.coordinatorUrl ? "Not connected" : "Not configured")],
     ["Coordinator", status.coordinatorUrl || "pilot-latest GitHub release"],
@@ -585,8 +633,8 @@ function render(status) {
   }
 
   pauseBtn.dataset.paused = status.paused ? "1" : "0";
-  pauseBtn.textContent = status.paused ? "Resume" : "Pause";
-  pauseBtn.className = "btn " + (status.paused ? "resume" : "pause");
+  pauseBtn.textContent = status.paused ? "Resume lending" : "Stop lending";
+  pauseBtn.className = "btn ghost";
   const holdingWork = Boolean(status.power && status.power.holdingWork);
   if (window.PBDWebGPU) window.PBDWebGPU.setPaused(status.paused || holdingWork);
 
@@ -618,7 +666,7 @@ function render(status) {
       activeEmpty.textContent = status.catalogProgress || "Catalog complete.";
     } else if (!status.continuous && status.queueDrained) {
       activeEmpty.textContent =
-        "All queued work units are complete. Click Queue +3 Units or enable Continuous Mode to keep lending compute.";
+        "All queued work units are complete. Turn Continuous Mode on to keep lending compute.";
     } else {
       activeEmpty.textContent = "Waiting for the coordinator to assign a unit.";
     }
