@@ -57,7 +57,11 @@ shaders or catalog slices. Lease and submit send that loaded bundle SHA-256.
 If the coordinator is configured but briefly unreachable, the runner keeps the
 cached coordinator bundle instead of switching to the GitHub release:
 
-- `GET /api/status`
+- `GET /api/status` — dashboard snapshot. `units` and `ledger` are capped;
+  `unitsTotal` / `ledgerLength` report the full history. Slice maps still
+  include per-slice status for the current tier.
+- `GET /api/units?offset=0&limit=50` — paged unit history
+- `GET /api/ledger` — full append-only ledger
 - `POST /api/research-cause`
 
 Open [http://localhost:4180](http://localhost:4180) for the dashboard.
@@ -84,7 +88,9 @@ settings live under **Details** and are stored in `state.json`. Defaults:
   machine stays responsive. Full speed resumes after **2 minutes** of no
   input (adjustable from 1 to 30 minutes). The current research cause does
   not change. An in-flight GPU dispatch is allowed to finish; leases keep
-  renewing while work is held.
+  renewing while work is held. Pause, Unpause/Pause, and Stop lending still
+  register this device, fetch the cause list and catalog, and heartbeat so
+  the dashboard stays populated. They do not lease or compute new work.
 - Live status **Unpause** / **Pause**: a session-only override for demos.
   **Unpause** keeps computing even while you use the mouse or keyboard.
   **Pause** holds computing the same way an activity pause does. **Use

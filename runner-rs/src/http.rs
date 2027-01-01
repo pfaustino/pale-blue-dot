@@ -4,7 +4,7 @@ use crate::progress;
 use crate::storage::StorageController;
 use crate::update::UpdateController;
 use axum::body::Body;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -40,15 +40,25 @@ pub async fn serve_with_updater(
     };
     let app = Router::new()
         .route("/api/status", get(status).options(preflight))
+        .route("/api/units", get(units_page).options(preflight))
         .route("/api/progress", get(live_progress).options(preflight))
-        .route("/api/research-cause", post(research_cause).options(preflight))
+        .route(
+            "/api/research-cause",
+            post(research_cause).options(preflight),
+        )
         .route("/api/pause", post(pause).options(preflight))
         .route("/api/resume", post(resume).options(preflight))
         .route("/api/queue", post(queue).options(preflight))
         .route("/api/continuous", post(continuous).options(preflight))
         .route("/api/compute-lane", post(compute_lane).options(preflight))
-        .route("/api/power-settings", post(power_settings).options(preflight))
-        .route("/api/activity-override", post(activity_override).options(preflight))
+        .route(
+            "/api/power-settings",
+            post(power_settings).options(preflight),
+        )
+        .route(
+            "/api/activity-override",
+            post(activity_override).options(preflight),
+        )
         .route("/api/limits", post(limits).options(preflight))
         .route("/api/update", get(update_status).options(preflight))
         .route("/api/update/check", post(update_check).options(preflight))
@@ -56,8 +66,14 @@ pub async fn serve_with_updater(
         .route("/api/update/cancel", post(update_cancel).options(preflight))
         .route("/api/update/auto", post(update_auto).options(preflight))
         .route("/api/storage", get(storage_status).options(preflight))
-        .route("/api/storage/validate", post(storage_validate).options(preflight))
-        .route("/api/storage/change", post(storage_change).options(preflight))
+        .route(
+            "/api/storage/validate",
+            post(storage_validate).options(preflight),
+        )
+        .route(
+            "/api/storage/change",
+            post(storage_change).options(preflight),
+        )
         .route("/api/ledger", get(ledger).options(preflight))
         .route("/api/export.json", get(export_json))
         .route("/api/export.csv", get(export_csv))
@@ -76,11 +92,23 @@ fn cors(headers: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::new();
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         if allowed_origin(origin) {
-            out.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_str(origin).unwrap());
+            out.insert(
+                header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                HeaderValue::from_str(origin).unwrap(),
+            );
             out.insert(header::VARY, HeaderValue::from_static("Origin"));
-            out.insert(header::ACCESS_CONTROL_ALLOW_METHODS, HeaderValue::from_static("GET, POST, OPTIONS"));
-            out.insert(header::ACCESS_CONTROL_ALLOW_HEADERS, HeaderValue::from_static("Content-Type"));
-            out.insert("Access-Control-Allow-Private-Network", HeaderValue::from_static("true"));
+            out.insert(
+                header::ACCESS_CONTROL_ALLOW_METHODS,
+                HeaderValue::from_static("GET, POST, OPTIONS"),
+            );
+            out.insert(
+                header::ACCESS_CONTROL_ALLOW_HEADERS,
+                HeaderValue::from_static("Content-Type"),
+            );
+            out.insert(
+                "Access-Control-Allow-Private-Network",
+                HeaderValue::from_static("true"),
+            );
         }
     }
     out
@@ -117,7 +145,8 @@ async fn preflight(headers: HeaderMap) -> Response {
 fn json_ok(headers: &HeaderMap, body: Value) -> Response {
     let mut res = Json(body).into_response();
     res.headers_mut().extend(cors(headers));
-    res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     res
 }
 
@@ -141,6 +170,27 @@ async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
 
 async fn live_progress(headers: HeaderMap) -> Response {
     json_ok(&headers, progress::snapshot())
+}
+
+async fn units_page(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(query): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let offset = query
+        .get("offset")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    let limit = query
+        .get("limit")
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let coordinator = state.coordinator.clone();
+    let body = tokio::task::spawn_blocking(move || coordinator.units_page(offset, limit))
+        .await
+        .unwrap_or_else(|_| json!({"error": "units unavailable"}));
+    json_ok(&headers, body)
 }
 
 async fn update_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
@@ -215,7 +265,11 @@ async fn update_auto(
     json_ok(&headers, state.updater.set_auto_update(enabled))
 }
 
-async fn research_cause(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+async fn research_cause(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
     let cause = body
         .get("causeId")
         .or_else(|| body.get("researchCause"))
@@ -237,7 +291,11 @@ async fn resume(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     json_ok(&headers, state.coordinator.resume())
 }
 
-async fn queue(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+async fn queue(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
     let count = body.get("count").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
     match state.coordinator.queue_units(count) {
         Ok(v) => json_ok(&headers, v),
@@ -245,16 +303,31 @@ async fn queue(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body
     }
 }
 
-async fn continuous(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    let enabled = body.get("continuous").and_then(|v| v.as_bool()).unwrap_or(true);
+async fn continuous(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let enabled = body
+        .get("continuous")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
     match state.coordinator.set_continuous(enabled) {
         Ok(v) => json_ok(&headers, v),
         Err(err) => json_ok(&headers, json!({"error": err.to_string()})),
     }
 }
 
-async fn compute_lane(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
-    let pref = body.get("preference").or_else(|| body.get("lane")).and_then(|v| v.as_str()).unwrap_or("auto");
+async fn compute_lane(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let pref = body
+        .get("preference")
+        .or_else(|| body.get("lane"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("auto");
     match state.coordinator.set_preference(pref) {
         Ok(v) => json_ok(&headers, v),
         Err(err) => json_ok(&headers, json!({"error": err.to_string()})),
@@ -311,14 +384,22 @@ async fn export_csv(State(state): State<Arc<AppState>>) -> Response {
 async fn result(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     match state.coordinator.read_result(&id) {
         Some(v) => Json(v).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({"error": "result not found"}))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "result not found"})),
+        )
+            .into_response(),
     }
 }
 
 async fn shader(State(state): State<Arc<AppState>>, Path(id): Path<String>) -> Response {
     match state.coordinator.read_shader_source(&id) {
         Some(src) => ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], src).into_response(),
-        None => (StatusCode::NOT_FOUND, Json(json!({"error": "shader not found"}))).into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "shader not found"})),
+        )
+            .into_response(),
     }
 }
 
@@ -340,7 +421,11 @@ async fn static_file(method: Method, uri: axum::http::Uri) -> Response {
         }
         return (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response();
     };
-    let rel = if uri.path() == "/" { "index.html" } else { uri.path().trim_start_matches('/') };
+    let rel = if uri.path() == "/" {
+        "index.html"
+    } else {
+        uri.path().trim_start_matches('/')
+    };
     if rel.contains("..") {
         return (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))).into_response();
     }
@@ -359,7 +444,9 @@ async fn static_file(method: Method, uri: axum::http::Uri) -> Response {
                 "application/octet-stream"
             };
             let body = if rel.ends_with(".html") {
-                Body::from(inject_pilot_disclaimer(String::from_utf8_lossy(&bytes).into_owned()))
+                Body::from(inject_pilot_disclaimer(
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ))
             } else {
                 Body::from(bytes)
             };

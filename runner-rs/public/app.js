@@ -309,13 +309,27 @@ function unitForSlice(units, causeId, slice) {
     if (sliceIndex == null && sliceId) return Boolean(u.slice && u.slice.id === sliceId);
     return false;
   });
-  return (
+  const fromUnits = (
     matches.find((u) => sliceState(u) === "running") ||
     matches.find((u) => sliceState(u) === "pending") ||
     matches.find((u) => u.status === "verified") ||
     matches[matches.length - 1] ||
     null
   );
+  if (fromUnits) return fromUnits;
+  if (slice && slice.status) {
+    return {
+      unitId: slice.unitId,
+      status: slice.status,
+      displayStatus: slice.displayStatus,
+      resultSummary: slice.resultSummary,
+      compute: slice.elapsedMs != null ? { elapsedMs: slice.elapsedMs } : null,
+      researchCause: causeId,
+      slice: slice,
+      sliceIndex: slice.index,
+    };
+  }
+  return null;
 }
 
 function renderProgress(status) {
@@ -818,7 +832,14 @@ function render(status) {
       .join("\n");
   }
 
-  document.getElementById("unitsBody").innerHTML = status.units
+  const unitsTotal = status.unitsTotal != null ? Number(status.unitsTotal) : (status.units || []).length;
+  const unitsHint = document.getElementById("unitsHistoryHint");
+  if (unitsHint) {
+    unitsHint.textContent = status.unitsTruncated
+      ? "Showing the latest " + formatCount((status.units || []).length) + " of " + formatCount(unitsTotal) + " units. Export JSON for the full history."
+      : "";
+  }
+  document.getElementById("unitsBody").innerHTML = (status.units || [])
     .map((u) => {
       return (
         "<tr>" +
@@ -838,7 +859,13 @@ function render(status) {
     })
     .join("");
 
-  document.getElementById("ledgerBody").innerHTML = status.ledger
+  const ledgerHint = document.getElementById("ledgerHistoryHint");
+  if (ledgerHint) {
+    ledgerHint.textContent = status.ledgerTruncated
+      ? "Showing the latest " + formatCount((status.ledger || []).length) + " of " + formatCount(status.ledgerLength || 0) + " ledger entries. Export JSON for the full history."
+      : "";
+  }
+  document.getElementById("ledgerBody").innerHTML = (status.ledger || [])
     .slice()
     .reverse()
     .map((e) => {

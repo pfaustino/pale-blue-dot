@@ -178,6 +178,7 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         .await
         .unwrap();
     assert!(app_js.contains("/api/status"));
+    assert!(html.contains("unitsHistoryHint"));
     assert!(app_js.contains("/api/progress"));
     assert!(app_js.contains("/api/research-cause"));
     assert!(app_js.contains("/api/power-settings"));
@@ -222,6 +223,16 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         .json()
         .await
         .unwrap();
+    let units_page: Value = client
+        .get(format!("{base}/api/units?offset=0&limit=10"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(units_page["units"].as_array().is_some());
+    assert!(units_page["total"].as_u64().is_some());
     for key in [
         "hardware",
         "gpu",
@@ -239,6 +250,7 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         "catalogs",
         "catalogProgress",
         "units",
+        "unitsTotal",
         "ledger",
         "update",
         "storage",
