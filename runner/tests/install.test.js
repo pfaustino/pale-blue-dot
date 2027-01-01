@@ -51,8 +51,12 @@ describe("installed runner paths and process launch", () => {
     const createRelease = workflow.indexOf('gh release create pilot-latest "$COMMIT_EXE"');
     assert.ok(commitUpload > 0 && updateUpload > commitUpload, "publish the commit installer before client-update.json");
     assert.ok(createRelease > 0 && !workflow.includes('gh release create pilot-latest "$EXE" "$BUNDLE" "$MANIFEST" "$UPDATE"'));
-    assert.match(iss, /Filename: "\{app\}\\PaleBlueDot\.exe"/);
+    assert.match(iss, /Launch-PaleBlueDot\.ps1/);
+    assert.match(iss, /PrivilegesRequired=lowest/);
     assert.doesNotMatch(iss, /skipifsilent/);
+    const launch = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "Launch-PaleBlueDot.ps1"), "utf8");
+    assert.match(launch, /Win32_Process/);
+    assert.match(launch, /explorer\.exe/);
   });
 
   it("restarts an unexpectedly exited desktop runner with backoff", () => {
@@ -64,6 +68,13 @@ describe("installed runner paths and process launch", () => {
     assert.match(host, /updateHandoff \|\| UpdaterIsRunning\(\)/);
     const program = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "desktop-host", "Program.cs"), "utf8");
     assert.match(program, /PaleBlueDotDesktopHost/);
+    assert.match(program, /RelaunchCurrentProcessIfGuarded/);
+    const clean = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "desktop-host", "CleanLaunch.cs"), "utf8");
+    assert.match(clean, /GetProcessMitigationPolicy/);
+    assert.match(clean, /Win32_Process/);
+    const hostForm = fs.readFileSync(path.join(__dirname, "..", "installer", "windows", "desktop-host", "MainForm.cs"), "utf8");
+    assert.match(hostForm, /FolderBrowserDialog/);
+    assert.match(hostForm, /pickFolder/);
   });
 
   it("lets the desktop host keep PBD_DATA_DIR when the user already set it", () => {

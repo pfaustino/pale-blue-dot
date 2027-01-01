@@ -81,6 +81,9 @@ async fn main() -> anyhow::Result<()> {
             )?;
         }
         Commands::Run { port, host } => {
+            if pale_blue_dot_rs::windows_launch::relaunch_if_redirection_guard_enforced() {
+                return Ok(());
+            }
             let data_dir = resolve_data_dir();
             std::fs::create_dir_all(&data_dir)?;
             let lock = match RunnerLock::acquire(&data_dir, port) {

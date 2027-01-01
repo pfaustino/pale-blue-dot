@@ -66,6 +66,7 @@ struct Inner {
     quorum_cursor: usize,
     consecutive_download_failures: u32,
     update_hold: bool,
+    storage_hold: bool,
     last_heartbeat_ms: u64,
     leased_unit_id: Option<String>,
     power_settings: PowerSettings,
@@ -108,6 +109,7 @@ impl Coordinator {
             quorum_cursor: 0,
             consecutive_download_failures: 0,
             update_hold: false,
+            storage_hold: false,
             last_heartbeat_ms: 0,
             leased_unit_id: None,
             power_settings: PowerSettings::from_json(&json!({})),
@@ -227,7 +229,7 @@ impl Coordinator {
         }
         let snapshot = {
             let inner = self.lock_inner();
-            if inner.paused || inner.update_hold {
+            if inner.paused || inner.update_hold || inner.storage_hold {
                 return Ok(());
             }
             match inner.remote.clone() {
@@ -429,6 +431,14 @@ impl Coordinator {
         self.lock_inner().update_hold
     }
 
+    pub fn set_storage_hold(&self, hold: bool) {
+        self.lock_inner().storage_hold = hold;
+    }
+
+    pub fn storage_hold(&self) -> bool {
+        self.lock_inner().storage_hold
+    }
+
     pub fn pause(&self) -> Value {
         let mut inner = self.lock_inner();
         inner.paused = true;
@@ -508,9 +518,9 @@ impl Coordinator {
     }
 
     pub fn tick(&self) -> Result<()> {
-        let (paused, update_hold, data_dir) = {
+        let (paused, update_hold, storage_hold, data_dir) = {
             let inner = self.lock_inner();
-            (inner.paused, inner.update_hold, inner.data_dir.clone())
+            (inner.paused, inner.update_hold, inner.storage_hold, inner.data_dir.clone())
         };
         power::set_user_paused(paused);
         if paused {
@@ -521,6 +531,11 @@ impl Coordinator {
         if update_hold {
             power::set_useful_work(false);
             progress::waiting_for_work("Waiting to install an update after this unit finishes.");
+            return Ok(());
+        }
+        if storage_hold {
+            power::set_useful_work(false);
+            progress::waiting_for_work("Waiting to change the download folder after this unit finishes.");
             return Ok(());
         }
         let decision = power::refresh();
@@ -537,7 +552,7 @@ impl Coordinator {
         let bundle = ensure_workload_bundle(&data_dir);
         {
             let mut inner = self.lock_inner();
-            if inner.paused || inner.update_hold {
+            if inner.paused || inner.update_hold || inner.storage_hold {
                 return Ok(());
             }
             match bundle {
@@ -586,7 +601,7 @@ impl Coordinator {
         }
         self.refresh_quorum_batch(8)?;
         let mut inner = self.lock_inner();
-        if inner.paused || inner.update_hold {
+        if inner.paused || inner.update_hold || inner.storage_hold {
             return Ok(());
         }
         let decision = power::refresh();

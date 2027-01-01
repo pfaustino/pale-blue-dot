@@ -32,6 +32,7 @@ if (-not (Test-Path $RustExe)) { throw "pale-blue-dot-rs.exe was not built." }
 Copy-Item $RustExe (Join-Path $Stage "pale-blue-dot-rs.exe")
 Copy-Item (Join-Path $RunnerRs "public") (Join-Path $Stage "public") -Recurse
 Copy-Item (Join-Path $PSScriptRoot "Stop-PaleBlueDot.ps1") (Join-Path $Stage "Stop-PaleBlueDot.ps1")
+Copy-Item (Join-Path $PSScriptRoot "Launch-PaleBlueDot.ps1") (Join-Path $Stage "Launch-PaleBlueDot.ps1")
 
 $PublishDir = Join-Path $PSScriptRoot "desktop-host\publish"
 if (Test-Path $PublishDir) { Remove-Item $PublishDir -Recurse -Force }

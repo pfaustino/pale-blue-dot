@@ -199,7 +199,8 @@ td { white-space: normal; }
   padding: 12px 14px;
   margin-bottom: 16px;
 }
-.hidden { display: none; }
+.hidden,
+.limits.hidden { display: none; }
 
 .grid {
   display: grid;
@@ -256,6 +257,10 @@ td { white-space: normal; }
   width: 110px;
   font-size: 14px;
 }
+#storagePathInput {
+  width: min(420px, 100%);
+}
+#storageError { color: var(--bad); }
 
 .live-head { display: flex; justify-content: space-between; align-items: center; }
 .pill {

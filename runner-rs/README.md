@@ -92,11 +92,15 @@ payload. The runner keeps that cache under `PBD_DATASET_CACHE_GB` (default
 unit finishes, except files needed by the active or queued units and files
 another runner on the same machine has marked in use. If one required file is
 larger than the cap, that file is kept and everything else evictable is
-removed. `PBD_DATASET_CACHE_DIR` points the cache at a shared folder so a GPU
-runner and a CPU verifier can reuse one copy; the default remains
-`<dataDir>/datasets`. `PBD_DATASET_MIN_FREE_GB` (default 5) triggers
-aggressive eviction and a dashboard warning when the cache volume is low on
-free space. `/api/status` includes `datasetCache`.
+removed. The dashboard **Storage location** setting shows the current download
+folder, how much space those files use, and free space on that drive. **Change
+folder…** lets a volunteer pick another folder or drive, then either move the
+existing downloads or start fresh. The choice is saved in that runner's data
+directory, so a second instance with its own data dir keeps its own folder.
+`PBD_DATASET_CACHE_DIR` still overrides the saved folder for a shared cache.
+The default remains `<dataDir>/datasets`. `PBD_DATASET_MIN_FREE_GB` (default 5)
+triggers aggressive eviction and a dashboard warning when the cache volume is
+low on free space. `/api/status` includes `datasetCache` and `storage`.
 
 The Windows desktop host still defaults `PBD_DATA_DIR` to
 `%LOCALAPPDATA%\PaleBlueDot\data`. It does not switch the cache to a shared
@@ -106,7 +110,13 @@ re-download on a nearly full disk. To share one cache, or to put datasets on
 another drive, set `PBD_DATASET_CACHE_DIR` (for example
 `D:\PaleBlueDot\dataset-cache`) and optionally `PBD_DATA_DIR` before starting
 the runner. The desktop host honors `PBD_DATA_DIR` when that variable is
-already set.
+already set. Volunteers can also use **Storage location** on the dashboard
+instead of a junction or environment variable.
+
+Silent installs and in-app updates reopen Pale Blue Dot through a launch path
+that does not inherit the installer's Windows Redirection Guard flag. That
+keeps a user-created dataset junction readable, matching a normal Start-menu
+launch.
 
 Installed Windows desktop builds (`PBD_INSTALLED=1`) read
 `client-update.json` from the `pilot-latest` GitHub release, compare the

@@ -71,6 +71,7 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(html.contains("Recent compute times"));
     assert!(html.contains("id=\"sliceLegend\""));
     assert!(html.contains("id=\"updateCard\""));
+    assert!(html.contains("id=\"storageCard\""));
     assert!(html.contains("id=\"powerCard\""));
     assert!(html.contains("Keep this computer awake while work is running"));
     assert!(html.contains("Pause while I'm using this computer"));
@@ -123,6 +124,9 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(app_js.contains("/api/research-cause"));
     assert!(app_js.contains("/api/power-settings"));
     assert!(app_js.contains("renderPowerSettings"));
+    assert!(app_js.contains("/api/storage/change"));
+    assert!(html.contains("Change folder"));
+    assert!(html.contains("Storage location"));
     assert!(app_js.contains("renderLiveProgress"));
     assert!(app_js.contains("Phase 1 Simulated Credits"));
     assert!(app_js.contains("coordinatorStatus"));
@@ -157,6 +161,7 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         "units",
         "ledger",
         "update",
+        "storage",
         "liveProgress",
     ] {
         assert!(status.get(key).is_some(), "missing status.{key}");
