@@ -76,12 +76,23 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(html.contains("Keep this computer awake while work is running"));
     assert!(html.contains("Pause while I'm using this computer"));
     assert!(html.contains("Keep working on battery"));
+    assert!(html.contains("id=\"activityOverrideBtn\""));
+    assert!(html.contains("id=\"activityAutoBtn\""));
+    assert!(html.contains("Use automatic pause"));
     assert!(html.contains("id=\"updateBanner\""));
     assert!(html.contains("id=\"bannerUpdateBtn\""));
     assert!(html.contains("Check for a newer version"));
     assert!(html.contains(">Update</button>"));
     assert!(html.contains("A newer version is ready"));
     assert!(html.contains("id=\"pauseBtn\""));
+    assert!(html.contains("Stop lending"));
+    assert!(html.contains("id=\"continuousBtn\""));
+    assert!(!html.contains("Queue +3 Units"));
+    assert!(!html.contains("id=\"queueBtn\""));
+    let header = html.split("id=\"nowWorking\"").next().unwrap_or("");
+    assert!(header.contains("Stop lending"));
+    assert!(!header.contains(">Pause</button>"));
+    assert!(!header.contains("Queue +3"));
     assert!(html.contains("id=\"causeSelect\""));
     assert!(html.contains("id=\"laneSelect\""));
     assert!(html.contains("id=\"settingsGrid\""));
@@ -100,6 +111,8 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(status_area.contains("id=\"activityLog\""));
     assert!(status_area.contains("id=\"currentTask\""));
     assert!(status_area.contains("id=\"liveLog\""));
+    assert!(status_area.contains("id=\"activityOverrideBtn\""));
+    assert!(status_area.contains("Unpause") || status_area.contains(">Pause</button>"));
     let update_card = html.split("id=\"updateCard\"").nth(1).unwrap_or("");
     assert!(!update_card.contains("SHA-256"));
     assert!(!update_card.contains("PaleBlueDot-Setup.exe"));
@@ -125,13 +138,19 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         "now-working",
         "status-area",
     ] {
-        assert!(css_text.contains(token), "missing slice palette token {token}");
+        assert!(
+            css_text.contains(token),
+            "missing slice palette token {token}"
+        );
     }
     assert!(
         !css_text.contains("animation: pulse 1.1s"),
         "slice tiles must not pulse outside the status area"
     );
-    assert!(css_text.contains("pulse-beat"), "status area keeps the per-second pulse");
+    assert!(
+        css_text.contains("pulse-beat"),
+        "status area keeps the per-second pulse"
+    );
     assert!(
         !css_text.contains(".slice-tile.verified { background: var(--cause)"),
         "slice tiles must not use the cause accent"
@@ -148,9 +167,17 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(app_js.contains("/api/progress"));
     assert!(app_js.contains("/api/research-cause"));
     assert!(app_js.contains("/api/power-settings"));
+    assert!(app_js.contains("/api/activity-override"));
     assert!(app_js.contains("renderPowerSettings"));
+    assert!(app_js.contains("renderActivityOverride"));
     assert!(app_js.contains("activityHold"));
     assert!(app_js.contains("holdMessage"));
+    assert!(app_js.contains("Unpause"));
+    assert!(app_js.contains("Stop lending"));
+    assert!(app_js.contains("Resume lending"));
+    assert!(app_js.contains("Turn Continuous Mode on to keep lending compute."));
+    assert!(!app_js.contains("queueBtn"));
+    assert!(!app_js.contains("Queue +3 Units"));
     assert!(app_js.contains("/api/storage/change"));
     assert!(html.contains("Change folder"));
     assert!(html.contains("Storage location"));
@@ -159,7 +186,9 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(app_js.contains("coordinatorStatus"));
     assert!(app_js.contains("sliceLegend"));
     assert!(app_js.contains("u.dataset"));
-    assert!(app_js.contains("Waiting for confirmation") || html.contains("Waiting for confirmation"));
+    assert!(
+        app_js.contains("Waiting for confirmation") || html.contains("Waiting for confirmation")
+    );
     assert!(app_js.contains("tickLiveClock"));
     assert!(!app_js.contains("causeSelectBanner"));
     assert!(!app_js.contains("progressBar"));
@@ -247,6 +276,44 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         .await
         .unwrap();
     assert_eq!(resumed["paused"], false);
+
+    let unpaused: Value = client
+        .post(format!("{base}/api/activity-override"))
+        .json(&serde_json::json!({"override": "unpause"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unpaused["power"]["activityOverride"], "run");
+    assert_eq!(unpaused["paused"], false);
+
+    let held: Value = client
+        .post(format!("{base}/api/activity-override"))
+        .json(&serde_json::json!({"override": "pause"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(held["power"]["activityOverride"], "hold");
+    assert_eq!(held["power"]["hold"], "manual");
+    assert_eq!(held["power"]["holdingWork"], true);
+
+    let automatic: Value = client
+        .post(format!("{base}/api/activity-override"))
+        .json(&serde_json::json!({"override": "auto"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(automatic["power"]["activityOverride"], "auto");
+    let saved = std::fs::read_to_string(dir.path().join("state.json")).unwrap_or_default();
+    assert!(!saved.contains("activityOverride"));
 
     let continuous: Value = client
         .post(format!("{base}/api/continuous"))

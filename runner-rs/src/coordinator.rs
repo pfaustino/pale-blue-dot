@@ -10,7 +10,7 @@ use crate::jobs::{finish_job, prepare_job};
 use crate::kernels;
 use crate::ledger::Ledger;
 use crate::paths::{offline, resolve_data_dir};
-use crate::power::{self, PowerSettings};
+use crate::power::{self, ActivityOverride, PowerSettings};
 use crate::progress;
 use crate::project::{self, cause_by_id, default_cause_id, normalize_cause, rollover_order};
 use crate::remote::{coordinator_base, LeaseGuard, RemoteClient, RemoteError};
@@ -134,6 +134,7 @@ impl Coordinator {
             let inner = coordinator.lock_inner();
             dataset_cache::protect_units(&inner.data_dir, &inner.units);
             let _ = dataset_cache::maintain(&inner.data_dir, 0);
+            inner.cleanup_finished_cause_datasets();
         }
         let _ = coordinator.status();
         Ok(coordinator)
@@ -350,6 +351,7 @@ impl Coordinator {
         }
         let mut inner = self.lock_inner();
         inner.apply_quorum_updates(updates)?;
+        inner.cleanup_finished_cause_datasets();
         drop(inner);
         // tick() is blocked inside a long download or compute, so the quorum
         // thread is what keeps the coordinator lease and last_seen fresh.
@@ -460,6 +462,39 @@ impl Coordinator {
         inner.save()?;
         power::apply_settings(inner.power_settings.clone());
         inner.push_log("Power and comfort settings updated");
+        Ok(inner.status_now())
+    }
+
+    /// Session-only Unpause/Pause. Does not change saved Power and comfort settings.
+    pub fn set_activity_override(&self, mode: &str) -> Result<Value> {
+        let Some(activity) = ActivityOverride::parse(mode) else {
+            return Err(anyhow!("Choose Unpause, Pause, or automatic pause."));
+        };
+        power::set_activity_override(activity);
+        let mut inner = self.lock_inner();
+        match activity {
+            ActivityOverride::Run => {
+                inner.push_log("Keeping work running while you use this computer");
+            }
+            ActivityOverride::Hold => {
+                inner.push_log("Paused");
+            }
+            ActivityOverride::Auto => {
+                inner.push_log("Automatic pause while using this computer is back on");
+            }
+        }
+        if inner.paused {
+            progress::set_paused(true);
+        } else {
+            let decision = power::refresh();
+            if decision.work_allowed() {
+                progress::clear_activity_hold();
+            } else {
+                power::set_useful_work(false);
+                progress::set_activity_hold(decision.hold.message());
+                inner.coordinator_status = decision.hold.message().to_string();
+            }
+        }
         Ok(inner.status_now())
     }
 
@@ -625,6 +660,7 @@ impl Coordinator {
         }
         let Some((index, role)) = inner.next_assignment() else {
             power::set_useful_work(false);
+            inner.cleanup_finished_cause_datasets();
             inner.note_live_idle();
             return Ok(());
         };
@@ -1355,23 +1391,50 @@ impl Inner {
         let Ok(stats) = client.stats() else {
             return false;
         };
-        stats
-            .get("causes")
-            .and_then(|v| v.as_array())
+        cause_exhausted_from_stats(&stats, cause)
+    }
+
+    fn cause_ready_for_dataset_cleanup(&self, cause: &str) -> bool {
+        if !dataset_cache::valid_cause_id(cause) {
+            return false;
+        }
+        if self.has_open_work(cause) || self.has_retryable_quarantine(cause) {
+            return false;
+        }
+        if self.coordinator_configured() {
+            let Some(stats) = self.coordinator_stats.as_ref() else {
+                return false;
+            };
+            return cause_exhausted_from_stats(stats, cause);
+        }
+        self.local_cause_fully_exhausted(cause)
+    }
+
+    fn local_cause_fully_exhausted(&self, cause: &str) -> bool {
+        let catalog = self.active_slices(cause);
+        if catalog.is_empty() {
+            return false;
+        }
+        if self.cause_tiers.get(cause).copied().unwrap_or(1) < max_tier(cause) {
+            return false;
+        }
+        self.catalog_finished(cause) || self.tier_exhausted(cause)
+    }
+
+    fn finished_causes_for_dataset_cleanup(&self) -> Vec<String> {
+        dataset_cache::cached_cause_ids(&self.data_dir)
             .into_iter()
-            .flatten()
-            .find(|row| row.get("cause_id").and_then(|v| v.as_str()) == Some(cause))
-            .map(|row| {
-                if stats.get("catalog_ready").and_then(|v| v.as_bool()) == Some(false)
-                    || stats.get("catalog_expanding").and_then(|v| v.as_bool()) == Some(true)
-                {
-                    return false;
-                }
-                let total = row.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
-                let verified = row.get("verified").and_then(|v| v.as_u64()).unwrap_or(0);
-                total > 0 && verified >= total
-            })
-            .unwrap_or(false)
+            .filter(|cause| self.cause_ready_for_dataset_cleanup(cause))
+            .collect()
+    }
+
+    fn cleanup_finished_cause_datasets(&self) {
+        dataset_cache::protect_units(&self.data_dir, &self.units);
+        let causes = self.finished_causes_for_dataset_cleanup();
+        if causes.is_empty() {
+            return;
+        }
+        let _ = dataset_cache::cleanup_finished_causes(&self.data_dir, &causes);
     }
 
     fn advance_remote_cause(&mut self) -> Result<()> {
@@ -2237,6 +2300,7 @@ impl Inner {
     }
 
     fn evict_dataset_cache(&self) {
+        self.cleanup_finished_cause_datasets();
         dataset_cache::protect_units(&self.data_dir, &self.units);
         let _ = dataset_cache::maintain_after_unit(&self.data_dir);
     }
@@ -3323,6 +3387,29 @@ fn params_bytes(params: &[u32; 8]) -> Vec<u8> {
     out
 }
 
+pub fn cause_exhausted_from_stats(stats: &Value, cause: &str) -> bool {
+    if stats.get("catalog_ready").and_then(|v| v.as_bool()) == Some(false)
+        || stats.get("catalog_expanding").and_then(|v| v.as_bool()) == Some(true)
+    {
+        return false;
+    }
+    stats
+        .get("causes")
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .find(|row| row.get("cause_id").and_then(|v| v.as_str()) == Some(cause))
+        .map(|row| {
+            if row.get("catalog_complete").and_then(|v| v.as_bool()) == Some(false) {
+                return false;
+            }
+            let total = row.get("total").and_then(|v| v.as_u64()).unwrap_or(0);
+            let verified = row.get("verified").and_then(|v| v.as_u64()).unwrap_or(0);
+            total > 0 && verified >= total
+        })
+        .unwrap_or(false)
+}
+
 pub fn stay_on_cause_until_exhausted(
     current: &str,
     catalog_complete: bool,
@@ -3346,4 +3433,65 @@ fn _slice_at(cause: &str, index: usize) -> Option<Value> {
 
 pub fn data_dir_from(path: &Path) -> PathBuf {
     path.to_path_buf()
+}
+
+#[cfg(test)]
+mod finished_cause_cleanup_tests {
+    use super::*;
+    use crate::dataset_cache::{self, cache_dir};
+
+    fn write_cached(data_dir: &Path, cause: &str, name: &str) -> PathBuf {
+        let dir = cache_dir(data_dir).join(cause);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, b"dataset").unwrap();
+        path
+    }
+
+    #[test]
+    fn coordinator_cleanup_drops_exhausted_cause_and_keeps_active_or_open_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let previous_url = std::env::var("PBD_BOINC_SERVER_URL").ok();
+        std::env::set_var("PBD_BOINC_SERVER_URL", "http://127.0.0.1:9");
+        std::env::set_var("PBD_DATASET_CACHE_GB", "20");
+        std::env::set_var("PBD_DATASET_MIN_FREE_GB", "0");
+
+        let epilepsy = write_cached(dir.path(), "epilepsy", "chb01_03.edf");
+        let parkinsons = write_cached(dir.path(), "parkinsons", "parkinsons.data");
+        let lung = write_cached(dir.path(), "lung-cancer", "chembl-egfr-ic50.json");
+
+        let coordinator = Coordinator::new(dir.path().to_path_buf()).unwrap();
+        {
+            let mut inner = coordinator.lock_inner();
+            inner.coordinator_url = Some("http://127.0.0.1:9".into());
+            inner.research_cause = "epilepsy".into();
+            inner.coordinator_stats = Some(json!({
+                "catalog_ready": true,
+                "catalog_expanding": false,
+                "causes": [
+                    {"cause_id": "epilepsy", "total": 10, "verified": 4, "catalog_complete": true},
+                    {"cause_id": "parkinsons", "total": 6, "verified": 6, "catalog_complete": true},
+                    {"cause_id": "lung-cancer", "total": 5, "verified": 5, "catalog_complete": true}
+                ]
+            }));
+            inner.units = vec![json!({
+                "unitId": "lung-open",
+                "remote": true,
+                "status": "awaiting_quorum",
+                "researchCause": "lung-cancer",
+                "slice": {"file": "chembl-egfr-ic50.json", "id": "egfr"}
+            })];
+            inner.cleanup_finished_cause_datasets();
+        }
+
+        assert!(epilepsy.exists(), "active unfinished cause datasets stay");
+        assert!(!parkinsons.exists(), "exhausted cause datasets are deleted");
+        assert!(lung.exists(), "open-unit files stay even after the cause catalog is done");
+
+        match previous_url {
+            Some(value) => std::env::set_var("PBD_BOINC_SERVER_URL", value),
+            None => std::env::remove_var("PBD_BOINC_SERVER_URL"),
+        }
+        let _ = dataset_cache::status_json(dir.path());
+    }
 }

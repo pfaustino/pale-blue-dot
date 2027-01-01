@@ -2,8 +2,8 @@
 mod common;
 
 use pale_blue_dot_rs::dataset_cache::{
-    self, cache_dir, config, maintain, maintain_after_unit, parse_gb, pin_file, protect_units,
-    release_process_pins,
+    self, cache_dir, cleanup_finished_causes, config, maintain, maintain_after_unit, parse_gb,
+    pin_file, protect_units, release_process_pins,
 };
 use pale_blue_dot_rs::datasets::get_dataset;
 use serde_json::json;
@@ -327,4 +327,67 @@ fn maintain_after_unit_releases_process_pins() {
     assert!(path.exists());
     maintain_after_unit(dir.path()).unwrap();
     assert!(!path.exists());
+}
+
+#[test]
+fn finished_cause_cleanup_keeps_active_cause_and_open_unit_files() {
+    let _lock = env_lock();
+    let dir = common::temp_data();
+    let _env = EnvGuard::set(&[
+        ("PBD_DATASET_CACHE_DIR", None),
+        ("PBD_DATASET_CACHE_GB", Some("20")),
+        ("PBD_DATASET_MIN_FREE_GB", Some("0")),
+    ]);
+    let active = write_cached(dir.path(), "epilepsy", "still-needed.edf", &[1u8; 2000]);
+    let finished = write_cached(dir.path(), "parkinsons", "parkinsons.data", &[2u8; 2000]);
+    let finished_extra = write_cached(dir.path(), "parkinsons", "park1.ts", &[3u8; 2000]);
+    let open_unit = write_cached(
+        dir.path(),
+        "lung-cancer",
+        "chembl-egfr-ic50.json",
+        &[4u8; 2000],
+    );
+    protect_units(
+        dir.path(),
+        &[json!({
+            "status": "awaiting_quorum",
+            "researchCause": "lung-cancer",
+            "slice": {"file": "chembl-egfr-ic50.json", "id": "egfr"}
+        })],
+    );
+    let report = cleanup_finished_causes(
+        dir.path(),
+        &["parkinsons".into(), "lung-cancer".into()],
+    )
+    .unwrap();
+    assert!(active.exists(), "the active unfinished cause must keep its datasets");
+    assert!(!finished.exists(), "an exhausted cause should drop unused downloads");
+    assert!(!finished_extra.exists(), "an exhausted cause folder should be cleared");
+    assert!(
+        open_unit.exists(),
+        "files still needed by an open unit must stay even if that cause is listed"
+    );
+    assert!(report.removed.iter().any(|path| path.ends_with("parkinsons.data")));
+    assert!(!cache_dir(dir.path()).join("parkinsons").exists());
+}
+
+#[test]
+fn finished_cause_cleanup_respects_pins_and_shared_runner_path() {
+    let _lock = env_lock();
+    let dir = common::temp_data();
+    let _env = EnvGuard::set(&[
+        ("PBD_DATASET_CACHE_DIR", None),
+        ("PBD_DATASET_CACHE_GB", Some("20")),
+        ("PBD_DATASET_MIN_FREE_GB", Some("0")),
+    ]);
+    let pinned = write_cached(dir.path(), "alzheimers", "participants.tsv", &[5u8; 1500]);
+    let unused = write_cached(dir.path(), "alzheimers", "old-subject.set", &[6u8; 1500]);
+    pin_file(&pinned);
+    cleanup_finished_causes(dir.path(), &["alzheimers".into()]).unwrap();
+    assert!(pinned.exists(), "pinned files stay until the unit releases them");
+    assert!(!unused.exists(), "unpinned exhausted-cause files are removed");
+    release_process_pins();
+    protect_units(dir.path(), &[]);
+    cleanup_finished_causes(dir.path(), &["alzheimers".into()]).unwrap();
+    assert!(!pinned.exists(), "after pins drop, leftover exhausted-cause files go too");
 }

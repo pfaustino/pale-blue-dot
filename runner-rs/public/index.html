@@ -17,12 +17,11 @@
         <p class="eyebrow">Lend My Device &amp; Earn</p>
         <h1>Pale Blue Dot</h1>
         <p class="sub">
-          This device lends compute to open research. Pause anytime. Results stay on this machine until they are confirmed.
+          This device lends compute to open research. Pause computing anytime. Results stay on this machine until they are confirmed.
         </p>
       </div>
       <div class="top-actions">
-        <button id="pauseBtn" class="btn pause" type="button">Pause</button>
-        <button id="queueBtn" class="btn" type="button">Queue +3 Units</button>
+        <button id="pauseBtn" class="btn ghost" type="button">Stop lending</button>
         <button id="continuousBtn" class="btn ghost" type="button">Continuous Mode: On</button>
         <a class="btn ghost" href="/api/export.csv">Export CSV</a>
         <a class="btn ghost" href="/api/export.json">Export JSON</a>
@@ -48,8 +47,11 @@
         <div class="now-working-live">
           <span id="nowWorkingPulse" class="pulse-dot" aria-hidden="true"></span>
           <span id="nowWorkingPhase" class="pill">Waiting for work</span>
+          <button id="activityOverrideBtn" class="btn pause" type="button">Pause</button>
+          <button id="activityAutoBtn" class="btn ghost hidden" type="button">Use automatic pause</button>
         </div>
       </div>
+      <p id="activityOverrideHint" class="hint hidden"></p>
       <ol id="nowWorkingSteps" class="phase-steps"></ol>
       <div class="live-bar" id="nowWorkingBarWrap">
         <div id="nowWorkingBar" class="live-bar-fill indeterminate"></div>

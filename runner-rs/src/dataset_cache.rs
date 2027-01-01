@@ -249,6 +249,46 @@ pub fn maintain_after_unit(data_dir: &Path) -> Result<EvictReport> {
     maintain(data_dir, 0)
 }
 
+/// Cause ids are a single path segment under the dataset cache (`datasets/<cause>/`).
+pub fn valid_cause_id(cause: &str) -> bool {
+    let trimmed = cause.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('.')
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.contains("..")
+}
+
+pub fn cached_cause_ids(data_dir: &Path) -> Vec<String> {
+    let cfg = config(data_dir);
+    let mut causes = Vec::new();
+    let Ok(entries) = fs::read_dir(&cfg.dir) else {
+        return causes;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if valid_cause_id(&name) {
+            causes.push(name);
+        }
+    }
+    causes.sort();
+    causes
+}
+
+/// Delete cached downloads for causes the coordinator (or local catalog) has
+/// marked exhausted. Pin and open-unit protection still apply, so files needed
+/// by queued/assigned/verifying/awaiting-quorum work stay on disk.
+pub fn cleanup_finished_causes(data_dir: &Path, causes: &[String]) -> Result<EvictReport> {
+    let cfg = config(data_dir);
+    ensure_dir(&cfg.dir)?;
+    let _guard = CacheLock::acquire(&cfg.dir)?;
+    cleanup_finished_locked(&cfg, causes)
+}
+
 pub fn prepare_for_download(data_dir: &Path, extra_needed: u64) -> Result<EvictReport> {
     let cfg = config(data_dir);
     ensure_dir(&cfg.dir)?;
@@ -410,6 +450,78 @@ fn protected_paths(root: &Path) -> HashSet<PathBuf> {
         }
     }
     protected
+}
+
+fn cause_id_for_path(path: &Path, cache_root: &Path) -> Option<String> {
+    let rel = path.strip_prefix(cache_root).ok()?;
+    let mut parts = rel.iter();
+    let cause = parts.next()?.to_string_lossy().to_string();
+    if valid_cause_id(&cause) {
+        Some(cause)
+    } else {
+        None
+    }
+}
+
+fn cleanup_finished_locked(cfg: &CacheConfig, causes: &[String]) -> Result<EvictReport> {
+    let allowed: HashSet<String> = causes
+        .iter()
+        .filter(|cause| valid_cause_id(cause))
+        .cloned()
+        .collect();
+    let files = list_cache_files(&cfg.dir);
+    let protected = protected_paths(&cfg.dir);
+    let mut used: u64 = files.iter().map(|f| f.bytes).sum();
+    let mut report = EvictReport {
+        used_bytes: used,
+        ..EvictReport::default()
+    };
+    if allowed.is_empty() {
+        return Ok(report);
+    }
+    for entry in files {
+        let Some(cause) = cause_id_for_path(&entry.path, &cfg.dir) else {
+            continue;
+        };
+        if !allowed.contains(&cause) {
+            continue;
+        }
+        if protected.contains(&entry.path) {
+            continue;
+        }
+        match fs::remove_file(&entry.path) {
+            Ok(()) => {
+                used = used.saturating_sub(entry.bytes);
+                report.freed_bytes = report.freed_bytes.saturating_add(entry.bytes);
+                report.removed.push(entry.path);
+            }
+            Err(_) => continue,
+        }
+    }
+    for cause in &allowed {
+        let cause_dir = cfg.dir.join(cause);
+        let Ok(entries) = fs::read_dir(&cause_dir) else {
+            continue;
+        };
+        let leftover: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+        let keep_protected = leftover.iter().any(|path| protected.contains(path));
+        if keep_protected {
+            continue;
+        }
+        for path in leftover {
+            let name = path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if path.is_file() && name == "manifest.json" {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        let _ = fs::remove_dir(&cause_dir);
+    }
+    report.used_bytes = used;
+    let _ = write_all_pins(&cfg.dir);
+    Ok(report)
 }
 
 fn evict_locked(cfg: &CacheConfig, extra_needed: u64, _aggressive: bool) -> Result<EvictReport> {

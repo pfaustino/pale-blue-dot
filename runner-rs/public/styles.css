@@ -490,7 +490,9 @@ td.duration { white-space: nowrap; font-variant-numeric: tabular-nums; }
   gap: 16px;
   align-items: flex-start;
 }
-.now-working-live { display: flex; align-items: center; gap: 10px; }
+.now-working-live { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
+.now-working-live .btn { min-width: 0; padding: 8px 12px; }
+#activityOverrideHint { margin: 8px 0 0; }
 .pulse-dot {
   width: 12px;
   height: 12px;

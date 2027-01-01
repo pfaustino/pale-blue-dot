@@ -22,6 +22,7 @@ const { detectGpus, primaryGpu } = require("./gpu");
 const { sliceAt, catalogSize, slicesFor, expansionSlices, tierLabel, maxTier, recordsSpec, unitMission } = require("./catalog");
 const { loadProjectFile } = require("./project");
 const { getDataset } = require("./datasets");
+const datasetCache = require("./dataset-cache");
 const { normalizePreference, selectComputeLane, isGpuLane, cpuLane } = require("./lanes");
 
 const POSTED_USD_PER_HOUR = 0.2;
@@ -733,7 +734,10 @@ class Coordinator {
       await this.advanceContinuous();
       assignment = this.nextAssignment();
     }
-    if (!assignment) return;
+    if (!assignment) {
+      this.cleanupFinishedCauseDatasets();
+      return;
+    }
     const lane = this.laneFor(assignment.role, assignment.unit);
     if (!lane) return;
     this.running = true;
@@ -746,8 +750,35 @@ class Coordinator {
     } finally {
       this.running = false;
       this.active = null;
+      this.cleanupFinishedCauseDatasets();
+      datasetCache.maintainAfterUnit(this.dataDir);
       this.save();
     }
+  }
+
+  causeHasOpenDatasetWork(causeId) {
+    const cause = causeId || this.researchCause;
+    return this.units.some((unit) => {
+      if ((unit.researchCause || workunits.DEFAULT_CAUSE_ID) !== cause) return false;
+      return ["queued", "assigned", "unverified", "verifying", "awaiting_quorum"].includes(unit.status);
+    });
+  }
+
+  localCauseFullyExhausted(causeId) {
+    const cause = causeId || this.researchCause;
+    if (this.causeHasOpenDatasetWork(cause) || this.hasRetryableQuarantine(cause)) return false;
+    const catalog = this.activeSlices(cause);
+    if (!catalog.length) return false;
+    const tier = Number(this.causeTiers[cause] || 1);
+    if (tier < maxTier(cause)) return false;
+    return this.catalogFinished(cause) || this.tierExhausted(cause);
+  }
+
+  cleanupFinishedCauseDatasets() {
+    datasetCache.protectUnits(this.dataDir, this.units);
+    const finished = datasetCache.cachedCauseIds(this.dataDir).filter((cause) => this.localCauseFullyExhausted(cause));
+    if (!finished.length) return;
+    datasetCache.cleanupFinishedCauses(this.dataDir, finished);
   }
 
   quarantineFailedUnit(assignment, err) {
