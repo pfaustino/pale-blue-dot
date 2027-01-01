@@ -190,6 +190,19 @@
         </form>
         <p class="hint">Auto uses Docker GPU when NVIDIA passthrough works, otherwise the dashboard WebGPU shader. CPU Only keeps the existing CPU runner.</p>
       </article>
+      <article class="card" id="powerCard">
+        <h2>Power and comfort</h2>
+        <dl id="powerStatus" class="kv"></dl>
+        <form id="powerForm" class="limits power-settings">
+          <label class="update-toggle"><input id="keepAwakePluggedIn" type="checkbox" checked /> Keep this computer awake while work is running (when plugged in)</label>
+          <label class="update-toggle"><input id="keepAwakeOnBattery" type="checkbox" /> Also keep awake on battery</label>
+          <label class="update-toggle"><input id="runOnBattery" type="checkbox" /> Keep working on battery</label>
+          <label class="update-toggle"><input id="pauseWhileInUse" type="checkbox" checked /> Pause while I'm using this computer</label>
+          <label>Resume after idle minutes <input id="idleResumeMinutes" name="idleResumeMinutes" type="number" min="1" max="30" step="1" value="2" /></label>
+          <button class="btn" type="submit">Save power settings</button>
+        </form>
+        <p class="hint">While work is running, Pale Blue Dot can keep the computer from sleeping. The screen can still turn off. By default a laptop on battery is allowed to sleep and heavy computing waits until it is plugged in. If you move the mouse or type, computing eases off so the computer stays responsive, then resumes after you leave it idle.</p>
+      </article>
       <article class="card">
         <h2>Sandbox and limits</h2>
         <dl id="sandbox" class="kv"></dl>

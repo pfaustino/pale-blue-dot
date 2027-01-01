@@ -71,6 +71,10 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(html.contains("Recent compute times"));
     assert!(html.contains("id=\"sliceLegend\""));
     assert!(html.contains("id=\"updateCard\""));
+    assert!(html.contains("id=\"powerCard\""));
+    assert!(html.contains("Keep this computer awake while work is running"));
+    assert!(html.contains("Pause while I'm using this computer"));
+    assert!(html.contains("Keep working on battery"));
     assert!(html.contains("id=\"updateBanner\""));
     assert!(html.contains("id=\"bannerUpdateBtn\""));
     assert!(html.contains("Check for a newer version"));
@@ -117,6 +121,8 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(app_js.contains("/api/status"));
     assert!(app_js.contains("/api/progress"));
     assert!(app_js.contains("/api/research-cause"));
+    assert!(app_js.contains("/api/power-settings"));
+    assert!(app_js.contains("renderPowerSettings"));
     assert!(app_js.contains("renderLiveProgress"));
     assert!(app_js.contains("Phase 1 Simulated Credits"));
     assert!(app_js.contains("coordinatorStatus"));
@@ -138,6 +144,7 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         "sandbox",
         "limits",
         "paused",
+        "power",
         "continuous",
         "computeLane",
         "balances",
@@ -213,4 +220,23 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         .await
         .unwrap();
     assert_eq!(continuous["continuous"], false);
+
+    let power: Value = client
+        .post(format!("{base}/api/power-settings"))
+        .json(&serde_json::json!({
+            "keepAwakePluggedIn": true,
+            "pauseWhileInUse": false,
+            "idleResumeSeconds": 180,
+            "runOnBattery": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(power["power"]["settings"]["pauseWhileInUse"], false);
+    assert_eq!(power["power"]["settings"]["idleResumeSeconds"], 180);
+    assert_eq!(power["power"]["settings"]["runOnBattery"], true);
+    assert_eq!(power["researchCause"], switched["researchCause"]);
 }

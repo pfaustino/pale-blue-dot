@@ -3,6 +3,7 @@ use rayon::prelude::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 fn note_chunk(done: &AtomicU64, total: u64) {
+    crate::power::wait_while_throttled();
     let n = done.fetch_add(1, Ordering::Relaxed) + 1;
     if n == total || n % 8 == 0 {
         progress::set_compute_done(n);
@@ -242,6 +243,7 @@ pub fn parkinsons_kernel(input: &[i32], params: &[u32]) -> Vec<i32> {
     for i in 0..n {
         sum = i64_add_i32(sum, idiv(input[i], 1000));
         if i % 4096 == 0 {
+            crate::power::wait_while_throttled();
             progress::set_compute_done(i as u64);
         }
     }
@@ -378,6 +380,7 @@ pub fn climate_kernel(input: &[i32], params: &[u32]) -> Vec<i32> {
         sum_x = i64_add_i32(sum_x, input[i * 2]);
         sum_y = i64_add_i32(sum_y, input[i * 2 + 1]);
         if i % 4096 == 0 {
+            crate::power::wait_while_throttled();
             progress::set_compute_done(i as u64);
         }
     }
@@ -513,6 +516,7 @@ pub fn epilepsy_line_length(packed: &[i32], channels: usize, samples: usize, win
 }
 
 pub fn run_kernel(shader_id: &str, input: &[i32], params: &[u32]) -> anyhow::Result<Vec<i32>> {
+    crate::power::wait_while_throttled();
     progress::begin_compute("local-cpu", 0);
     Ok(match shader_id {
         "lung-cancer-docking" => lung_kernel(input, params),

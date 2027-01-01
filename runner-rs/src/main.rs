@@ -92,6 +92,7 @@ async fn main() -> anyhow::Result<()> {
                 Err(err) => return Err(err.into()),
             };
             ensure_gpu();
+            pale_blue_dot_rs::power::start_background();
             let coordinator = Coordinator::new(data_dir.clone())?;
             let tick = coordinator.clone();
             std::thread::spawn(move || loop {
@@ -146,6 +147,7 @@ async fn main() -> anyhow::Result<()> {
             println!("Dashboard: http://localhost:{port}");
             println!("Data:      {}", data_dir.display());
             let result = http::serve_with_updater(coordinator, updater, &host, port).await;
+            pale_blue_dot_rs::power::shutdown();
             drop(lock);
             result?;
         }

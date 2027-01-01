@@ -18,6 +18,7 @@ pub fn pack_offline_bundle(data_dir: &Path) {
 }
 
 pub fn temp_data() -> TempDir {
+    pale_blue_dot_rs::power::reset_for_tests();
     tempfile::tempdir().unwrap()
 }
 

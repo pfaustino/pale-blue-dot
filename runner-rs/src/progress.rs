@@ -95,12 +95,14 @@ struct Meta {
     last_completed_label: String,
     last_completed_at_ms: u64,
     last_completed_ms: u64,
+    hold_detail: String,
     events: VecDeque<Value>,
 }
 
 struct Tracker {
     phase: AtomicU8,
     paused: AtomicBool,
+    activity_hold: AtomicBool,
     pulse: AtomicU64,
     unit_started_ms: AtomicU64,
     phase_started_ms: AtomicU64,
@@ -130,6 +132,7 @@ fn tracker() -> &'static Tracker {
     TRACKER.get_or_init(|| Tracker {
         phase: AtomicU8::new(Phase::WaitingWork as u8),
         paused: AtomicBool::new(false),
+        activity_hold: AtomicBool::new(false),
         pulse: AtomicU64::new(0),
         unit_started_ms: AtomicU64::new(0),
         phase_started_ms: AtomicU64::new(now_ms()),
@@ -159,6 +162,7 @@ fn tracker() -> &'static Tracker {
             last_completed_label: String::new(),
             last_completed_at_ms: 0,
             last_completed_ms: 0,
+            hold_detail: String::new(),
             events: VecDeque::new(),
         }),
     })
@@ -207,8 +211,38 @@ pub fn set_phase_detail(phase: Phase, detail: &str) {
 pub fn set_paused(paused: bool) {
     tracker().paused.store(paused, RELAXED);
     if paused {
+        tracker().activity_hold.store(false, RELAXED);
         set_phase_inner(Phase::Paused, Some("Lending is paused."), true);
     }
+}
+
+pub fn set_activity_hold(detail: &str) {
+    if tracker().paused.load(RELAXED) {
+        return;
+    }
+    let already = tracker().activity_hold.swap(true, RELAXED);
+    {
+        let mut meta = lock_meta();
+        meta.hold_detail = detail.to_string();
+        meta.detail = detail.to_string();
+    }
+    if !already {
+        set_phase_inner(Phase::Paused, Some(detail), true);
+    } else {
+        bump_pulse();
+    }
+}
+
+pub fn clear_activity_hold() {
+    if !tracker().activity_hold.swap(false, RELAXED) {
+        return;
+    }
+    lock_meta().hold_detail.clear();
+    bump_pulse();
+}
+
+pub fn activity_hold() -> bool {
+    tracker().activity_hold.load(RELAXED)
 }
 
 pub fn begin_unit(
@@ -223,6 +257,7 @@ pub fn begin_unit(
 ) {
     let t = tracker();
     t.paused.store(false, RELAXED);
+    t.activity_hold.store(false, RELAXED);
     t.unit_started_ms.store(now_ms(), RELAXED);
     t.bytes_done.store(0, RELAXED);
     t.bytes_total.store(0, RELAXED);
@@ -471,7 +506,9 @@ fn lane_label(lane: &str) -> &'static str {
 pub fn snapshot() -> Value {
     let t = tracker();
     let now = now_ms();
-    let paused = t.paused.load(RELAXED);
+    let user_paused = t.paused.load(RELAXED);
+    let activity_hold = t.activity_hold.load(RELAXED);
+    let paused = user_paused || activity_hold;
     let phase = if paused {
         Phase::Paused
     } else {
@@ -537,13 +574,25 @@ pub fn snapshot() -> Value {
     };
     let meta = lock_meta();
     let lane = meta.lane.clone();
+    let phase_label = if activity_hold && !user_paused && !meta.hold_detail.is_empty() {
+        meta.hold_detail.clone()
+    } else {
+        phase.label().to_string()
+    };
+    let detail = if activity_hold && !user_paused && !meta.hold_detail.is_empty() {
+        meta.hold_detail.clone()
+    } else {
+        meta.detail.clone()
+    };
     json!({
         "nowMs": now,
         "pulse": t.pulse.load(RELAXED),
         "paused": paused,
+        "userPaused": user_paused,
+        "activityHold": activity_hold,
         "phase": phase.id(),
-        "phaseLabel": phase.label(),
-        "detail": meta.detail,
+        "phaseLabel": phase_label,
+        "detail": detail,
         "determinate": determinate,
         "percent": pct,
         "unitId": if meta.unit_id.is_empty() { Value::Null } else { json!(meta.unit_id) },
@@ -606,10 +655,20 @@ pub fn snapshot() -> Value {
 }
 
 #[doc(hidden)]
+pub fn lock_for_tests() -> std::sync::MutexGuard<'static, ()> {
+    static TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+}
+
+#[doc(hidden)]
 pub fn reset_for_tests() {
     let t = tracker();
     t.phase.store(Phase::WaitingWork as u8, RELAXED);
     t.paused.store(false, RELAXED);
+    t.activity_hold.store(false, RELAXED);
     t.pulse.store(0, RELAXED);
     t.unit_started_ms.store(0, RELAXED);
     t.phase_started_ms.store(now_ms(), RELAXED);
@@ -640,6 +699,7 @@ pub fn reset_for_tests() {
         last_completed_label: String::new(),
         last_completed_at_ms: 0,
         last_completed_ms: 0,
+        hold_detail: String::new(),
         events: VecDeque::new(),
     };
 }
@@ -647,14 +707,11 @@ pub fn reset_for_tests() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use std::thread;
     use std::time::Duration;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
     fn guard() -> std::sync::MutexGuard<'static, ()> {
-        TEST_LOCK.lock().unwrap_or_else(|err| err.into_inner())
+        lock_for_tests()
     }
 
     #[test]

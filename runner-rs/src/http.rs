@@ -43,6 +43,7 @@ pub async fn serve_with_updater(
         .route("/api/queue", post(queue).options(preflight))
         .route("/api/continuous", post(continuous).options(preflight))
         .route("/api/compute-lane", post(compute_lane).options(preflight))
+        .route("/api/power-settings", post(power_settings).options(preflight))
         .route("/api/limits", post(limits).options(preflight))
         .route("/api/update", get(update_status).options(preflight))
         .route("/api/update/check", post(update_check).options(preflight))
@@ -206,6 +207,17 @@ async fn continuous(State(state): State<Arc<AppState>>, headers: HeaderMap, Json
 async fn compute_lane(State(state): State<Arc<AppState>>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
     let pref = body.get("preference").or_else(|| body.get("lane")).and_then(|v| v.as_str()).unwrap_or("auto");
     match state.coordinator.set_preference(pref) {
+        Ok(v) => json_ok(&headers, v),
+        Err(err) => json_ok(&headers, json!({"error": err.to_string()})),
+    }
+}
+
+async fn power_settings(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    match state.coordinator.set_power_settings(&body) {
         Ok(v) => json_ok(&headers, v),
         Err(err) => json_ok(&headers, json!({"error": err.to_string()})),
     }
