@@ -45,6 +45,17 @@ describe("AutoDock Vina sample docking cause", () => {
     assert.equal(fs.existsSync(path.join(__dirname, "..", "src", "docking")), false);
   });
 
+  it("accepts CRLF PDBQT copies and still matches the published input hashes", () => {
+    const src = path.join(__dirname, "..", "..", "boinc-server", "docking", "5U04_receptor.pdbqt");
+    const lf = fs.readFileSync(src, "utf8").replace(/\r\n/g, "\n");
+    const crlf = lf.replace(/\n/g, "\r\n");
+    const hash = (text) => require("crypto").createHash("sha256").update(Buffer.from(text.replace(/\r\n/g, "\n"))).digest("hex");
+    const job = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "boinc-server", "docking", "job.json"), "utf8"));
+    assert.equal(hash(lf), job.receptor.sha256);
+    assert.equal(hash(crlf), job.receptor.sha256);
+    assert.notEqual(require("crypto").createHash("sha256").update(crlf).digest("hex"), job.receptor.sha256);
+  });
+
   it("runs a real Vina unit twice and returns the same quorum hash", async () => {
     const unit = {
       unitId: "wu-vina",

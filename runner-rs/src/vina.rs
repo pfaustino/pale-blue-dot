@@ -38,8 +38,8 @@ pub fn run_vina_job(unit: &Value, data_dir: &Path) -> Result<Value> {
         .pointer("/receptor/file")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow!("docking job is missing receptor file"))?;
-    let receptor = root.join(receptor_file);
-    let receptor_sha = sha256_hex(&fs::read(&receptor)?);
+    let receptor_src = root.join(receptor_file);
+    let receptor_sha = sha256_docking_file(&receptor_src)?;
     let expected_receptor = job
         .pointer("/receptor/sha256")
         .and_then(|v| v.as_str())
@@ -50,6 +50,8 @@ pub fn run_vina_job(unit: &Value, data_dir: &Path) -> Result<Value> {
 
     let scratch = data_dir.join("scratch-vina");
     fs::create_dir_all(&scratch)?;
+    let receptor = scratch.join("receptor.pdbqt");
+    write_lf_copy(&receptor_src, &receptor)?;
     let mut rows = Vec::new();
     let total = ligands.len().max(1) as u64;
     progress::begin_compute("local-cpu", total);
@@ -64,20 +66,22 @@ pub fn run_vina_job(unit: &Value, data_dir: &Path) -> Result<Value> {
             .get("file")
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow!("ligand {ligand_id} is missing a file"))?;
-        let ligand_path = root.join(ligand_file);
-        let ligand_sha = sha256_hex(&fs::read(&ligand_path)?);
+        let ligand_src = root.join(ligand_file);
+        let ligand_sha = sha256_docking_file(&ligand_src)?;
         let expected_ligand = ligand.get("sha256").and_then(|v| v.as_str()).unwrap_or("");
         if ligand_sha != expected_ligand {
             return Err(anyhow!("ligand PDBQT SHA-256 mismatch for {ligand_id}"));
         }
+        let ligand_path = scratch.join(format!("{ligand_id}.pdbqt"));
+        write_lf_copy(&ligand_src, &ligand_path)?;
         let conf_path = scratch.join(format!("{ligand_id}.conf"));
         let out_path = scratch.join(format!("{ligand_id}_out.pdbqt"));
         let box_cfg = job.get("box").cloned().unwrap_or(Value::Null);
         let vina_cfg = job.get("vina").cloned().unwrap_or(Value::Null);
         let conf = format!(
             "receptor = {}\nligand = {}\ncenter_x = {}\ncenter_y = {}\ncenter_z = {}\nsize_x = {}\nsize_y = {}\nsize_z = {}\ncpu = 1\nseed = {}\nexhaustiveness = {}\nnum_modes = {}\nenergy_range = {}\n",
-            receptor.display(),
-            ligand_path.display(),
+            vina_config_path(&receptor),
+            vina_config_path(&ligand_path),
             num(&box_cfg, "center_x"),
             num(&box_cfg, "center_y"),
             num(&box_cfg, "center_z"),
@@ -279,6 +283,24 @@ fn make_executable(path: &Path) -> Result<()> {
         fs::set_permissions(path, perms)?;
     }
     let _ = path;
+    Ok(())
+}
+
+fn vina_config_path(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+fn lf_bytes(path: &Path) -> Result<Vec<u8>> {
+    let text = fs::read_to_string(path)?.replace("\r\n", "\n");
+    Ok(text.into_bytes())
+}
+
+fn sha256_docking_file(path: &Path) -> Result<String> {
+    Ok(sha256_hex(&lf_bytes(path)?))
+}
+
+fn write_lf_copy(src: &Path, dest: &Path) -> Result<()> {
+    fs::write(dest, lf_bytes(src)?)?;
     Ok(())
 }
 

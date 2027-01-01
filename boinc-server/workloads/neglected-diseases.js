@@ -12,6 +12,18 @@ function sha256File(filePath) {
   return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
 }
 
+function lfBytes(filePath) {
+  return Buffer.from(fs.readFileSync(filePath, "utf8").replace(/\r\n/g, "\n"));
+}
+
+function sha256DockingFile(filePath) {
+  return crypto.createHash("sha256").update(lfBytes(filePath)).digest("hex");
+}
+
+function writeLfCopy(src, dest) {
+  fs.writeFileSync(dest, lfBytes(src));
+}
+
 function dockingRoot() {
   const bundled = path.join(__dirname, "..", "docking");
   if (fs.existsSync(path.join(bundled, "job.json"))) return bundled;
@@ -89,27 +101,31 @@ async function run(unit, ctx) {
   const exhaustiveness = Number(slice.exhaustiveness) || (ctx.offline ? 1 : 16);
   const seed = Number(slice.seed || job.vina.seed || unit.seed || 1701);
   const vinaPath = await ensureVina(ctx.dataDir);
-  const receptor = path.join(root, job.receptor.file);
-  if (sha256File(receptor) !== job.receptor.sha256) {
+  const receptorSrc = path.join(root, job.receptor.file);
+  if (sha256DockingFile(receptorSrc) !== job.receptor.sha256) {
     throw new Error("receptor PDBQT SHA-256 mismatch");
   }
 
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "pbd-vina-"));
+  const receptor = path.join(scratch, "receptor.pdbqt");
+  writeLfCopy(receptorSrc, receptor);
   const rows = [];
   try {
     for (let i = 0; i < ligands.length; i++) {
       await ctx.waitWhilePaused();
       const ligand = ligands[i];
-      const ligandPath = path.join(root, ligand.file);
-      if (sha256File(ligandPath) !== ligand.sha256) {
+      const ligandSrc = path.join(root, ligand.file);
+      if (sha256DockingFile(ligandSrc) !== ligand.sha256) {
         throw new Error("ligand PDBQT SHA-256 mismatch for " + ligand.id);
       }
+      const ligandPath = path.join(scratch, ligand.id + ".pdbqt");
+      writeLfCopy(ligandSrc, ligandPath);
       ctx.progress("Docking " + ligand.name + " with AutoDock Vina", Math.round(((i + 0.1) / ligands.length) * 100));
       const outPath = path.join(scratch, ligand.id + "_out.pdbqt");
       const confPath = path.join(scratch, ligand.id + ".conf");
       const conf = [
-        "receptor = " + receptor,
-        "ligand = " + ligandPath,
+        "receptor = " + receptor.replace(/\\/g, "/"),
+        "ligand = " + ligandPath.replace(/\\/g, "/"),
         "center_x = " + job.box.center_x,
         "center_y = " + job.box.center_y,
         "center_z = " + job.box.center_z,
