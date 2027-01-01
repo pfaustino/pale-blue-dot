@@ -114,6 +114,23 @@ const RESEARCH_CAUSES = [
     noun: "slices",
     shaderId: "clean-energy-battery",
   },
+  {
+    id: "neglected-diseases",
+    cause: "Neglected Tropical Diseases",
+    missionLead: "Finding treatments for",
+    missionName: "Neglected Tropical Diseases",
+    studyTitle: "AutoDock Vina docking of a public antiviral set against Zika NS5 (PDB 5U04)",
+    dataset: "RCSB PDB 5U04 · PubChem 3D",
+    license: "CC0 1.0 / NCBI PubChem public data",
+    lab: "Phase 1 Pilot",
+    seedOffset: 700000,
+    accent: "#3d8bfd",
+    accent2: "#9ec5ff",
+    noun: "slices",
+    shaderId: "",
+    engine: "autodock-vina",
+    computeLane: "cpu",
+  },
 ];
 
 const CAUSE_ALIASES = {
@@ -137,6 +154,11 @@ const CAUSE_ALIASES = {
   "clean-energy": "clean-energy",
   "clean energy": "clean-energy",
   "clean energy materials": "clean-energy",
+  "neglected-diseases": "neglected-diseases",
+  "neglected tropical diseases": "neglected-diseases",
+  "neglected diseases": "neglected-diseases",
+  zika: "neglected-diseases",
+  docking: "neglected-diseases",
 };
 
 module.exports = { RESEARCH_CAUSES, CAUSE_ALIASES };

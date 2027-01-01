@@ -220,6 +220,26 @@ class CoordinatorTests(unittest.TestCase):
         )
         self.assertEqual(stale_ad["dataset"], "OpenNeuro ds004504 raw")
 
+    def test_neglected_diseases_vina_unit_leases_and_verifies_by_quorum(self) -> None:
+        digest = "c78264983230ae34a81ce28cf188ba74defb526839235a446b181714251e87b7"
+        self.register("dev-vina-a", "contrib-vina-a", "neglected-diseases")
+        self.register("dev-vina-b", "contrib-vina-b", "neglected-diseases")
+        status_a, lease_a = self.lease("dev-vina-a", "neglected-diseases")
+        status_b, lease_b = self.lease("dev-vina-b", "neglected-diseases")
+        self.assertEqual(status_a, 200, lease_a)
+        self.assertEqual(status_b, 200, lease_b)
+        self.assertEqual(lease_a["work_unit_id"], "neglected-diseases-t1-0000")
+        self.assertEqual(lease_a["work_unit_id"], lease_b["work_unit_id"])
+        self.assertEqual(lease_a["payload"]["slice"]["pdbId"], "5U04")
+        self.assertEqual(lease_a["payload"]["slice"]["exhaustiveness"], 1)
+        status, first = self.submit(lease_a, digest, "contrib-vina-a")
+        self.assertEqual(status, 200, first)
+        self.assertEqual(first["status"], "awaiting_quorum")
+        status, second = self.submit(lease_b, digest, "contrib-vina-b")
+        self.assertEqual(status, 200, second)
+        self.assertEqual(second["status"], "verified")
+        self.assertEqual(second["result_sha256"], digest)
+
     def test_two_of_two_quorum_match_records_contributors(self) -> None:
         self.register("dev-a", "contrib-a", "lung-cancer")
         self.register("dev-b", "contrib-b", "lung-cancer")

@@ -7,6 +7,7 @@ const epilepsy = require("./epilepsy");
 const climate = require("./climate-oceans");
 const amr = require("./antimicrobial-resistance");
 const clean = require("./clean-energy");
+const neglected = require("./neglected-diseases");
 
 const RUNNERS = {
   "lung-cancer": lung.run,
@@ -16,6 +17,7 @@ const RUNNERS = {
   "climate-oceans": climate.run,
   "antimicrobial-resistance": amr.run,
   "clean-energy": clean.run,
+  "neglected-diseases": neglected.run,
 };
 
 async function runCause(unit, ctx) {

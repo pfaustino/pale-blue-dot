@@ -1,0 +1,35 @@
+{
+  "name": "AutoDock Vina",
+  "version": "1.2.5",
+  "license": "Apache-2.0",
+  "homepage": "https://vina.scripps.edu/",
+  "release": "https://github.com/ccsb-scripps/AutoDock-Vina/releases/tag/v1.2.5",
+  "citation": "Eberhardt, Santos-Martins, Tillack, Forli. AutoDock Vina 1.2.0. J. Chem. Inf. Model. 2021, 61, 3891-3898. Trott, Olson. AutoDock Vina. J. Comput. Chem. 2010, 31, 455-461.",
+  "binaries": {
+    "linux-x86_64": {
+      "file": "vina_1.2.5_linux_x86_64",
+      "url": "https://github.com/ccsb-scripps/AutoDock-Vina/releases/download/v1.2.5/vina_1.2.5_linux_x86_64",
+      "sha256": "fa0126a28a9ea9162d1b161dfa92bc76e632416db28ca246278ea4b2dc6860cb"
+    },
+    "linux-aarch64": {
+      "file": "vina_1.2.5_linux_aarch64",
+      "url": "https://github.com/ccsb-scripps/AutoDock-Vina/releases/download/v1.2.5/vina_1.2.5_linux_aarch64",
+      "sha256": "5bf4eba87f133b5c2d35e5e6c21c062221e2a35a91ee7fa1dbd69d341efb3516"
+    },
+    "windows-x86_64": {
+      "file": "vina_1.2.5_win.exe",
+      "url": "https://github.com/ccsb-scripps/AutoDock-Vina/releases/download/v1.2.5/vina_1.2.5_win.exe",
+      "sha256": "b5a23b226ee5dc1b028df04082d13a7b0e5b9b12b988bbcf9498cb351e20b38f"
+    },
+    "macos-x86_64": {
+      "file": "vina_1.2.5_mac_x86_64",
+      "url": "https://github.com/ccsb-scripps/AutoDock-Vina/releases/download/v1.2.5/vina_1.2.5_mac_x86_64",
+      "sha256": "de9402701fba0f69bce53aec94254a08a7044c7d1d459958896022a7f98b073d"
+    },
+    "macos-aarch64": {
+      "file": "vina_1.2.5_mac_aarch64",
+      "url": "https://github.com/ccsb-scripps/AutoDock-Vina/releases/download/v1.2.5/vina_1.2.5_mac_aarch64",
+      "sha256": "4999b3133f162b66d8b21bafdb54aa53c507ed6347489844e6778dac7871ff5f"
+    }
+  }
+}

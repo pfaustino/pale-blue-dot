@@ -528,7 +528,34 @@ function slicesFor(causeId) {
       return slice(index, total, "jarvis-" + start + "-" + end, "JARVIS-DFT batch #" + (index + 1), { start, end, size });
     });
   }
+  if (causeId === "neglected-diseases") {
+    return vinaSlices(1, off);
+  }
   return [];
+}
+
+const VINA_LIGAND_COUNT = 8;
+
+function vinaSlices(tier, off) {
+  const ligandTotal = off ? 2 : VINA_LIGAND_COUNT;
+  const batch = off ? 1 : VINA_LIGAND_COUNT;
+  const exhaustiveness = off ? 1 : tier === 2 ? 32 : 16;
+  const total = Math.ceil(ligandTotal / batch);
+  return Array.from({ length: total }, (_, index) => {
+    const ligandStart = index * batch;
+    const ligandCount = Math.min(batch, ligandTotal - ligandStart);
+    return slice(index, total, "vina-t" + tier + "-" + ligandStart, "Zika NS5 ligands " + (ligandStart + 1) + "–" + (ligandStart + ligandCount), {
+      ligandStart,
+      ligandCount,
+      exhaustiveness,
+      seed: 1701,
+      pdbId: "5U04",
+      tier,
+      datasetId: "5U04",
+      source: "RCSB PDB 5U04 · PubChem 3D",
+      license: "CC0 1.0 / NCBI PubChem public data",
+    });
+  });
 }
 
 function slice(index, total, id, label, extra) {
@@ -713,6 +740,10 @@ const CAUSE_TIER_LABELS = {
     4: "Tier 4 · CO-ADD CHEMBL4296802 MIC screen",
     5: "Tier 5 · Remaining CO-ADD antimicrobial assays",
   },
+  "neglected-diseases": {
+    1: "Tier 1 · AutoDock Vina sample against Zika NS5",
+    2: "Tier 2 · Higher-exhaustiveness AutoDock Vina pass",
+  },
   "clean-energy": {
     1: "Tier 1 · JARVIS-DFT materials screen",
     2: "Tier 2 · JARVIS photovoltaic ranking pass",
@@ -896,6 +927,9 @@ function expansionSlices(causeId, tier, recordsText) {
         return slice(index, total, "pv-" + start + "-" + end, "PV pass batch #" + (index + 1), { start, end, size, pass: "pv", tier: 2 });
       });
     }
+    if (causeId === "neglected-diseases") {
+      return vinaSlices(2, off);
+    }
   }
   if (off) return offlineExpansion(causeId, n);
   return [];
@@ -1057,6 +1091,7 @@ function maxTier(causeId) {
   if (causeId === "lung-cancer" || causeId === "parkinsons" || causeId === "antimicrobial-resistance") return 5;
   if (causeId === "alzheimers" || causeId === "clean-energy") return 4;
   if (causeId === "climate-oceans") return 3;
+  if (causeId === "neglected-diseases") return 2;
   return 2;
 }
 

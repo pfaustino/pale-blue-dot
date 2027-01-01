@@ -24,6 +24,7 @@ pub mod result_upload;
 pub mod resident;
 pub mod storage;
 pub mod update;
+pub mod vina;
 pub mod windows_launch;
 pub mod zip;
 

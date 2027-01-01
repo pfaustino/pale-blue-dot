@@ -8,7 +8,9 @@ compiled into this binary.
 
 New catalog tiers are added in `boinc-server/catalog.js` and packed into
 `project.json` by `boinc-server/pack.js`. Pilot tiers can ship slice lists in
-the workload bundle. Larger tiers publish a `records` spec (PhysioNet,
+the workload bundle. The Neglected Tropical Diseases sample is a CPU AutoDock
+Vina lane: the runner downloads the official Vina binary at runtime and reads
+prepared PDBQT inputs from the workload bundle. See `DOCKING-SAMPLE.md`. Larger tiers publish a `records` spec (PhysioNet,
 OpenNeuro, ChEMBL, NOAA NDBC, JARVIS) and the coordinator or runner downloads
 those listings at runtime. Publishing a new `pilot-latest` bundle is enough;
 the Windows installer does not need a rebuild and must not contain datasets,

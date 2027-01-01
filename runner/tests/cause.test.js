@@ -29,9 +29,9 @@ async function waitFor(fn, timeoutMs, label) {
 }
 
 describe("research cause catalog", () => {
-  it("defines the seven canonical causes with distinct seed offsets", () => {
+  it("defines the canonical causes with distinct seed offsets", () => {
     const RESEARCH_CAUSES = workunits.RESEARCH_CAUSES;
-    assert.equal(RESEARCH_CAUSES.length, 7);
+    assert.equal(RESEARCH_CAUSES.length, 8);
     const ids = RESEARCH_CAUSES.map((c) => c.id);
     assert.deepEqual(ids, [
       "lung-cancer",
@@ -41,9 +41,10 @@ describe("research cause catalog", () => {
       "climate-oceans",
       "antimicrobial-resistance",
       "clean-energy",
+      "neglected-diseases",
     ]);
     const offsets = RESEARCH_CAUSES.map((c) => c.seedOffset);
-    assert.equal(new Set(offsets).size, 7);
+    assert.equal(new Set(offsets).size, 8);
     const lung = makeUnit(1, PRESETS.test, "lung-cancer");
     const park = makeUnit(1, PRESETS.test, "parkinsons");
     const alz = makeUnit(1, PRESETS.test, "alzheimers");
@@ -67,6 +68,8 @@ describe("research cause catalog", () => {
     assert.equal(normalizeCause("climate"), "climate-oceans");
     assert.equal(normalizeCause("amr"), "antimicrobial-resistance");
     assert.equal(normalizeCause("clean-energy"), "clean-energy");
+    assert.equal(normalizeCause("zika"), "neglected-diseases");
+    assert.equal(normalizeCause("neglected tropical diseases"), "neglected-diseases");
   });
 });
 

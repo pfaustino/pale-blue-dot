@@ -798,7 +798,9 @@ class Coordinator {
     });
     this.save();
 
-    const timeoutMs = Math.max(unit.timeoutMs || 0, 180000);
+    const docking = (unit.researchCause || "") === "neglected-diseases";
+    const timeoutMs = Math.max(unit.timeoutMs || 0, docking ? 90 * 60 * 1000 : 180000);
+    if (docking) computeLane = "local-cpu";
     if (computeLane === "webgpu" && role === "compute") {
       await this.executeWebgpu(unit, role, clientId, startedAt, timeoutMs, gpuName);
       return;

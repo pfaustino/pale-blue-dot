@@ -24,6 +24,7 @@ CAUSE_IDS = (
     "climate-oceans",
     "antimicrobial-resistance",
     "clean-energy",
+    "neglected-diseases",
 )
 COMPUTE_REVISION = {
     "lung-cancer": 1,
@@ -33,6 +34,7 @@ COMPUTE_REVISION = {
     "climate-oceans": 1,
     "antimicrobial-resistance": 1,
     "clean-energy": 1,
+    "neglected-diseases": 1,
 }
 CAUSE_COMPUTE_FILES = {
     "lung-cancer": ("shaders/lung-cancer-docking.wgsl", "workloads/lung-cancer.js"),
@@ -42,6 +44,12 @@ CAUSE_COMPUTE_FILES = {
     "climate-oceans": ("shaders/climate-oceans.wgsl", "workloads/climate-oceans.js"),
     "antimicrobial-resistance": ("shaders/amr-kmer.wgsl", "workloads/antimicrobial-resistance.js"),
     "clean-energy": ("shaders/clean-energy-battery.wgsl", "workloads/clean-energy.js"),
+    "neglected-diseases": (
+        "workloads/neglected-diseases.js",
+        "docking/engine.json",
+        "docking/job.json",
+        "docking/5U04_receptor.pdbqt",
+    ),
 }
 
 
