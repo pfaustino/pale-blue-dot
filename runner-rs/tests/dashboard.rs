@@ -65,7 +65,9 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(html.contains("id=\"nowWorking\""));
     assert!(html.contains("id=\"glanceLabel\""));
     assert!(html.contains("id=\"glanceSentence\""));
-    assert!(html.contains("Cause goal"));
+    assert!(html.contains("Current batch"));
+    assert!(html.contains("This batch of research work, not progress toward a cure."));
+    assert!(!html.contains("% complete"));
     assert!(html.contains("id=\"contribToday\""));
     assert!(html.contains("id=\"contribTotal\""));
     assert!(html.contains("Lend My Device"));
@@ -190,6 +192,10 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(app_js.contains("Paused because you're using this computer."));
     assert!(app_js.contains("Idle, waiting for work."));
     assert!(app_js.contains("verifiedToday"));
+    assert!(app_js.contains("data analysis:"));
+    assert!(app_js.contains("not progress toward a cure"));
+    assert!(!app_js.contains("% complete"));
+    assert!(!app_js.contains("is \" + Math.round(pct)"));
     assert!(app_js.contains("Turn Continuous Mode on to keep lending compute."));
     assert!(!app_js.contains("queueBtn"));
     assert!(!app_js.contains("Queue +3 Units"));

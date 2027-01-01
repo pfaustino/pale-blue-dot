@@ -158,7 +158,7 @@ td { white-space: normal; }
   gap: 14px;
   align-items: center;
 }
-.goal-ring-wrap h2 { margin: 0 0 4px; font-size: 20px; color: var(--cause-2); }
+.goal-ring-wrap h2 { margin: 0 0 4px; font-size: 16px; line-height: 1.3; color: var(--cause-2); }
 .contrib-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -363,7 +363,7 @@ td { white-space: normal; }
   transform: rotate(-90deg);
   transform-origin: 60px 60px;
 }
-#ringLabel { fill: var(--text); font-size: 18px; font-weight: 700; }
+#ringLabel { fill: var(--text); font-size: 13px; font-weight: 700; }
 .hero-meta { margin: 0 0 10px; color: var(--text); font-size: 14px; }
 .hero-bar {
   height: 12px;

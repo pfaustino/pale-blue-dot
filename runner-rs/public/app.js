@@ -1,6 +1,11 @@
 const pauseBtn = document.getElementById("pauseBtn");
 const banner = document.getElementById("banner");
 
+function formatCount(n) {
+  const value = Math.max(0, Number(n) || 0);
+  return value.toLocaleString("en-US");
+}
+
 function fmtMs(ms) {
   const s = Math.max(0, Math.floor(ms / 1000));
   const m = Math.floor(s / 60);
@@ -333,16 +338,19 @@ function renderProgress(status) {
   const total = activeCatalog.size || 0;
   const pct = total ? Math.round((verified / total) * 1000) / 10 : 0;
   const noun = (activeCause && activeCause.noun) || "slices";
-  document.getElementById("heroTitle").textContent = (activeCatalog.cause || "Research") + " is " + Math.round(pct) + "% complete";
-  if (status.coordinatorCatalog) {
-    const tierSize = activeCatalog.tierSize != null ? Number(activeCatalog.tierSize) : (activeCatalog.slices || []).length;
-    document.getElementById("heroMeta").textContent =
-      verified + " of " + total + " " + noun + " verified" +
-      (pending ? " · " + pending + " waiting for confirmation" : "");
-  } else {
-    document.getElementById("heroMeta").textContent =
-      verified + " of " + total + " " + noun + " verified";
-  }
+  const causeName = activeCatalog.cause || (activeCause && activeCause.cause) || "Research";
+  const mission = status.mission || {};
+  const datasetName = mission.dataset || (activeCause && activeCause.dataset) || mission.studyTitle || (activeCause && activeCause.studyTitle) || "";
+  const jobName = activeCatalog.tierLabel || status.catalogTier || "";
+  document.getElementById("heroTitle").textContent =
+    causeName + " data analysis: " + formatCount(verified) + " of " + formatCount(total) + " " + noun + " done";
+  const batchBits = [];
+  if (datasetName) batchBits.push(datasetName);
+  if (jobName && jobName !== datasetName) batchBits.push(jobName);
+  if (pending) batchBits.push(formatCount(pending) + " waiting for confirmation");
+  document.getElementById("heroMeta").textContent = batchBits.join(" · ") || (formatCount(verified) + " of " + formatCount(total) + " " + noun + " done");
+  const stayHint = document.getElementById("causeStayHint");
+  if (stayHint) stayHint.textContent = "This batch of research work, not progress toward a cure.";
   const sliceMapTitle = document.getElementById("sliceMapTitle");
   if (sliceMapTitle) {
     sliceMapTitle.textContent = activeCatalog.mapLabel || (status.coordinatorCatalog
@@ -355,7 +363,7 @@ function renderProgress(status) {
   const circ = 2 * Math.PI * 46;
   ring.style.strokeDasharray = circ + " " + circ;
   ring.style.strokeDashoffset = String(circ * (1 - pct / 100));
-  document.getElementById("ringLabel").textContent = Math.round(pct) + "%";
+  document.getElementById("ringLabel").textContent = formatCount(verified) + "/" + formatCount(total);
 
   document.getElementById("causeBars").innerHTML = catalogs
     .map((catalog) => {
@@ -373,7 +381,7 @@ function renderProgress(status) {
       return (
         "<div class='cause-bar'><span>" + catalog.cause + "</span>" +
         "<div class='track'><div class='fill' style='width:" + share + "%;background:" + color + "'></div></div>" +
-        "<span>" + done + "/" + catalog.size + " verified" + (pending ? " · " + pending + " waiting on this device" : "") + "</span></div>"
+        "<span>" + formatCount(done) + " of " + formatCount(catalog.size) + " done" + (pending ? " · " + formatCount(pending) + " waiting on this device" : "") + "</span></div>"
       );
     })
     .join("");
@@ -783,7 +791,7 @@ function render(status) {
     } else if (status.coordinatorUrl && status.coordinatorStatus) {
       activeEmpty.textContent = status.coordinatorStatus;
     } else if (status.catalogComplete && status.catalogComplete[status.researchCause]) {
-      activeEmpty.textContent = status.catalogProgress || "Catalog complete.";
+      activeEmpty.textContent = status.catalogProgress || "This batch of work units is done.";
     } else if (!status.continuous && status.queueDrained) {
       activeEmpty.textContent =
         "All queued work units are complete. Turn Continuous Mode on to keep lending compute.";
