@@ -48,8 +48,11 @@
         <div class="now-working-live">
           <span id="nowWorkingPulse" class="pulse-dot" aria-hidden="true"></span>
           <span id="nowWorkingPhase" class="pill">Waiting for work</span>
+          <button id="activityOverrideBtn" class="btn pause" type="button">Pause</button>
+          <button id="activityAutoBtn" class="btn ghost hidden" type="button">Use automatic pause</button>
         </div>
       </div>
+      <p id="activityOverrideHint" class="hint hidden"></p>
       <ol id="nowWorkingSteps" class="phase-steps"></ol>
       <div class="live-bar" id="nowWorkingBarWrap">
         <div id="nowWorkingBar" class="live-bar-fill indeterminate"></div>

@@ -10,7 +10,7 @@ use crate::jobs::{finish_job, prepare_job};
 use crate::kernels;
 use crate::ledger::Ledger;
 use crate::paths::{offline, resolve_data_dir};
-use crate::power::{self, PowerSettings};
+use crate::power::{self, ActivityOverride, PowerSettings};
 use crate::progress;
 use crate::project::{self, cause_by_id, default_cause_id, normalize_cause, rollover_order};
 use crate::remote::{coordinator_base, LeaseGuard, RemoteClient, RemoteError};
@@ -460,6 +460,39 @@ impl Coordinator {
         inner.save()?;
         power::apply_settings(inner.power_settings.clone());
         inner.push_log("Power and comfort settings updated");
+        Ok(inner.status_now())
+    }
+
+    /// Session-only Unpause/Pause. Does not change saved Power and comfort settings.
+    pub fn set_activity_override(&self, mode: &str) -> Result<Value> {
+        let Some(activity) = ActivityOverride::parse(mode) else {
+            return Err(anyhow!("Choose Unpause, Pause, or automatic pause."));
+        };
+        power::set_activity_override(activity);
+        let mut inner = self.lock_inner();
+        match activity {
+            ActivityOverride::Run => {
+                inner.push_log("Keeping work running while you use this computer");
+            }
+            ActivityOverride::Hold => {
+                inner.push_log("Paused");
+            }
+            ActivityOverride::Auto => {
+                inner.push_log("Automatic pause while using this computer is back on");
+            }
+        }
+        if inner.paused {
+            progress::set_paused(true);
+        } else {
+            let decision = power::refresh();
+            if decision.work_allowed() {
+                progress::clear_activity_hold();
+            } else {
+                power::set_useful_work(false);
+                progress::set_activity_hold(decision.hold.message());
+                inner.coordinator_status = decision.hold.message().to_string();
+            }
+        }
         Ok(inner.status_now())
     }
 

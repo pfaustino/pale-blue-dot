@@ -48,6 +48,7 @@ pub async fn serve_with_updater(
         .route("/api/continuous", post(continuous).options(preflight))
         .route("/api/compute-lane", post(compute_lane).options(preflight))
         .route("/api/power-settings", post(power_settings).options(preflight))
+        .route("/api/activity-override", post(activity_override).options(preflight))
         .route("/api/limits", post(limits).options(preflight))
         .route("/api/update", get(update_status).options(preflight))
         .route("/api/update/check", post(update_check).options(preflight))
@@ -266,6 +267,22 @@ async fn power_settings(
     Json(body): Json<Value>,
 ) -> Response {
     match state.coordinator.set_power_settings(&body) {
+        Ok(v) => json_ok(&headers, v),
+        Err(err) => json_ok(&headers, json!({"error": err.to_string()})),
+    }
+}
+
+async fn activity_override(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let mode = body
+        .get("override")
+        .or_else(|| body.get("mode"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    match state.coordinator.set_activity_override(mode) {
         Ok(v) => json_ok(&headers, v),
         Err(err) => json_ok(&headers, json!({"error": err.to_string()})),
     }
