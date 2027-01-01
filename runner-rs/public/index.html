@@ -164,6 +164,29 @@
         <h2>This machine</h2>
         <dl id="hardware" class="kv"></dl>
       </article>
+      <article class="card" id="storageCard">
+        <h2>Storage location</h2>
+        <dl id="storageStatus" class="kv"></dl>
+        <div id="storageMoveWrap" class="hidden">
+          <div class="bar"><div id="storageMoveBar"></div></div>
+          <p id="storageMoveLabel" class="hint"></p>
+        </div>
+        <div class="limits">
+          <button id="changeFolderBtn" class="btn" type="button">Change folder…</button>
+        </div>
+        <div id="storagePickerFallback" class="limits hidden">
+          <label>Folder for downloaded research data
+            <input id="storagePathInput" type="text" spellcheck="false" placeholder="D:\Pale Blue Dot data" />
+          </label>
+          <button id="storagePathContinueBtn" class="btn" type="button">Continue</button>
+        </div>
+        <div id="storageChoice" class="limits hidden">
+          <button id="storageMoveBtn" class="btn" type="button">Move existing downloads</button>
+          <button id="storageFreshBtn" class="btn ghost" type="button">Start fresh in the new folder</button>
+        </div>
+        <p class="hint" id="storageHint">Downloaded research data can be large. You can keep it on this computer or move it to another drive. Your results and this device’s identity stay where they are.</p>
+        <p class="hint" id="storageError"></p>
+      </article>
       <article class="card" id="updateCard">
         <h2>App updates</h2>
         <dl id="updateStatus" class="kv"></dl>

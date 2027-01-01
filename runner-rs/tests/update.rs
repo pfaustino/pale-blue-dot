@@ -877,8 +877,29 @@ fn silent_installer_relaunches_the_desktop_app_and_publish_is_atomic() {
             .join("pale-blue-dot.iss"),
     )
     .unwrap();
-    assert!(iss.contains("Filename: \"{app}\\PaleBlueDot.exe\""));
+    assert!(iss.contains("Launch-PaleBlueDot.ps1"));
+    assert!(iss.contains("PrivilegesRequired=lowest"));
     assert!(!iss.contains("skipifsilent"));
+    let launch = fs::read_to_string(
+        common::repo_root()
+            .join("runner")
+            .join("installer")
+            .join("windows")
+            .join("Launch-PaleBlueDot.ps1"),
+    )
+    .unwrap();
+    assert!(launch.contains("Win32_Process"));
+    assert!(launch.contains("explorer.exe"));
+    let program = fs::read_to_string(
+        common::repo_root()
+            .join("runner")
+            .join("installer")
+            .join("windows")
+            .join("desktop-host")
+            .join("Program.cs"),
+    )
+    .unwrap();
+    assert!(program.contains("RelaunchCurrentProcessIfGuarded"));
     let host = fs::read_to_string(
         common::repo_root()
             .join("runner")
@@ -912,5 +933,6 @@ fn silent_installer_relaunches_the_desktop_app_and_publish_is_atomic() {
     )
     .unwrap();
     assert!(update_src.contains("relaunch skipped; PaleBlueDot.exe is already running"));
+    assert!(update_src.contains("relaunch spawned independently"));
     assert!(update_src.contains("leaving non-default runner"));
 }

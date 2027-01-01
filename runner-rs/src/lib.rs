@@ -21,7 +21,9 @@ pub mod project;
 pub mod remote;
 pub mod result_upload;
 pub mod resident;
+pub mod storage;
 pub mod update;
+pub mod windows_launch;
 pub mod zip;
 
 pub use coordinator::Coordinator;

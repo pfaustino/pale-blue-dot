@@ -117,6 +117,9 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(app_js.contains("/api/status"));
     assert!(app_js.contains("/api/progress"));
     assert!(app_js.contains("/api/research-cause"));
+    assert!(app_js.contains("/api/storage/change"));
+    assert!(html.contains("Change folder"));
+    assert!(html.contains("Storage location"));
     assert!(app_js.contains("renderLiveProgress"));
     assert!(app_js.contains("Phase 1 Simulated Credits"));
     assert!(app_js.contains("coordinatorStatus"));
@@ -150,6 +153,7 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         "units",
         "ledger",
         "update",
+        "storage",
         "liveProgress",
     ] {
         assert!(status.get(key).is_some(), "missing status.{key}");
