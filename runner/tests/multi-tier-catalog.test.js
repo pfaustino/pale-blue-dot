@@ -25,6 +25,7 @@ describe("multi-tier catalogs for every cause", () => {
     assert.equal(catalog.maxTier("climate-oceans"), 3);
     assert.equal(catalog.maxTier("antimicrobial-resistance"), 5);
     assert.equal(catalog.maxTier("clean-energy"), 4);
+    assert.equal(catalog.maxTier("neglected-diseases"), 2);
   });
 
   it("packs record-backed runtime tiers without putting datasets in the runner tree", () => {

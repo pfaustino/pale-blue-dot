@@ -1,0 +1,3 @@
+*.pdbqt text eol=lf
+boinc-server/docking/*.json text eol=lf
+runner/fixtures/neglected-diseases/*.json text eol=lf

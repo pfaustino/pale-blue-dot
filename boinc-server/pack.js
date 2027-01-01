@@ -156,6 +156,7 @@ const COMPUTE_REVISION = {
   "climate-oceans": 1,
   "antimicrobial-resistance": 1,
   "clean-energy": 1,
+  "neglected-diseases": 1,
 };
 
 const CAUSE_COMPUTE_FILES = {
@@ -166,6 +167,20 @@ const CAUSE_COMPUTE_FILES = {
   "climate-oceans": ["shaders/climate-oceans.wgsl", "workloads/climate-oceans.js"],
   "antimicrobial-resistance": ["shaders/amr-kmer.wgsl", "workloads/antimicrobial-resistance.js"],
   "clean-energy": ["shaders/clean-energy-battery.wgsl", "workloads/clean-energy.js"],
+  "neglected-diseases": [
+    "workloads/neglected-diseases.js",
+    "docking/engine.json",
+    "docking/job.json",
+    "docking/5U04_receptor.pdbqt",
+    "docking/ligands/favipiravir.pdbqt",
+    "docking/ligands/ribavirin.pdbqt",
+    "docking/ligands/galidesivir.pdbqt",
+    "docking/ligands/acyclovir.pdbqt",
+    "docking/ligands/nitd008.pdbqt",
+    "docking/ligands/cidofovir.pdbqt",
+    "docking/ligands/sofosbuvir.pdbqt",
+    "docking/ligands/remdesivir.pdbqt",
+  ],
 };
 
 function normalizeNewlines(buf) {
@@ -197,6 +212,7 @@ function pack(outDir) {
   collectFiles(path.join(ROOT, "workloads"), "workloads", files);
   collectFiles(path.join(ROOT, "lib"), "lib", files);
   collectFiles(path.join(ROOT, "shaders"), "shaders", files);
+  collectFiles(path.join(ROOT, "docking"), "docking", files);
   project.computeFingerprints = computeFingerprints(files, project);
   files.push({ name: "project.json", data: Buffer.from(JSON.stringify(project)) });
   const zip = zipStore(files);

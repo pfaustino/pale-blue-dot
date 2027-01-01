@@ -16,7 +16,10 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BUNDLE_NAME = "pale-blue-dot-workloads.zip"
-CAUSE_IDS = (
+# Causes that every published pilot bundle already contains. A coordinator that
+# cannot pack locally still has to start from that release while a new cause is
+# waiting to be republished.
+BASELINE_CAUSE_IDS = (
     "lung-cancer",
     "parkinsons",
     "alzheimers",
@@ -25,6 +28,7 @@ CAUSE_IDS = (
     "antimicrobial-resistance",
     "clean-energy",
 )
+CAUSE_IDS = BASELINE_CAUSE_IDS + ("neglected-diseases",)
 COMPUTE_REVISION = {
     "lung-cancer": 1,
     "parkinsons": 1,
@@ -33,6 +37,7 @@ COMPUTE_REVISION = {
     "climate-oceans": 1,
     "antimicrobial-resistance": 1,
     "clean-energy": 1,
+    "neglected-diseases": 1,
 }
 CAUSE_COMPUTE_FILES = {
     "lung-cancer": ("shaders/lung-cancer-docking.wgsl", "workloads/lung-cancer.js"),
@@ -42,6 +47,12 @@ CAUSE_COMPUTE_FILES = {
     "climate-oceans": ("shaders/climate-oceans.wgsl", "workloads/climate-oceans.js"),
     "antimicrobial-resistance": ("shaders/amr-kmer.wgsl", "workloads/antimicrobial-resistance.js"),
     "clean-energy": ("shaders/clean-energy-battery.wgsl", "workloads/clean-energy.js"),
+    "neglected-diseases": (
+        "workloads/neglected-diseases.js",
+        "docking/engine.json",
+        "docking/job.json",
+        "docking/5U04_receptor.pdbqt",
+    ),
 }
 
 
@@ -183,7 +194,7 @@ def _validate_project(project: dict[str, Any]) -> None:
         for cause in project.get("causes") or []
         if isinstance(cause, dict) and cause.get("id")
     ]
-    missing = [cause_id for cause_id in CAUSE_IDS if cause_id not in cause_ids]
+    missing = [cause_id for cause_id in BASELINE_CAUSE_IDS if cause_id not in cause_ids]
     if missing:
         raise RuntimeError(f"workload bundle missing causes: {', '.join(missing)}")
 
@@ -549,7 +560,12 @@ def seed_units_from_project(
             prior += len(slices)
     if not units:
         raise RuntimeError("packed catalogs produced no work units")
-    missing = [cause_id for cause_id in CAUSE_IDS if not any(u["cause_id"] == cause_id for u in units)]
+    present = [cause.get("id") for cause in causes if isinstance(cause, dict) and cause.get("id")]
+    required = list(BASELINE_CAUSE_IDS) + [cause_id for cause_id in present if cause_id in CAUSE_IDS]
+    missing = []
+    for cause_id in required:
+        if cause_id not in missing and not any(u["cause_id"] == cause_id for u in units):
+            missing.append(cause_id)
     if missing:
         raise RuntimeError(f"packed catalogs missing work units for: {', '.join(missing)}")
     return units

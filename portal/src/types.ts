@@ -12,6 +12,7 @@ export type CauseId =
   | 'climate-oceans'
   | 'antimicrobial-resistance'
   | 'clean-energy'
+  | 'neglected-diseases'
 
 export type Cause =
   | 'Lung Cancer'
@@ -21,6 +22,7 @@ export type Cause =
   | 'Climate & Oceans'
   | 'Antimicrobial Resistance'
   | 'Clean Energy Materials'
+  | 'Neglected Tropical Diseases'
 
 export type ExperimentStatus = 'active' | 'pending-review'
 

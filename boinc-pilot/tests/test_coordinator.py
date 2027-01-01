@@ -25,7 +25,15 @@ from coordinator.app import CoordinatorApp, serve  # noqa: E402
 from coordinator.catalog import fetch_text, sweep_chunk  # noqa: E402
 from coordinator.planner import CatalogPlanner  # noqa: E402
 from coordinator.store import Store  # noqa: E402
-from coordinator.workloads import CAUSE_IDS, sha256_file, unit_labels, units_for_tier  # noqa: E402
+from coordinator.workloads import (  # noqa: E402
+    BASELINE_CAUSE_IDS,
+    CAUSE_IDS,
+    seed_units_from_project,
+    sha256_file,
+    unit_labels,
+    units_for_tier,
+)
+from coordinator.workloads import _validate_project  # noqa: E402
 try:
     from tests.catalog_fixtures import catalog_fixture_http  # noqa: E402
 except ImportError:  # unittest discover -s tests
@@ -219,6 +227,43 @@ class CoordinatorTests(unittest.TestCase):
             },
         )
         self.assertEqual(stale_ad["dataset"], "OpenNeuro ds004504 raw")
+
+    def test_published_bundle_without_new_cause_still_starts(self) -> None:
+        project = {
+            "causes": [{"id": cause_id} for cause_id in BASELINE_CAUSE_IDS],
+            "catalogs": {
+                cause_id: {
+                    "maxTier": 1,
+                    "tiers": {"1": {"slices": [{"id": cause_id + "-slice"}], "offlineSlices": [{"id": cause_id + "-slice"}]}},
+                }
+                for cause_id in BASELINE_CAUSE_IDS
+            },
+        }
+        _validate_project(project)
+        units = seed_units_from_project(project, offline=True, max_tier=1)
+        self.assertEqual({unit["cause_id"] for unit in units}, set(BASELINE_CAUSE_IDS))
+        with self.assertRaises(RuntimeError):
+            _validate_project({"causes": [{"id": "lung-cancer"}]})
+
+    def test_neglected_diseases_vina_unit_leases_and_verifies_by_quorum(self) -> None:
+        digest = "c78264983230ae34a81ce28cf188ba74defb526839235a446b181714251e87b7"
+        self.register("dev-vina-a", "contrib-vina-a", "neglected-diseases")
+        self.register("dev-vina-b", "contrib-vina-b", "neglected-diseases")
+        status_a, lease_a = self.lease("dev-vina-a", "neglected-diseases")
+        status_b, lease_b = self.lease("dev-vina-b", "neglected-diseases")
+        self.assertEqual(status_a, 200, lease_a)
+        self.assertEqual(status_b, 200, lease_b)
+        self.assertEqual(lease_a["work_unit_id"], "neglected-diseases-t1-0000")
+        self.assertEqual(lease_a["work_unit_id"], lease_b["work_unit_id"])
+        self.assertEqual(lease_a["payload"]["slice"]["pdbId"], "5U04")
+        self.assertEqual(lease_a["payload"]["slice"]["exhaustiveness"], 1)
+        status, first = self.submit(lease_a, digest, "contrib-vina-a")
+        self.assertEqual(status, 200, first)
+        self.assertEqual(first["status"], "awaiting_quorum")
+        status, second = self.submit(lease_b, digest, "contrib-vina-b")
+        self.assertEqual(status, 200, second)
+        self.assertEqual(second["status"], "verified")
+        self.assertEqual(second["result_sha256"], digest)
 
     def test_two_of_two_quorum_match_records_contributors(self) -> None:
         self.register("dev-a", "contrib-a", "lung-cancer")

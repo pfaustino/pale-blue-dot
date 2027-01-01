@@ -13,6 +13,7 @@ export const CAUSE_OPTIONS: CauseOption[] = [
   { id: 'climate-oceans', label: 'Climate & Oceans' },
   { id: 'antimicrobial-resistance', label: 'Antimicrobial Resistance' },
   { id: 'clean-energy', label: 'Clean Energy Materials' },
+  { id: 'neglected-diseases', label: 'Neglected Tropical Diseases' },
 ]
 
 export const CAUSES = CAUSE_OPTIONS.map((item) => item.label)

@@ -688,7 +688,7 @@ impl Coordinator {
     }
 
     fn run_assigned_job_with_timeout(job: &AssignedJob) -> Result<Value> {
-        let timeout = unit_timeout();
+        let timeout = unit_timeout_for(&job.cause);
         let job_for_thread = job.clone_for_worker();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -716,6 +716,9 @@ impl Coordinator {
     }
 
     fn run_assigned_job(job: &AssignedJob) -> Result<Value> {
+        if crate::vina::is_vina_cause(&job.cause) {
+            return crate::vina::run_vina_job(&job.unit, &job.data_dir);
+        }
         progress::begin_prepare("Preparing the research data");
         let prepared = prepare_job(&job.cause, &job.unit, &job.data_dir)?;
         let total = prepared.workgroup_count.max(1) as u64;
@@ -2227,7 +2230,10 @@ impl Inner {
         let gpu_available = gpu_guard.as_ref().map(|g| g.available).unwrap_or(false);
         let gpu_name = gpu_guard.as_ref().map(|g| g.adapter_name.clone());
         drop(gpu_guard);
-        let use_gpu = role == "compute" && self.preference != "cpu" && gpu_available;
+        let use_gpu = role == "compute"
+            && self.preference != "cpu"
+            && gpu_available
+            && !crate::vina::is_vina_cause(&cause);
         let lane = if use_gpu { "wgpu" } else { "local-cpu" }.to_string();
         self.active = Some(json!({
             "unitId": unit_id,
@@ -3369,6 +3375,18 @@ fn unit_timeout() -> std::time::Duration {
         .filter(|value| *value > 0)
         .unwrap_or(45 * 60);
     std::time::Duration::from_secs(secs)
+}
+
+fn unit_timeout_for(cause: &str) -> std::time::Duration {
+    if crate::vina::is_vina_cause(cause) {
+        let secs = std::env::var("PBD_UNIT_TIMEOUT_SEC")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(90 * 60);
+        return std::time::Duration::from_secs(secs);
+    }
+    unit_timeout()
 }
 
 fn params_bytes(params: &[u32; 8]) -> Vec<u8> {

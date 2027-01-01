@@ -1,0 +1,112 @@
+{
+  "causeId": "neglected-diseases",
+  "engine": "autodock-vina",
+  "workload": "zika-ns5-vina-docking-v1",
+  "receptor": {
+    "pdbId": "5U04",
+    "file": "5U04_receptor.pdbqt",
+    "sha256": "aa83f3e061b535c7b568be37916e9eb4e933b7e8a9f17c5d271c4d8624aff68f",
+    "sourcePdbSha256": "559d7895c432d7a0771e350c404a1aa12b38a2ebf8c12f457a38ae042a14c5db",
+    "url": "https://files.rcsb.org/download/5U04.pdb",
+    "license": "CC0 1.0",
+    "source": "RCSB PDB 5U04",
+    "citation": "Godoy et al. Crystal structure of Zika virus NS5 RNA-dependent RNA polymerase. Nat Commun. 2017, 8, 14764."
+  },
+  "box": {
+    "center_x": 20.089,
+    "center_y": 69.569,
+    "center_z": 96.362,
+    "size_x": 24,
+    "size_y": 24,
+    "size_z": 24,
+    "site": "NS5 RdRp catalytic GDD motif (Gly664-Asp665-Asp666)"
+  },
+  "vina": {
+    "cpu": 1,
+    "num_modes": 9,
+    "energy_range": 3,
+    "seed": 1701
+  },
+  "ligands": [
+    {
+      "id": "favipiravir",
+      "name": "Favipiravir",
+      "cid": 492405,
+      "file": "ligands/favipiravir.pdbqt",
+      "sha256": "2c34c175049ba13df291f3df7ba600493e63cd6359bc1d3940ecea3152474495",
+      "url": "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/492405/SDF?record_type=3d",
+      "license": "NCBI PubChem public data",
+      "source": "PubChem CID 492405"
+    },
+    {
+      "id": "ribavirin",
+      "name": "Ribavirin",
+      "cid": 37542,
+      "file": "ligands/ribavirin.pdbqt",
+      "sha256": "591fda11569e112a2678d0a9b2fc8505b77ea408903ae452e059f1cd67634f27",
+      "url": "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/37542/SDF?record_type=3d",
+      "license": "NCBI PubChem public data",
+      "source": "PubChem CID 37542"
+    },
+    {
+      "id": "galidesivir",
+      "name": "Galidesivir",
+      "cid": 10445549,
+      "file": "ligands/galidesivir.pdbqt",
+      "sha256": "6ef7a23163d2bfa314a3d3fd9855166013b41a062e7db0ed6154da2098251ed2",
+      "url": "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/10445549/SDF?record_type=3d",
+      "license": "NCBI PubChem public data",
+      "source": "PubChem CID 10445549"
+    },
+    {
+      "id": "acyclovir",
+      "name": "Acyclovir",
+      "cid": 135398513,
+      "file": "ligands/acyclovir.pdbqt",
+      "sha256": "b56cddf565cee36c99eca0ffee9fbfe529916c39ccf09ea24711b652f4a88999",
+      "url": "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/135398513/SDF?record_type=3d",
+      "license": "NCBI PubChem public data",
+      "source": "PubChem CID 135398513"
+    },
+    {
+      "id": "nitd008",
+      "name": "NITD008",
+      "cid": 44633776,
+      "file": "ligands/nitd008.pdbqt",
+      "sha256": "eb02df13048854a1bc22b6d67b3c0803b4e630fbcaa3ea14e38328aa382f6c78",
+      "url": "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/44633776/SDF?record_type=3d",
+      "license": "NCBI PubChem public data",
+      "source": "PubChem CID 44633776"
+    },
+    {
+      "id": "cidofovir",
+      "name": "Cidofovir",
+      "cid": 60613,
+      "file": "ligands/cidofovir.pdbqt",
+      "sha256": "a6928fa01b48cdb6b5d88fe6d0db153231ed137b776194964f4f78d2f05584a3",
+      "url": "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/60613/SDF?record_type=3d",
+      "license": "NCBI PubChem public data",
+      "source": "PubChem CID 60613"
+    },
+    {
+      "id": "sofosbuvir",
+      "name": "Sofosbuvir",
+      "cid": 45375808,
+      "file": "ligands/sofosbuvir.pdbqt",
+      "sha256": "944119256f8f3c756dad60c7de7d66e5ee078a49aee908d818e7a4639790811f",
+      "url": "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/45375808/SDF?record_type=3d",
+      "license": "NCBI PubChem public data",
+      "source": "PubChem CID 45375808"
+    },
+    {
+      "id": "remdesivir",
+      "name": "Remdesivir",
+      "cid": 121304016,
+      "file": "ligands/remdesivir.pdbqt",
+      "sha256": "06782b219403835bd0a2f1914cb35e37366d6e5bfe06ea4e163961908f6ae780",
+      "url": "https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/cid/121304016/SDF?record_type=3d",
+      "license": "NCBI PubChem public data",
+      "source": "PubChem CID 121304016"
+    }
+  ]
+}

@@ -22,6 +22,7 @@ const CAUSES = [
   "climate-oceans",
   "antimicrobial-resistance",
   "clean-energy",
+  "neglected-diseases",
 ];
 
 function ctx() {

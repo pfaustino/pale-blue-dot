@@ -50,6 +50,9 @@ pub fn finish_job(cause: &str, prepared: &Value, output: &[i32]) -> Result<Value
 }
 
 pub fn run_cpu_job(cause: &str, unit: &Value, data_dir: &Path) -> Result<Value> {
+    if crate::vina::is_vina_cause(cause) {
+        return crate::vina::run_vina_job(unit, data_dir);
+    }
     let job = prepare_job(cause, unit, data_dir)?;
     let output = kernels::run_kernel(&job.shader_id, &job.input, &job.params)?;
     finish_job(cause, &job.prepared, &output)

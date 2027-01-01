@@ -136,6 +136,7 @@ which of those has been run.
 - [x] Live BOINC quorum on a stock server
 - [x] Phase 1 Railway coordinator (`boinc-pilot/coordinator/`)
 - [ ] Paper pilot: one experiment crunched, verified, and reported
+- [x] Timed-slice sample: AutoDock Vina docking units (`DOCKING-SAMPLE.md`)
 - [ ] Escrow, ledger, and the first real payout
 - [ ] First research partner
 

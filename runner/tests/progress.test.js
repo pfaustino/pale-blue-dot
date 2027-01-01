@@ -63,7 +63,7 @@ describe("progress dashboard status", () => {
   it("exposes catalog slices for the visual progress map", async () => {
     const status = await fetch("http://127.0.0.1:" + port + "/api/status").then((r) => r.json());
     const epilepsy = status.catalogs.find((c) => c.id === "epilepsy");
-    assert.equal(status.catalogs.length, 7);
+    assert.equal(status.catalogs.length, 8);
     assert.equal(epilepsy.size, 2);
     assert.equal(epilepsy.slices[0].label, "chb01_03.edf");
     assert.equal(epilepsy.slices[1].label, "chb01_04.edf");
