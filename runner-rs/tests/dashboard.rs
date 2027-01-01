@@ -56,7 +56,7 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         .text()
         .await
         .unwrap();
-    assert!(html.contains("Pale Blue Dot Runner"));
+    assert!(html.contains("Pale Blue Dot"));
     assert!(html.contains("Volunteer Open-Science Pilot — No Real Payouts Yet"));
     assert!(html.contains("/app.js"));
     assert!(html.contains("id=\"researchBanner\""));
@@ -81,6 +81,25 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(html.contains("Check for a newer version"));
     assert!(html.contains(">Update</button>"));
     assert!(html.contains("A newer version is ready"));
+    assert!(html.contains("id=\"pauseBtn\""));
+    assert!(html.contains("id=\"causeSelect\""));
+    assert!(html.contains("id=\"laneSelect\""));
+    assert!(html.contains("id=\"settingsGrid\""));
+    assert!(html.contains("id=\"currentTask\""));
+    assert!(!html.contains("causeSelectBanner"));
+    assert!(!html.contains("Active work unit"));
+    assert!(!html.contains("Cruncher"));
+    assert!(!html.contains("Researcher"));
+    assert_eq!(html.matches("id=\"causeSelect\"").count(), 1);
+    let status_start = html.find("id=\"nowWorking\"").expect("status area");
+    let status_end = html.find("id=\"researchBanner\"").expect("research banner");
+    let status_area = &html[status_start..status_end];
+    assert!(status_area.contains("id=\"nowWorkingPulse\""));
+    assert!(status_area.contains("id=\"nowWorkingBar\""));
+    assert!(status_area.contains("id=\"gpuReadout\""));
+    assert!(status_area.contains("id=\"activityLog\""));
+    assert!(status_area.contains("id=\"currentTask\""));
+    assert!(status_area.contains("id=\"liveLog\""));
     let update_card = html.split("id=\"updateCard\"").nth(1).unwrap_or("");
     assert!(!update_card.contains("SHA-256"));
     assert!(!update_card.contains("PaleBlueDot-Setup.exe"));
@@ -104,9 +123,15 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         "repeating-linear-gradient",
         "prefers-reduced-motion",
         "now-working",
+        "status-area",
     ] {
         assert!(css_text.contains(token), "missing slice palette token {token}");
     }
+    assert!(
+        !css_text.contains("animation: pulse 1.1s"),
+        "slice tiles must not pulse outside the status area"
+    );
+    assert!(css_text.contains("pulse-beat"), "status area keeps the per-second pulse");
     assert!(
         !css_text.contains(".slice-tile.verified { background: var(--cause)"),
         "slice tiles must not use the cause accent"
@@ -124,6 +149,8 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(app_js.contains("/api/research-cause"));
     assert!(app_js.contains("/api/power-settings"));
     assert!(app_js.contains("renderPowerSettings"));
+    assert!(app_js.contains("activityHold"));
+    assert!(app_js.contains("holdMessage"));
     assert!(app_js.contains("/api/storage/change"));
     assert!(html.contains("Change folder"));
     assert!(html.contains("Storage location"));
@@ -133,6 +160,9 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(app_js.contains("sliceLegend"));
     assert!(app_js.contains("u.dataset"));
     assert!(app_js.contains("Waiting for confirmation") || html.contains("Waiting for confirmation"));
+    assert!(app_js.contains("tickLiveClock"));
+    assert!(!app_js.contains("causeSelectBanner"));
+    assert!(!app_js.contains("progressBar"));
 
     let status: Value = client
         .get(format!("{base}/api/status"))
