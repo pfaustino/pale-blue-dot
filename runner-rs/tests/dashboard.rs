@@ -158,6 +158,9 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     ] {
         assert!(status.get(key).is_some(), "missing status.{key}");
     }
+    assert!(status["storage"]["freeBytes"].as_u64().is_some());
+    assert!(app_js.contains("resolvedDir"));
+    assert!(app_js.contains("Free space on that drive"));
     assert!(status["liveProgress"]["phase"].as_str().unwrap().len() > 0);
     assert!(status["liveProgress"]["pulse"].as_u64().is_some());
 

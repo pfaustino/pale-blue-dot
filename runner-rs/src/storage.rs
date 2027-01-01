@@ -184,6 +184,7 @@ fn status_json(inner: &StorageInner) -> Value {
         "message": inner.message,
         "running": inner.running,
         "dir": cache.get("dir").cloned().unwrap_or(Value::Null),
+        "resolvedDir": cache.get("resolvedDir").cloned().unwrap_or(Value::Null),
         "usedBytes": cache.get("usedBytes").cloned().unwrap_or(json!(0)),
         "usedGb": cache.get("usedGb").cloned().unwrap_or(json!(0)),
         "freeBytes": cache.get("freeBytes").cloned().unwrap_or(Value::Null),

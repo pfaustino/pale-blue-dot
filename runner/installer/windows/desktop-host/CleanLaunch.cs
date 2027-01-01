@@ -7,6 +7,7 @@ namespace PaleBlueDot;
 internal static class CleanLaunch
 {
     private const int ProcessRedirectionTrustPolicy = 16;
+    private static bool relaunchAttempted;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RedirectionTrustPolicy
@@ -18,6 +19,12 @@ internal static class CleanLaunch
     private static extern IntPtr GetCurrentProcess();
 
     [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool GetProcessMitigationPolicy(
         IntPtr process,
         int mitigationPolicy,
@@ -26,24 +33,44 @@ internal static class CleanLaunch
 
     public static bool RedirectionGuardEnforced()
     {
-        var policy = new RedirectionTrustPolicy();
-        if (!GetProcessMitigationPolicy(
-                GetCurrentProcess(),
-                ProcessRedirectionTrustPolicy,
-                ref policy,
-                Marshal.SizeOf<RedirectionTrustPolicy>()))
+        return ProcessRedirectionGuardEnforced(Environment.ProcessId) == true;
+    }
+
+    public static bool? ProcessRedirectionGuardEnforced(int pid)
+    {
+        var handle = pid == Environment.ProcessId
+            ? GetCurrentProcess()
+            : OpenProcess(0x1000, false, pid);
+        if (handle == IntPtr.Zero) return null;
+        try
         {
-            return false;
+            var policy = new RedirectionTrustPolicy();
+            if (!GetProcessMitigationPolicy(handle, ProcessRedirectionTrustPolicy, ref policy, Marshal.SizeOf<RedirectionTrustPolicy>()))
+            {
+                return null;
+            }
+            return (policy.Flags & 0x1) != 0;
         }
-        return (policy.Flags & 0x1) != 0;
+        finally
+        {
+            if (pid != Environment.ProcessId) CloseHandle(handle);
+        }
     }
 
     public static bool RelaunchCurrentProcessIfGuarded()
     {
         if (!RedirectionGuardEnforced())
         {
+            ClearMarker();
             return false;
         }
+        if (relaunchAttempted || RecentMarker())
+        {
+            Log("Redirection Guard is still on after one relaunch. Continuing without another restart.");
+            ClearMarker();
+            return false;
+        }
+        relaunchAttempted = true;
         var exe = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(exe))
         {
@@ -51,6 +78,7 @@ internal static class CleanLaunch
         }
         try
         {
+            WriteMarker();
             LaunchIndependent(exe, AppContext.BaseDirectory);
             return true;
         }
@@ -93,8 +121,9 @@ internal static class CleanLaunch
         var commandLine = string.IsNullOrWhiteSpace(arguments)
             ? "\"" + exe + "\""
             : "\"" + exe + "\" " + arguments;
-        if (TryWmiCreate(commandLine, workingDirectory))
+        if (TryScheduledTask(commandLine, workingDirectory))
         {
+            LogChildMitigation(exe);
             return;
         }
         Process.Start(new ProcessStartInfo
@@ -103,34 +132,76 @@ internal static class CleanLaunch
             Arguments = "\"" + exe + "\"",
             UseShellExecute = false,
         });
+        LogChildMitigation(exe);
     }
 
-    private static bool TryWmiCreate(string commandLine, string workingDirectory)
+    private static bool TryScheduledTask(string commandLine, string workingDirectory)
     {
+        var task = "PaleBlueDotCleanLaunch" + Environment.ProcessId;
+        var script = Path.Combine(Path.GetTempPath(), "pbd-clean-launch-" + Environment.ProcessId + ".cmd");
         try
         {
-            var script =
-                "$startup = New-CimInstance -ClassName Win32_ProcessStartup -ClientOnly -Property @{ ShowWindow = [uint16]1 }; " +
-                "$result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = " +
-                PsQuote(commandLine) + "; CurrentDirectory = " + PsQuote(workingDirectory) +
-                "; ProcessStartupInformation = $startup }; " +
-                "if ($null -eq $result -or $result.ReturnValue -ne 0) { exit 1 }";
-            var start = new ProcessStartInfo
+            var body = new StringBuilder();
+            body.Append("@echo off\r\n");
+            body.Append("cd /d \"").Append(workingDirectory).Append("\"\r\n");
+            foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
             {
-                FileName = "powershell.exe",
-                Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command " + QuoteArg(script),
-                UseShellExecute = false,
-                CreateNoWindow = true,
-            };
-            using var process = Process.Start(start);
-            if (process == null) return false;
-            if (!process.WaitForExit(15000)) return false;
-            return process.ExitCode == 0;
+                var key = entry.Key?.ToString() ?? "";
+                if (key.StartsWith("PBD_", StringComparison.Ordinal))
+                {
+                    body.Append("set \"").Append(key).Append('=').Append(entry.Value).Append("\"\r\n");
+                }
+            }
+            body.Append("start \"\" ").Append(commandLine).Append("\r\n");
+            File.WriteAllText(script, body.ToString());
+            var tr = "\"" + script + "\"";
+            if (RunSchtasks("/Create /F /TN " + task + " /TR " + QuoteArg(tr) + " /SC ONCE /ST 00:00 /IT") != 0
+                && RunSchtasks("/Create /F /TN " + task + " /TR " + QuoteArg(tr) + " /SC ONCE /ST 00:00") != 0)
+            {
+                return false;
+            }
+            var run = RunSchtasks("/Run /TN " + task);
+            Thread.Sleep(800);
+            RunSchtasks("/Delete /F /TN " + task);
+            return run == 0;
         }
         catch (Exception ex)
         {
-            Log("WMI launch failed, trying Explorer: " + ex.Message);
+            Log("Scheduled-task launch failed, trying Explorer: " + ex.Message);
             return false;
+        }
+        finally
+        {
+            if (script != null)
+            {
+                try { File.Delete(script); } catch { /* best effort */ }
+            }
+        }
+    }
+
+    private static int RunSchtasks(string arguments)
+    {
+        var start = new ProcessStartInfo
+        {
+            FileName = "schtasks.exe",
+            Arguments = arguments,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        using var process = Process.Start(start);
+        if (process == null) return 1;
+        if (!process.WaitForExit(15000)) return 1;
+        return process.ExitCode;
+    }
+
+    private static void LogChildMitigation(string exe)
+    {
+        Thread.Sleep(400);
+        var name = Path.GetFileNameWithoutExtension(exe);
+        foreach (var process in Process.GetProcessesByName(name))
+        {
+            var guard = ProcessRedirectionGuardEnforced(process.Id);
+            Log("clean launch pid=" + process.Id + " redirection_guard=" + (guard == null ? "unknown" : guard.Value ? "enforced" : "off"));
         }
     }
 
@@ -158,7 +229,43 @@ internal static class CleanLaunch
         return Process.GetProcessesByName(name).FirstOrDefault();
     }
 
-    private static string PsQuote(string value) => "'" + value.Replace("'", "''") + "'";
+    private static string MarkerPath()
+    {
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PaleBlueDot", "guard-relaunch.stamp");
+    }
+
+    private static bool RecentMarker()
+    {
+        try
+        {
+            var path = MarkerPath();
+            if (!File.Exists(path)) return false;
+            return DateTime.UtcNow - File.GetLastWriteTimeUtc(path) <= TimeSpan.FromSeconds(60);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static void WriteMarker()
+    {
+        try
+        {
+            var path = MarkerPath();
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            File.WriteAllText(path, "1");
+        }
+        catch
+        {
+            /* marker is a loop guard, not required for launch */
+        }
+    }
+
+    private static void ClearMarker()
+    {
+        try { File.Delete(MarkerPath()); } catch { /* ignore */ }
+    }
 
     private static string QuoteArg(string value)
     {

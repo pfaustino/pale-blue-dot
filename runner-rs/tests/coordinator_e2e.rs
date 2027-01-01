@@ -382,6 +382,10 @@ fn leftover_local_unit_confirms_coordinator_lease_before_submit() {
 
 #[test]
 fn two_rust_runners_reach_epilepsy_quorum_on_live_catalog() {
+    if std::env::var("PBD_LIVE_CATALOG").ok().as_deref() != Some("1") {
+        eprintln!("skipping live epilepsy catalog test; set PBD_LIVE_CATALOG=1 to run");
+        return;
+    }
     let _guard = e2e_guard();
     let repo = common::repo_root();
     let boinc_pilot = repo.join("boinc-pilot");

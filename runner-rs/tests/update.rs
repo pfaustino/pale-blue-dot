@@ -888,8 +888,10 @@ fn silent_installer_relaunches_the_desktop_app_and_publish_is_atomic() {
             .join("Launch-PaleBlueDot.ps1"),
     )
     .unwrap();
-    assert!(launch.contains("Win32_Process"));
+    assert!(launch.contains("schtasks.exe"));
     assert!(launch.contains("explorer.exe"));
+    assert!(!launch.contains("Win32_Process"));
+    assert!(launch.contains("GetProcessMitigationPolicy"));
     let program = fs::read_to_string(
         common::repo_root()
             .join("runner")
