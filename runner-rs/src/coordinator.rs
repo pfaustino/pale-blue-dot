@@ -3085,10 +3085,20 @@ impl Inner {
             "realUsd": 0,
             "verifiedUniqueSlices": unique,
             "verifiedComputeMs": compute_ms,
+            "verifiedToday": self.verified_today(),
             "postedUsdPerHour": POSTED_USD_PER_HOUR,
             "cruncherShare": CRUNCHER_SHARE,
             "simulated": true,
         })
+    }
+
+    fn verified_today(&self) -> u64 {
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        self.ledger
+            .entries
+            .iter()
+            .filter(|entry| entry.kind == "unit_verified" && entry.ts.starts_with(&today))
+            .count() as u64
     }
 }
 

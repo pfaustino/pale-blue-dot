@@ -66,8 +66,9 @@ Useful environment variables match the Node runner: `PBD_DATA_DIR`,
 
 ## Power and comfort
 
-The dashboard **Power and comfort** card stores these settings in
-`state.json`. Defaults:
+The dashboard hero shows whether this device is lending, which cause and
+slice it is on, and how close that cause is to finished. Power and comfort
+settings live under **Details** and are stored in `state.json`. Defaults:
 
 - Keep this computer awake while work is running, when plugged in: **on**.
   Windows uses a system wake request and does **not** keep the display on.
@@ -87,8 +88,8 @@ The dashboard **Power and comfort** card stores these settings in
   **Pause** holds computing the same way an activity pause does. **Use
   automatic pause** restores the saved "pause while in use" behavior. This
   choice is not written to `state.json`; restarting the runner returns to
-  automatic pause. The header **Stop lending** button still stops lending
-  entirely. Continuous Mode keeps work flowing without a Queue button.
+  automatic pause. **Stop lending** still stops lending entirely. Continuous
+  Mode keeps work flowing without a Queue button and lives under Details.
 
 Non-Windows builds compile the same settings and dashboard; OS wake-lock
 and idle detection are no-ops there.
