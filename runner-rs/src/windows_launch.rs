@@ -284,7 +284,7 @@ fn log_child_mitigation(exe: &Path) {
         .to_ascii_lowercase();
     std::thread::sleep(Duration::from_millis(400));
     let mut sys = sysinfo::System::new();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All);
     for (pid, process) in sys.processes() {
         let process_name = process.name().to_string_lossy().to_ascii_lowercase();
         if process_name == name
