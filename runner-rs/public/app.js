@@ -1,5 +1,7 @@
 const pauseBtn = document.getElementById("pauseBtn");
 const banner = document.getElementById("banner");
+const activityOverrideBtn = document.getElementById("activityOverrideBtn");
+const activityAutoBtn = document.getElementById("activityAutoBtn");
 
 function formatCount(n) {
   const value = Math.max(0, Number(n) || 0);
@@ -71,14 +73,183 @@ async function post(url, body) {
     headers: { "Content-Type": "application/json" },
     body: body ? JSON.stringify(body) : "{}",
   });
-  return res.json();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || ("request failed: " + res.status));
+  }
+  return data;
+}
+
+let controlPending = false;
+let controlErrorTimer = 0;
+let lastControlError = "";
+let statusEpoch = 0;
+
+function bumpStatusEpoch() {
+  statusEpoch += 1;
+}
+
+function heroControlButtons() {
+  return [activityOverrideBtn, activityAutoBtn, pauseBtn].filter(Boolean);
+}
+
+function setHeroControlsPending(pending) {
+  controlPending = pending;
+  heroControlButtons().forEach((btn) => {
+    btn.classList.toggle("pending", pending);
+    btn.setAttribute("aria-busy", pending ? "true" : "false");
+    if (pending) btn.disabled = true;
+  });
+}
+
+function showControlError(message) {
+  lastControlError = message || "That control did not work. Try again.";
+  const hint = document.getElementById("activityOverrideHint");
+  if (hint) {
+    hint.textContent = lastControlError;
+    hint.classList.remove("hidden");
+    hint.classList.add("error");
+  }
+  if (controlErrorTimer) clearTimeout(controlErrorTimer);
+  controlErrorTimer = setTimeout(() => {
+    lastControlError = "";
+    if (hint) hint.classList.remove("error");
+    if (lastStatus) renderActivityOverride(lastStatus);
+  }, 3200);
+}
+
+function mergeControlStatus(partial) {
+  const merged = Object.assign({}, lastStatus || {}, partial || {});
+  if (partial && partial.power) merged.power = partial.power;
+  lastStatus = merged;
+  return merged;
+}
+
+function syncLiveHoldFromStatus(status) {
+  if (!status) return;
+  const paused = Boolean(status.paused);
+  const hold = (status.power && status.power.hold) || "none";
+  const holding = paused || hold !== "none";
+  if (lastLiveProgress) {
+    lastLiveProgress = Object.assign({}, lastLiveProgress, {
+      paused: paused,
+      activityHold: !paused && hold !== "none",
+    });
+  }
+  const phaseEl = document.getElementById("nowWorkingPhase");
+  const pulse = document.getElementById("nowWorkingPulse");
+  if (holding) {
+    if (phaseEl) {
+      phaseEl.textContent = paused
+        ? "Lending stopped"
+        : ((status.power && status.power.holdMessage) || "Paused");
+      phaseEl.className = "pill pause";
+    }
+    if (pulse) pulse.className = "pulse-dot idle";
+    if (lastLiveProgress) renderPhaseSteps(lastLiveProgress, false);
+  }
+}
+
+function applyHeroControls(status) {
+  if (!status) return;
+  renderActivityOverride(status);
+  syncLiveHoldFromStatus(status);
+  renderHero(status, lastLiveProgress);
+  renderPowerSettings(status);
+  pauseBtn.dataset.paused = status.paused ? "1" : "0";
+  pauseBtn.textContent = status.paused ? "Resume lending" : "Stop lending";
+  pauseBtn.className = "btn ghost" + (controlPending ? " pending" : "");
+  pauseBtn.disabled = controlPending;
+  const holdingWork = Boolean(status.power && status.power.holdingWork);
+  if (window.PBDWebGPU) window.PBDWebGPU.setPaused(status.paused || holdingWork);
+}
+
+function optimisticPower(nextOverride) {
+  const prev = (lastStatus && lastStatus.power) || {};
+  const settings = prev.settings || {};
+  const power = Object.assign({}, prev, { activityOverride: nextOverride });
+  if (nextOverride === "hold") {
+    power.hold = "manual";
+    power.holdMessage = "Paused";
+    power.holdingWork = true;
+  } else if (nextOverride === "run") {
+    if (prev.hold === "on_battery" && settings.runOnBattery !== true) {
+      power.hold = "on_battery";
+      power.holdingWork = true;
+    } else {
+      power.hold = "none";
+      power.holdMessage = "";
+      power.holdingWork = false;
+    }
+  } else if (prev.onBattery && settings.runOnBattery !== true) {
+    power.hold = "on_battery";
+    power.holdMessage = prev.holdMessage || "Paused while this computer is on battery.";
+    power.holdingWork = true;
+  } else {
+    const idleMs = prev.millisSinceInput;
+    const resumeMs = Math.max(30, Number(settings.idleResumeSeconds || prev.idleResumeSeconds || 120)) * 1000;
+    if (settings.pauseWhileInUse !== false && idleMs != null && Number(idleMs) < resumeMs) {
+      power.hold = "user_active";
+      power.holdMessage = "Paused while you're using your computer";
+      power.holdingWork = true;
+    } else {
+      power.hold = "none";
+      power.holdMessage = "";
+      power.holdingWork = false;
+    }
+  }
+  return power;
+}
+
+function applyOptimisticOverride(nextOverride) {
+  const status = mergeControlStatus({
+    paused: Boolean(lastStatus && lastStatus.paused),
+    power: optimisticPower(nextOverride),
+  });
+  applyHeroControls(status);
+}
+
+function applyOptimisticLending(paused) {
+  const status = mergeControlStatus({ paused: paused });
+  applyHeroControls(status);
+}
+
+async function runHeroControl(optimistic, work) {
+  if (controlPending) return;
+  const previous = lastStatus;
+  bumpStatusEpoch();
+  setHeroControlsPending(true);
+  if (optimistic) optimistic();
+  try {
+    const result = await work();
+    if (!result || result.error) {
+      throw new Error((result && result.error) || "That control did not work. Try again.");
+    }
+    applyHeroControls(mergeControlStatus(result));
+    refreshProgress();
+  } catch (err) {
+    if (previous) {
+      lastStatus = previous;
+      applyHeroControls(previous);
+    }
+    showControlError(err && err.message ? err.message : "That control did not work. Try again.");
+  } finally {
+    setHeroControlsPending(false);
+    bumpStatusEpoch();
+    if (lastStatus) applyHeroControls(lastStatus);
+    refreshProgress();
+  }
 }
 
 pauseBtn.addEventListener("click", async () => {
   const paused = pauseBtn.dataset.paused === "1";
-  if (window.PBDWebGPU) window.PBDWebGPU.setPaused(!paused);
-  await post(paused ? "/api/resume" : "/api/pause");
-  await refresh();
+  await runHeroControl(
+    () => applyOptimisticLending(!paused),
+    async () => {
+      if (window.PBDWebGPU) window.PBDWebGPU.setPaused(!paused);
+      return post(paused ? "/api/resume" : "/api/pause");
+    }
+  );
 });
 
 document.getElementById("continuousBtn").addEventListener("click", async () => {
@@ -132,21 +303,21 @@ if (powerForm) {
   });
 }
 
-const activityOverrideBtn = document.getElementById("activityOverrideBtn");
-const activityAutoBtn = document.getElementById("activityAutoBtn");
 if (activityOverrideBtn) {
   activityOverrideBtn.addEventListener("click", async () => {
     const next = activityOverrideBtn.dataset.action === "unpause" ? "run" : "hold";
-    await post("/api/activity-override", { override: next });
-    await refresh();
-    await refreshProgress();
+    await runHeroControl(
+      () => applyOptimisticOverride(next),
+      () => post("/api/activity-override", { override: next })
+    );
   });
 }
 if (activityAutoBtn) {
   activityAutoBtn.addEventListener("click", async () => {
-    await post("/api/activity-override", { override: "auto" });
-    await refresh();
-    await refreshProgress();
+    await runHeroControl(
+      () => applyOptimisticOverride("auto"),
+      () => post("/api/activity-override", { override: "auto" })
+    );
   });
 }
 
@@ -493,10 +664,19 @@ function renderActivityOverride(status) {
   const heldForActivity = hold === "user_active" || hold === "manual" || override === "hold";
   btn.dataset.action = heldForActivity ? "unpause" : "pause";
   btn.textContent = heldForActivity ? "Unpause" : "Pause";
-  btn.className = "btn " + (heldForActivity ? "resume" : "pause");
-  btn.disabled = Boolean(status.paused);
-  if (autoBtn) autoBtn.classList.toggle("hidden", override === "auto");
-  if (hint) {
+  btn.className = "btn " + (heldForActivity ? "resume" : "pause") + (controlPending ? " pending" : "");
+  btn.disabled = Boolean(status.paused) || controlPending;
+  if (autoBtn) {
+    autoBtn.classList.toggle("hidden", override === "auto");
+    autoBtn.disabled = controlPending;
+    autoBtn.classList.toggle("pending", controlPending);
+  }
+  if (hint && lastControlError) {
+    hint.textContent = lastControlError;
+    hint.classList.remove("hidden");
+    hint.classList.add("error");
+  } else if (hint) {
+    hint.classList.remove("error");
     if (override === "run" && hold !== "on_battery") {
       hint.textContent = "Keeping work running while you use this computer. This lasts until you Pause, switch back to automatic pause, or restart.";
       hint.classList.remove("hidden");
@@ -566,7 +746,7 @@ function glanceFrom(status, live) {
   }
   const hold = (status.power && status.power.hold) || "none";
   const holdMessage = (status.power && status.power.holdMessage) || "";
-  if (hold === "user_active" || (live && live.activityHold && hold !== "manual" && hold !== "on_battery")) {
+  if (hold === "user_active") {
     return {
       key: "paused",
       label: "Paused",
@@ -668,6 +848,12 @@ function syncGlanceChrome(glance) {
 }
 
 function render(status) {
+  if (controlPending && lastStatus) {
+    status = Object.assign({}, status, {
+      paused: lastStatus.paused,
+      power: lastStatus.power,
+    });
+  }
   lastStatus = status;
   renderGpuReadout(status);
   renderProgress(status);
@@ -776,7 +962,8 @@ function render(status) {
 
   pauseBtn.dataset.paused = status.paused ? "1" : "0";
   pauseBtn.textContent = status.paused ? "Resume lending" : "Stop lending";
-  pauseBtn.className = "btn ghost";
+  pauseBtn.className = "btn ghost" + (controlPending ? " pending" : "");
+  pauseBtn.disabled = controlPending;
   const holdingWork = Boolean(status.power && status.power.holdingWork);
   if (window.PBDWebGPU) window.PBDWebGPU.setPaused(status.paused || holdingWork);
 
@@ -921,6 +1108,25 @@ function phaseIndex(phase) {
   return order.indexOf(phase);
 }
 
+function renderPhaseSteps(live, busy) {
+  const steps = document.getElementById("nowWorkingSteps");
+  if (!steps) return;
+  const list = live.steps || [];
+  const calm = Boolean(live.paused || live.activityHold || !busy);
+  const current = calm ? -1 : phaseIndex(live.phase);
+  if (steps.children.length !== list.length) {
+    steps.innerHTML = list
+      .map((step) => "<li>" + escapeHtml(step.label) + "</li>")
+      .join("");
+  }
+  Array.prototype.forEach.call(steps.children, (item, index) => {
+    const step = list[index] || {};
+    item.textContent = step.label || "";
+    item.className = current < 0 ? "" : index < current ? "done" : index === current ? "current" : "";
+  });
+  steps.classList.toggle("calm", calm || current < 0);
+}
+
 let lastLiveProgress = null;
 let lastLiveFetchMs = 0;
 let lastLivePulse = -1;
@@ -957,13 +1163,7 @@ function renderLiveProgress(live) {
   pulse.dataset.pulse = String(live.pulse || 0);
   renderHero(lastStatus, live);
 
-  const current = phaseIndex(live.phase);
-  steps.innerHTML = (live.steps || [])
-    .map((step, index) => {
-      const cls = current < 0 ? "" : index < current ? "done" : index === current ? "current" : "";
-      return "<li class=\"" + cls + "\">" + escapeHtml(step.label) + "</li>";
-    })
-    .join("");
+  renderPhaseSteps(live, busy);
 
   if (live.determinate && live.percent != null) {
     bar.classList.remove("indeterminate");
@@ -1066,9 +1266,11 @@ function tickLiveClock() {
 }
 
 async function refreshProgress() {
+  const epoch = statusEpoch;
   try {
     const res = await fetch("/api/progress");
     if (!res.ok) return;
+    if (epoch !== statusEpoch || controlPending) return;
     renderLiveProgress(await res.json());
   } catch (err) {
     console.warn("progress refresh failed", err);
@@ -1076,10 +1278,12 @@ async function refreshProgress() {
 }
 
 async function refresh() {
+  const epoch = statusEpoch;
   try {
     const res = await fetch("/api/status");
     if (!res.ok) throw new Error("status " + res.status);
     const status = await res.json();
+    if (epoch !== statusEpoch || controlPending) return status;
     render(status);
     return status;
   } catch (err) {
