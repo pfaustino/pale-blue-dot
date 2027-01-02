@@ -48,6 +48,18 @@ pub async fn serve_with_updater(
         )
         .route("/api/pause", post(pause).options(preflight))
         .route("/api/resume", post(resume).options(preflight))
+        .route(
+            "/api/device-benchmark",
+            get(device_benchmark_status).options(preflight),
+        )
+        .route(
+            "/api/device-benchmark/start",
+            post(device_benchmark_start).options(preflight),
+        )
+        .route(
+            "/api/device-benchmark/cancel",
+            post(device_benchmark_cancel).options(preflight),
+        )
         .route("/api/queue", post(queue).options(preflight))
         .route("/api/continuous", post(continuous).options(preflight))
         .route("/api/compute-lane", post(compute_lane).options(preflight))
@@ -290,6 +302,25 @@ async fn research_cause(
         Ok(status) => json_ok(&headers, status),
         Err(err) => json_ok(&headers, json!({"error": err.to_string()})),
     }
+}
+
+async fn device_benchmark_status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    json_ok(&headers, state.coordinator.device_benchmark_status())
+}
+
+async fn device_benchmark_start(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    let coordinator = state.coordinator.clone();
+    let body = tokio::task::spawn_blocking(move || match coordinator.start_device_benchmark() {
+        Ok(status) => status,
+        Err(err) => json!({"error": err.to_string()}),
+    })
+    .await
+    .unwrap_or_else(|_| json!({"error": "device test unavailable"}));
+    json_ok(&headers, body)
+}
+
+async fn device_benchmark_cancel(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+    json_ok(&headers, state.coordinator.cancel_device_benchmark())
 }
 
 async fn pause(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {

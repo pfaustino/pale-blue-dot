@@ -231,6 +231,30 @@ td { white-space: normal; }
   border-top: 1px solid var(--line);
 }
 .share-researcher h3 { margin: 0 0 6px; font-size: 15px; }
+.device-stats { margin-bottom: 16px; }
+.device-stats-head { margin-bottom: 12px; }
+.throughput-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 8px 0 10px;
+}
+.throughput-grid > div {
+  background: #08141c;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 8px 10px;
+}
+.device-benchmark {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.benchmark-result { margin-top: 12px; }
+.benchmark-result .kv { grid-template-columns: minmax(200px, 260px) 1fr; }
+#deviceBenchmarkBar { width: 0%; }
+#deviceBenchmarkError { color: var(--bad); }
+
 .hero-controls {
   grid-column: 1 / -1;
   display: flex;
@@ -705,4 +729,5 @@ td.duration { white-space: nowrap; font-variant-numeric: tabular-nums; }
   .top-goal { text-align: left; }
   .cause-bar { grid-template-columns: 1fr; }
   .contrib-grid { grid-template-columns: 1fr; }
+  .throughput-grid { grid-template-columns: 1fr; }
 }

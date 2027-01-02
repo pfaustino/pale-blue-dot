@@ -82,6 +82,13 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(html.contains("id=\"sliceLegend\""));
     assert!(html.contains("id=\"updateCard\""));
     assert!(html.contains("id=\"storageCard\""));
+    assert!(html.contains("id=\"deviceStats\""));
+    assert!(html.contains("Verified work pace"));
+    assert!(html.contains("Test my device"));
+    assert!(html.contains("id=\"deviceBenchmarkBtn\""));
+    assert!(html.contains("id=\"throughputHour\""));
+    assert!(html.contains("id=\"throughputDay\""));
+    assert!(html.contains("id=\"throughputAvg\""));
     assert!(html.contains("id=\"powerCard\""));
     assert!(html.contains("id=\"detailsPanel\""));
     assert!(html.contains("Keep this computer awake while work is running"));
@@ -215,6 +222,10 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(!app_js.contains("queueBtn"));
     assert!(!app_js.contains("Queue +3 Units"));
     assert!(app_js.contains("/api/storage/change"));
+    assert!(app_js.contains("/api/device-benchmark/start"));
+    assert!(app_js.contains("renderDeviceStats"));
+    assert!(app_js.contains("verifiedLastHour"));
+    assert!(!app_js.contains("Cruncher"));
     assert!(html.contains("Change folder"));
     assert!(html.contains("Storage location"));
     assert!(app_js.contains("renderLiveProgress"));
@@ -304,6 +315,8 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         "update",
         "storage",
         "liveProgress",
+        "throughput",
+        "deviceBenchmark",
     ] {
         assert!(status.get(key).is_some(), "missing status.{key}");
     }

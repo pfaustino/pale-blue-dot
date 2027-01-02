@@ -100,6 +100,55 @@
       </div>
     </section>
 
+    <section class="card device-stats" id="deviceStats">
+      <div class="device-stats-head">
+        <div>
+          <p class="eyebrow">This device</p>
+          <h2>Verified work pace</h2>
+          <p class="hint">These figures come from slices this computer already finished and that were verified. They do not start extra work.</p>
+        </div>
+      </div>
+      <div class="throughput-grid">
+        <div>
+          <p class="eyebrow">Last hour</p>
+          <p id="throughputHour" class="contrib-value">0</p>
+          <p class="hint">verified slices</p>
+        </div>
+        <div>
+          <p class="eyebrow">Last 24 hours</p>
+          <p id="throughputDay" class="contrib-value">0</p>
+          <p class="hint">verified slices</p>
+        </div>
+        <div>
+          <p class="eyebrow">Average time</p>
+          <p id="throughputAvg" class="contrib-value">—</p>
+          <p class="hint">per verified slice</p>
+        </div>
+      </div>
+      <p class="hint" id="throughputHint">No verified slices yet, so the pace is not available.</p>
+
+      <div class="device-benchmark" id="deviceBenchmark">
+        <h2>Test my device</h2>
+        <p class="hint">Runs a short fixed check of the graphics chip and processor. It starts only when you click the button. Real research work pauses until the test finishes.</p>
+        <div class="limits">
+          <button id="deviceBenchmarkBtn" class="btn" type="button">Test my device</button>
+          <button id="deviceBenchmarkCancelBtn" class="btn ghost hidden" type="button">Cancel test</button>
+        </div>
+        <div id="deviceBenchmarkProgressWrap" class="hidden">
+          <div class="bar"><div id="deviceBenchmarkBar"></div></div>
+          <p id="deviceBenchmarkProgress" class="hint"></p>
+        </div>
+        <div id="deviceBenchmarkResult" class="benchmark-result hidden">
+          <p class="eyebrow">Last test</p>
+          <p id="deviceBenchmarkScore" class="contrib-value">—</p>
+          <p class="hint" id="deviceBenchmarkScoreHint">Overall score</p>
+          <dl id="deviceBenchmarkMeta" class="kv"></dl>
+          <p class="hint" id="deviceBenchmarkCompare"></p>
+        </div>
+        <p class="hint" id="deviceBenchmarkError"></p>
+      </div>
+    </section>
+
     <details id="detailsPanel" class="details-panel">
       <summary>Details</summary>
       <p class="hint details-lead">Device information, history, and settings. The live picture stays above.</p>
