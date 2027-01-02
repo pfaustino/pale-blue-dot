@@ -87,6 +87,7 @@ class CoordinatorApp:
         self.export_limiter = ExportLimiter()
         self.result_upload_limiter = RateLimiter(RESULT_UPLOAD_MAX_PER_SEC)
         self.result_needed_limiter = RateLimiter(RESULT_NEEDED_MAX_PER_SEC)
+        self.benchmark_submit_limiter = RateLimiter(20)
         self._bundle_lock = threading.RLock()
         self._refresh_stop = threading.Event()
         self._refresh_thread: threading.Thread | None = None
@@ -772,6 +773,16 @@ def make_handler(app: CoordinatorApp):
                         "text/plain; charset=utf-8",
                     )
                     return
+                if path == "/api/boinc/benchmark/percentile":
+                    query = parse_qs(parsed.query)
+                    raw_score = (query.get("score") or [""])[0]
+                    try:
+                        score = float(raw_score)
+                    except (TypeError, ValueError):
+                        raise CoordinatorError(400, "score is required")
+                    payload = app.store.benchmark_percentile(score)
+                    self._json(200, payload)
+                    return
                 if path == "/api/boinc/stats":
                     with app._bundle_lock:
                         stats = app.store.stats()
@@ -865,6 +876,11 @@ def make_handler(app: CoordinatorApp):
                         )
                     needed = app.store.results_needed([str(item) for item in raw_ids])
                     self._json(200, needed)
+                    return
+                if path == "/api/boinc/benchmark":
+                    app.benchmark_submit_limiter.check()
+                    submitted = app.store.submit_benchmark(body)
+                    self._json(200, submitted)
                     return
                 if path == "/api/boinc/fail":
                     with app._bundle_lock:

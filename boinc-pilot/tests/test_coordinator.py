@@ -1803,5 +1803,145 @@ class ReviewFixTests(unittest.TestCase):
         self.assertFalse(stale.exists())
 
 
+class DeviceBenchmarkCoordinatorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        os.environ["PBD_OFFLINE"] = "1"
+        self.tmp = tempfile.TemporaryDirectory()
+        self.app = CoordinatorApp(Path(self.tmp.name), lease_ttl_sec=1)
+        self.server = serve("127.0.0.1", 0, self.app)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        host, port = self.server.server_address
+        self.client = CoordinatorClient(f"http://{host}:{port}")
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.app.close()
+        self.tmp.cleanup()
+
+    def submit(self, device_id: str, score: float, **extra):
+        body = {
+            "device_id": device_id,
+            "score": score,
+            "cpuScore": extra.get("cpuScore", score),
+            "gpuScore": extra.get("gpuScore", score),
+            "cpuModel": extra.get("cpuModel", "Example CPU"),
+            "gpuModel": extra.get("gpuModel", "Example GPU"),
+            "runnerVersion": extra.get("runnerVersion", "0.1.0"),
+            "hostname": extra.get("hostname", "secret-host"),
+            "contributor_id": extra.get("contributor_id", "contrib-secret"),
+        }
+        return self.client.request("POST", "/api/boinc/benchmark", body)
+
+    def test_submit_and_percentile_hide_private_ids(self) -> None:
+        status, payload = self.submit("device-aaa", 1000)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("ok"))
+        encoded = json.dumps(payload)
+        self.assertNotIn("device-aaa", encoded)
+        self.assertNotIn("secret-host", encoded)
+        self.assertNotIn("contrib-secret", encoded)
+        self.assertNotIn("device_id", payload)
+        self.assertNotIn("contributor_id", payload)
+        self.assertNotIn("hostname", payload)
+
+        status, few = self.client.request(
+            "GET", "/api/boinc/benchmark/percentile?score=1000"
+        )
+        self.assertEqual(status, 200, few)
+        self.assertFalse(few["enoughResults"])
+        self.assertIsNone(few["fasterThanPercent"])
+        self.assertIn("Not enough device tests", few["message"])
+        public = json.dumps(few)
+        self.assertNotIn("device-aaa", public)
+        self.assertNotIn("secret-host", public)
+        self.assertNotIn("contrib-secret", public)
+
+        for index in range(8):
+            status, _payload = self.submit(f"device-{index}", 100 + index * 50)
+            self.assertEqual(status, 200)
+        status, ranked = self.client.request(
+            "GET", "/api/boinc/benchmark/percentile?score=1000"
+        )
+        self.assertEqual(status, 200, ranked)
+        self.assertTrue(ranked["enoughResults"])
+        self.assertGreaterEqual(ranked["sampleCount"], 8)
+        self.assertIsInstance(ranked["fasterThanPercent"], int)
+        self.assertIn("Faster than", ranked["message"])
+        ranked_text = json.dumps(ranked)
+        self.assertNotIn("device-", ranked_text)
+        self.assertNotIn("hostname", ranked_text)
+        self.assertNotIn("contributor", ranked_text)
+
+    def test_latest_score_replaces_the_same_device(self) -> None:
+        self.submit("device-repeat", 200)
+        self.submit("device-repeat", 800)
+        row = self.app.store._conn.execute(
+            "SELECT score FROM device_benchmarks WHERE device_id = ?",
+            ("device-repeat",),
+        ).fetchone()
+        self.assertEqual(float(row["score"]), 800.0)
+        count = self.app.store._conn.execute(
+            "SELECT COUNT(*) FROM device_benchmarks"
+        ).fetchone()[0]
+        self.assertEqual(count, 1)
+
+    def test_migration_keeps_existing_volume_rows(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as raw:
+            data_dir = Path(raw)
+            db_path = data_dir / "coordinator.sqlite"
+            conn = sqlite3.connect(db_path)
+            conn.execute(
+                """
+                CREATE TABLE volunteers (
+                    device_id TEXT PRIMARY KEY,
+                    contributor_id TEXT NOT NULL,
+                    cause_id TEXT,
+                    capabilities_json TEXT NOT NULL,
+                    registered_at REAL NOT NULL,
+                    last_seen REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT INTO volunteers (
+                    device_id, contributor_id, cause_id, capabilities_json, registered_at, last_seen
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                ("keep-device", "keep-contrib", "lung-cancer", "{}", 1.0, 1.0),
+            )
+            conn.commit()
+            conn.close()
+            store = Store(data_dir, lease_ttl_sec=1, units=[])
+            try:
+                row = store._conn.execute(
+                    "SELECT contributor_id FROM volunteers WHERE device_id = ?",
+                    ("keep-device",),
+                ).fetchone()
+                self.assertEqual(row["contributor_id"], "keep-contrib")
+                tables = {
+                    item[0]
+                    for item in store._conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    )
+                }
+                self.assertIn("device_benchmarks", tables)
+                self.assertIn("volunteers", tables)
+            finally:
+                store.close()
+
+    def test_rejects_invalid_score(self) -> None:
+        status, payload = self.client.request(
+            "POST",
+            "/api/boinc/benchmark",
+            {"device_id": "bad-device", "score": -4},
+        )
+        self.assertEqual(status, 400, payload)
+
+
 if __name__ == "__main__":
     unittest.main()

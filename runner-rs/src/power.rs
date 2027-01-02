@@ -12,6 +12,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const RELAXED: Ordering = Ordering::Relaxed;
+static EXPLICIT_WORK: AtomicBool = AtomicBool::new(false);
+
+/// Device tests are started by the volunteer, so they may run while the
+/// computer is in use. Real leased work still follows the usual pause rules.
+pub fn set_explicit_work(on: bool) {
+    EXPLICIT_WORK.store(on, RELAXED);
+}
+
+pub fn explicit_work() -> bool {
+    EXPLICIT_WORK.load(RELAXED)
+}
 pub const DEFAULT_IDLE_RESUME_SECS: u64 = 120;
 const MIN_IDLE_RESUME_SECS: u64 = 30;
 const MAX_IDLE_RESUME_SECS: u64 = 30 * 60;
@@ -467,6 +478,9 @@ fn wait_for_power_change(timeout: Duration) {
 /// partial results; the caller resumes the same unit afterwards.
 pub fn wait_while_throttled() {
     loop {
+        if explicit_work() {
+            return;
+        }
         let decision = refresh();
         if decision.work_allowed() {
             crate::progress::clear_activity_hold();
@@ -550,6 +564,7 @@ pub fn reset_for_tests() {
     rt.activity = ActivityOverride::Auto;
     refresh_locked(&mut rt);
     drop(rt);
+    set_explicit_work(false);
     apply_wake_lock(false);
     reset_throttled_wait();
     crate::progress::clear_activity_hold();

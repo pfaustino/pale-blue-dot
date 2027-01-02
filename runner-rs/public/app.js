@@ -1010,6 +1010,7 @@ function render(status) {
   renderStorage(status);
   renderActivityOverride(status);
   renderHero(status, lastLiveProgress);
+  renderDeviceStats(status);
   kv(document.getElementById("coordinator"), [
     ["Connection", status.coordinatorConnected ? "Connected" : (status.coordinatorUrl ? "Not connected" : "Not configured")],
     ["Coordinator", status.coordinatorUrl || "pilot-latest GitHub release"],
@@ -1441,6 +1442,99 @@ async function refresh() {
   }
 }
 
+function formatSliceTime(ms) {
+  if (ms == null || !Number.isFinite(Number(ms))) return "—";
+  return fmtDuration(ms);
+}
+
+function renderDeviceStats(status) {
+  const throughput = (status && status.throughput) || {};
+  const hourEl = document.getElementById("throughputHour");
+  const dayEl = document.getElementById("throughputDay");
+  const avgEl = document.getElementById("throughputAvg");
+  const hintEl = document.getElementById("throughputHint");
+  if (hourEl) hourEl.textContent = formatCount(throughput.verifiedLastHour);
+  if (dayEl) dayEl.textContent = formatCount(throughput.verifiedLast24Hours);
+  if (avgEl) avgEl.textContent = formatSliceTime(throughput.averageSliceMs);
+  if (hintEl) {
+    hintEl.textContent = throughput.hasVerifiedWork
+      ? "Average time uses verified slices that recorded a compute time."
+      : "No verified slices yet, so the pace is not available.";
+  }
+  renderDeviceBenchmark((status && status.deviceBenchmark) || {});
+}
+
+function renderDeviceBenchmark(bench) {
+  const startBtn = document.getElementById("deviceBenchmarkBtn");
+  const cancelBtn = document.getElementById("deviceBenchmarkCancelBtn");
+  const progressWrap = document.getElementById("deviceBenchmarkProgressWrap");
+  const progressText = document.getElementById("deviceBenchmarkProgress");
+  const bar = document.getElementById("deviceBenchmarkBar");
+  const resultBox = document.getElementById("deviceBenchmarkResult");
+  const errorEl = document.getElementById("deviceBenchmarkError");
+  const running = !!bench.running;
+  if (startBtn) startBtn.disabled = running;
+  if (cancelBtn) cancelBtn.classList.toggle("hidden", !running);
+  if (progressWrap) progressWrap.classList.toggle("hidden", !running);
+  if (progressText) progressText.textContent = running ? (bench.message || "Running the device test.") : "";
+  if (bar) bar.style.width = Math.max(0, Math.min(100, Number(bench.progress) || 0)) + "%";
+  if (errorEl) {
+    errorEl.textContent = (!running && (bench.phase === "error" || bench.phase === "cancelled"))
+      ? (bench.message || "")
+      : "";
+  }
+  const last = bench.last;
+  if (!resultBox) return;
+  if (!last) {
+    resultBox.classList.add("hidden");
+    return;
+  }
+  resultBox.classList.remove("hidden");
+  const scoreEl = document.getElementById("deviceBenchmarkScore");
+  const hint = document.getElementById("deviceBenchmarkScoreHint");
+  const compare = document.getElementById("deviceBenchmarkCompare");
+  if (scoreEl) scoreEl.textContent = last.score != null ? String(last.score) : "—";
+  if (hint) hint.textContent = "Overall score from this short fixed test";
+  const gpuText = last.gpuSkipped
+    ? "Skipped (no graphics chip)"
+    : (last.gpuScore != null ? String(last.gpuScore) : "—");
+  const verified = last.estimatedVerifiedSlicesPerHour;
+  kv(document.getElementById("deviceBenchmarkMeta"), [
+    ["Graphics chip score", gpuText],
+    ["Processor score", last.cpuScore != null ? String(last.cpuScore) : "—"],
+    ["Estimated slices per hour", verified != null ? String(verified) : "—"],
+  ]);
+  if (compare) {
+    const comparison = last.comparison || {};
+    compare.textContent = comparison.message
+      || (comparison.enoughResults && comparison.fasterThanPercent != null
+        ? ("Faster than " + comparison.fasterThanPercent + "% of devices.")
+        : "");
+  }
+}
+
+async function startDeviceBenchmark() {
+  const errorEl = document.getElementById("deviceBenchmarkError");
+  if (errorEl) errorEl.textContent = "";
+  try {
+    const data = await post("/api/device-benchmark/start");
+    if (data.error) throw new Error(data.error);
+    renderDeviceBenchmark(data);
+  } catch (err) {
+    if (errorEl) errorEl.textContent = err.message || "The device test could not start.";
+  }
+}
+
+async function cancelDeviceBenchmark() {
+  try {
+    const data = await post("/api/device-benchmark/cancel");
+    renderDeviceBenchmark(data);
+  } catch (err) {
+    const errorEl = document.getElementById("deviceBenchmarkError");
+    if (errorEl) errorEl.textContent = err.message || "The device test could not be cancelled.";
+  }
+}
+
 async function boot() {
   if (window.PBDWebGPU) {
     try {
@@ -1508,5 +1602,10 @@ document.getElementById("sliceMap").addEventListener("mousemove", (ev) => {
 document.getElementById("sliceMap").addEventListener("mouseleave", () => {
   document.getElementById("sliceTip").classList.add("hidden");
 });
+
+const deviceBenchmarkBtn = document.getElementById("deviceBenchmarkBtn");
+const deviceBenchmarkCancelBtn = document.getElementById("deviceBenchmarkCancelBtn");
+if (deviceBenchmarkBtn) deviceBenchmarkBtn.addEventListener("click", startDeviceBenchmark);
+if (deviceBenchmarkCancelBtn) deviceBenchmarkCancelBtn.addEventListener("click", cancelDeviceBenchmark);
 
 boot();

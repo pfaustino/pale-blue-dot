@@ -322,6 +322,27 @@ class Store:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_verified_results_sha ON verified_results(result_sha256)"
         )
+        # Device-test scores are additive. CREATE TABLE IF NOT EXISTS is safe on
+        # the existing Railway volume and leaves lease/ledger tables untouched.
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS device_benchmarks (
+                device_id TEXT PRIMARY KEY,
+                score REAL NOT NULL,
+                cpu_score REAL,
+                gpu_score REAL,
+                gpu_skipped INTEGER NOT NULL DEFAULT 0,
+                cpu_model TEXT,
+                gpu_model TEXT,
+                runner_version TEXT,
+                estimated_verified_per_hour REAL,
+                submitted_at REAL NOT NULL
+            )
+            """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_device_benchmarks_score ON device_benchmarks(score)"
+        )
 
     def _meta_get(self, key: str) -> str:
         row = self._conn.execute(
@@ -2585,6 +2606,126 @@ class Store:
             packed = packed[:limit]
             next_cursor = packed[-1]["work_unit_id"]
         return {"results": packed, "next_cursor": next_cursor, "limit": limit}
+
+    def submit_benchmark(self, body: dict[str, Any]) -> dict[str, Any]:
+        device_id = _require(body, "device_id")
+        if len(device_id) > 128:
+            raise CoordinatorError(400, "device_id is too long")
+        score = _require_score(body.get("score"), "score")
+        cpu_score = _optional_score(body.get("cpuScore", body.get("cpu_score")))
+        gpu_score = _optional_score(body.get("gpuScore", body.get("gpu_score")))
+        gpu_skipped = bool(body.get("gpuSkipped") or body.get("gpu_skipped") or gpu_score is None)
+        cpu_model = _hardware_class(body.get("cpuModel") or body.get("cpu_model"))
+        gpu_model = _hardware_class(body.get("gpuModel") or body.get("gpu_model"))
+        runner_version = _optional_text(body.get("runnerVersion") or body.get("runner_version"), 40)
+        estimated = body.get("estimatedVerifiedSlicesPerHour")
+        if estimated is None:
+            estimated = body.get("estimated_verified_per_hour")
+        estimated_value = None
+        if estimated is not None and estimated != "":
+            try:
+                estimated_value = float(estimated)
+            except (TypeError, ValueError) as exc:
+                raise CoordinatorError(400, "estimatedVerifiedSlicesPerHour must be a number") from exc
+            if estimated_value < 0 or estimated_value > 1_000_000:
+                raise CoordinatorError(400, "estimatedVerifiedSlicesPerHour is out of range")
+        now = time.time()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO device_benchmarks (
+                    device_id, score, cpu_score, gpu_score, gpu_skipped,
+                    cpu_model, gpu_model, runner_version,
+                    estimated_verified_per_hour, submitted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(device_id) DO UPDATE SET
+                    score = excluded.score,
+                    cpu_score = excluded.cpu_score,
+                    gpu_score = excluded.gpu_score,
+                    gpu_skipped = excluded.gpu_skipped,
+                    cpu_model = excluded.cpu_model,
+                    gpu_model = excluded.gpu_model,
+                    runner_version = excluded.runner_version,
+                    estimated_verified_per_hour = excluded.estimated_verified_per_hour,
+                    submitted_at = excluded.submitted_at
+                """,
+                (
+                    device_id,
+                    score,
+                    cpu_score,
+                    gpu_score,
+                    1 if gpu_skipped else 0,
+                    cpu_model,
+                    gpu_model,
+                    runner_version,
+                    estimated_value,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            sample_count = self._conn.execute(
+                "SELECT COUNT(*) FROM device_benchmarks"
+            ).fetchone()[0]
+        return {
+            "ok": True,
+            "sampleCount": int(sample_count),
+        }
+
+    def benchmark_percentile(self, score: float, min_samples: int = 8) -> dict[str, Any]:
+        with self._lock:
+            total = int(
+                self._conn.execute("SELECT COUNT(*) FROM device_benchmarks").fetchone()[0]
+            )
+            slower = int(
+                self._conn.execute(
+                    "SELECT COUNT(*) FROM device_benchmarks WHERE score < ?",
+                    (score,),
+                ).fetchone()[0]
+            )
+        if total < max(1, int(min_samples)):
+            return {
+                "enoughResults": False,
+                "sampleCount": total,
+                "fasterThanPercent": None,
+                "message": (
+                    "Not enough device tests yet to compare. "
+                    "Check back after more computers have run the test."
+                ),
+            }
+        percent = int(round(100.0 * slower / total))
+        percent = max(0, min(100, percent))
+        return {
+            "enoughResults": True,
+            "sampleCount": total,
+            "fasterThanPercent": percent,
+            "message": f"Faster than {percent}% of devices.",
+        }
+
+
+def _require_score(value: Any, name: str) -> float:
+    try:
+        score = float(value)
+    except (TypeError, ValueError) as exc:
+        raise CoordinatorError(400, f"{name} must be a number") from exc
+    if score <= 0 or score > 1_000_000:
+        raise CoordinatorError(400, f"{name} is out of range")
+    return score
+
+
+def _optional_score(value: Any) -> float | None:
+    if value is None or value == "":
+        return None
+    return _require_score(value, "sub-score")
+
+
+def _hardware_class(value: Any) -> str | None:
+    text = _optional_text(value, 120)
+    if text is None:
+        return None
+    lowered = text.lower()
+    if any(token in lowered for token in ("device_id", "contributor", "hostname")):
+        return None
+    return "".join(ch for ch in text if ch.isprintable())
 
 
 def _require(body: dict[str, Any], key: str) -> str:

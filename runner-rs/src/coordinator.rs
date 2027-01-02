@@ -37,6 +37,7 @@ pub struct Coordinator {
     inner: Arc<Mutex<Inner>>,
     status_cache: Arc<RwLock<Value>>,
     paused: Arc<AtomicBool>,
+    benchmark_hold: Arc<AtomicBool>,
     backfill_cursor: Arc<AtomicUsize>,
     backfill_backoff_until_ms: Arc<AtomicUsize>,
 }
@@ -130,10 +131,12 @@ impl Coordinator {
             )?;
         }
         let paused = inner.paused;
+        crate::device_bench::bind_data_dir(&inner.data_dir);
         let coordinator = Self {
             inner: Arc::new(Mutex::new(inner)),
             status_cache: Arc::new(RwLock::new(json!({}))),
             paused: Arc::new(AtomicBool::new(paused)),
+            benchmark_hold: Arc::new(AtomicBool::new(false)),
             backfill_cursor: Arc::new(AtomicUsize::new(0)),
             backfill_backoff_until_ms: Arc::new(AtomicUsize::new(0)),
         };
@@ -221,6 +224,7 @@ impl Coordinator {
         };
         map.insert("paused".into(), json!(self.paused.load(Ordering::Relaxed)));
         map.insert("power".into(), power::status_json());
+        map.insert("deviceBenchmark".into(), crate::device_bench::snapshot());
     }
 
     fn patch_status_cache_controls(&self) {
@@ -489,6 +493,38 @@ impl Coordinator {
         self.lock_inner().active.is_some()
     }
 
+    pub fn start_device_benchmark(&self) -> Result<Value> {
+        if self
+            .benchmark_hold
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err(anyhow!("A device test is already running."));
+        }
+        let data_dir = self.data_dir();
+        let waiter = self.clone();
+        let hold = self.benchmark_hold.clone();
+        match crate::device_bench::start(
+            data_dir,
+            move || !waiter.has_active_unit(),
+            move || hold.store(false, Ordering::SeqCst),
+        ) {
+            Ok(status) => Ok(status),
+            Err(err) => {
+                self.benchmark_hold.store(false, Ordering::SeqCst);
+                Err(err)
+            }
+        }
+    }
+
+    pub fn cancel_device_benchmark(&self) -> Value {
+        crate::device_bench::request_cancel()
+    }
+
+    pub fn device_benchmark_status(&self) -> Value {
+        crate::device_bench::snapshot()
+    }
+
     #[doc(hidden)]
     pub fn debug_set_active_unit(&self, active: bool) {
         let mut inner = self.lock_inner();
@@ -711,6 +747,11 @@ impl Coordinator {
             );
             return Ok(());
         }
+        if self.benchmark_hold.load(Ordering::Relaxed) {
+            power::set_useful_work(false);
+            progress::waiting_for_work("Waiting for the device test to finish.");
+            return Ok(());
+        }
         let decision = power::refresh();
         if !decision.work_allowed() {
             power::set_useful_work(false);
@@ -728,7 +769,11 @@ impl Coordinator {
         {
             let mut inner = self.lock_inner();
             inner.paused = self.paused.load(Ordering::Relaxed);
-            if inner.paused || inner.update_hold || inner.storage_hold {
+            if inner.paused
+                || inner.update_hold
+                || inner.storage_hold
+                || self.benchmark_hold.load(Ordering::Relaxed)
+            {
                 return Ok(());
             }
             if inner.remote.is_none() && inner.units.is_empty() {
@@ -742,7 +787,11 @@ impl Coordinator {
         self.refresh_quorum_batch(8)?;
         let mut inner = self.lock_inner();
         inner.paused = self.paused.load(Ordering::Relaxed);
-        if inner.paused || inner.update_hold || inner.storage_hold {
+        if inner.paused
+            || inner.update_hold
+            || inner.storage_hold
+            || self.benchmark_hold.load(Ordering::Relaxed)
+        {
             return Ok(());
         }
         let decision = power::refresh();
@@ -3132,6 +3181,8 @@ impl Inner {
                 "dockerGpu": false,
             },
             "balances": self.balances(),
+            "throughput": crate::throughput::snapshot(&self.ledger.entries, &self.units),
+            "deviceBenchmark": crate::device_bench::snapshot(),
             "active": self.active.as_ref().map(|active| {
                 let unit = self.units.iter().find(|u| u.get("unitId") == active.get("unitId"));
                 let started = active.get("startedAt").and_then(|v| v.as_u64()).unwrap_or(0);

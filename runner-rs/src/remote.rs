@@ -510,6 +510,27 @@ impl RemoteClient {
         .map(|(_, v)| v)
     }
 
+    pub fn submit_benchmark(&self, body: &Value) -> Result<Value, RemoteError> {
+        request_json(
+            "POST",
+            &format!("{}/api/boinc/benchmark", self.base),
+            Some(body),
+        )
+        .map(|(_, v)| v)
+    }
+
+    pub fn benchmark_percentile(&self, score: u64) -> Result<Value, RemoteError> {
+        request_json(
+            "GET",
+            &format!(
+                "{}/api/boinc/benchmark/percentile?score={score}",
+                self.base
+            ),
+            None,
+        )
+        .map(|(_, v)| v)
+    }
+
     pub fn stats(&self) -> Result<Value, RemoteError> {
         request_json("GET", &format!("{}/api/boinc/stats", self.base), None).map(|(_, v)| v)
     }

@@ -2,6 +2,7 @@
 
 pub mod bench;
 pub mod boinc;
+pub mod device_bench;
 pub mod canonical;
 pub mod catalog;
 pub mod coordinator;
@@ -23,6 +24,7 @@ pub mod remote;
 pub mod result_upload;
 pub mod resident;
 pub mod storage;
+pub mod throughput;
 pub mod update;
 pub mod vina;
 pub mod windows_launch;

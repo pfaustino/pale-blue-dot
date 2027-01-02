@@ -57,12 +57,16 @@ shaders or catalog slices. Lease and submit send that loaded bundle SHA-256.
 If the coordinator is configured but briefly unreachable, the runner keeps the
 cached coordinator bundle instead of switching to the GitHub release:
 
-- `GET /api/status` — dashboard snapshot. `units` and `ledger` are capped;
+- `GET /api/status` — dashboard snapshot. Includes live verified-slice pace
+  and the last device-test result. `units` and `ledger` are capped;
+
   `unitsTotal` / `ledgerLength` report the full history. Slice maps still
   include per-slice status for the current tier.
 - `GET /api/units?offset=0&limit=50` — paged unit history
 - `GET /api/ledger` — full append-only ledger
 - `POST /api/research-cause`
+- `POST /api/device-benchmark/start` — run the click-only device test
+- `POST /api/device-benchmark/cancel` — cancel a running device test
 
 Open [http://localhost:4180](http://localhost:4180) for the dashboard.
 
