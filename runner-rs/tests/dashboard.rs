@@ -151,6 +151,9 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         "prefers-reduced-motion",
         "now-working",
         "status-area",
+        "step-pulse",
+        "step-shimmer",
+        ".phase-steps li.current",
     ] {
         assert!(
             css_text.contains(token),
@@ -190,6 +193,11 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(app_js.contains("Unpause"));
     assert!(app_js.contains("Stop lending"));
     assert!(app_js.contains("Resume lending"));
+    assert!(app_js.contains("applyOptimisticOverride"));
+    assert!(app_js.contains("runHeroControl"));
+    assert!(app_js.contains("controlPending"));
+    assert!(app_js.contains("statusEpoch"));
+    assert!(app_js.contains("renderPhaseSteps"));
     assert!(app_js.contains("Paused because you're using this computer."));
     assert!(app_js.contains("Idle, waiting for work."));
     assert!(app_js.contains("verifiedToday"));
@@ -311,6 +319,7 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         .unwrap();
     assert_eq!(resumed["paused"], false);
 
+    let override_started = std::time::Instant::now();
     let unpaused: Value = client
         .post(format!("{base}/api/activity-override"))
         .json(&serde_json::json!({"override": "unpause"}))
@@ -320,8 +329,14 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         .json()
         .await
         .unwrap();
+    assert!(
+        override_started.elapsed() < Duration::from_millis(500),
+        "activity override took {:?}",
+        override_started.elapsed()
+    );
     assert_eq!(unpaused["power"]["activityOverride"], "run");
     assert_eq!(unpaused["paused"], false);
+    assert!(unpaused.get("liveProgress").is_some());
 
     let held: Value = client
         .post(format!("{base}/api/activity-override"))

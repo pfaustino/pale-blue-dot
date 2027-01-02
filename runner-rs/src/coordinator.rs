@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,6 +36,7 @@ const UNITS_PAGE_MAX: usize = 200;
 pub struct Coordinator {
     inner: Arc<Mutex<Inner>>,
     status_cache: Arc<RwLock<Value>>,
+    paused: Arc<AtomicBool>,
     backfill_cursor: Arc<AtomicUsize>,
     backfill_backoff_until_ms: Arc<AtomicUsize>,
 }
@@ -128,9 +129,11 @@ impl Coordinator {
                 json!({"coordinator": "local-pilot-rs", "experimentId": "heat-diffusion-sweep"}),
             )?;
         }
+        let paused = inner.paused;
         let coordinator = Self {
             inner: Arc::new(Mutex::new(inner)),
             status_cache: Arc::new(RwLock::new(json!({}))),
+            paused: Arc::new(AtomicBool::new(paused)),
             backfill_cursor: Arc::new(AtomicUsize::new(0)),
             backfill_backoff_until_ms: Arc::new(AtomicUsize::new(0)),
         };
@@ -169,7 +172,7 @@ impl Coordinator {
     pub fn status(&self) -> Value {
         let (wgpu_ready, adapter) = gpu_snapshot();
         let (gpu, gpus) = detect_gpus(adapter.as_deref());
-        match self.inner.try_lock() {
+        let mut value = match self.inner.try_lock() {
             Ok(inner) => {
                 let value = inner.status(wgpu_ready, gpu, gpus);
                 if let Ok(mut cache) = self.status_cache.write() {
@@ -190,6 +193,71 @@ impl Coordinator {
                 .read()
                 .map(|cached| cached.clone())
                 .unwrap_or_else(|_| json!({})),
+        };
+        self.overlay_live_controls(&mut value);
+        value
+    }
+
+    /// Fast snapshot for Pause / Unpause / Stop lending. Avoids GPU probing and
+    /// does not wait for the compute lock.
+    pub fn control_status(&self) -> Value {
+        let cached = self
+            .status_cache
+            .read()
+            .map(|cached| cached.clone())
+            .unwrap_or_else(|_| json!({}));
+        let mut value = if cached.as_object().map(|map| map.is_empty()).unwrap_or(true) {
+            self.status()
+        } else {
+            cached
+        };
+        self.overlay_live_controls(&mut value);
+        value
+    }
+
+    fn overlay_live_controls(&self, value: &mut Value) {
+        let Some(map) = value.as_object_mut() else {
+            return;
+        };
+        map.insert("paused".into(), json!(self.paused.load(Ordering::Relaxed)));
+        map.insert("power".into(), power::status_json());
+    }
+
+    fn patch_status_cache_controls(&self) {
+        if let Ok(mut cache) = self.status_cache.write() {
+            self.overlay_live_controls(&mut cache);
+        }
+    }
+
+    fn apply_activity_progress(&self) {
+        if self.paused.load(Ordering::Relaxed) {
+            progress::set_paused(true);
+            return;
+        }
+        let decision = power::refresh();
+        if decision.work_allowed() {
+            progress::clear_activity_hold();
+        } else {
+            power::set_useful_work(false);
+            progress::set_activity_hold(decision.hold.message());
+        }
+    }
+
+    fn try_lock_inner(&self) -> Option<std::sync::MutexGuard<'_, Inner>> {
+        match self.inner.try_lock() {
+            Ok(inner) => Some(inner),
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
+    }
+
+    /// Hold the coordinator mutex so tests can prove control endpoints stay fast.
+    #[doc(hidden)]
+    pub fn hold_inner_for_tests(&self, started: Arc<AtomicBool>, release: Arc<AtomicBool>) {
+        let _guard = self.lock_inner();
+        started.store(true, Ordering::SeqCst);
+        while !release.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
     }
 
@@ -448,18 +516,26 @@ impl Coordinator {
     }
 
     pub fn pause(&self) -> Value {
-        let mut inner = self.lock_inner();
-        inner.paused = true;
+        self.paused.store(true, Ordering::Relaxed);
         power::set_user_paused(true);
         power::set_useful_work(false);
-        inner.status_now()
+        progress::set_paused(true);
+        if let Some(mut inner) = self.try_lock_inner() {
+            inner.paused = true;
+        }
+        self.patch_status_cache_controls();
+        self.control_status()
     }
 
     pub fn resume(&self) -> Value {
-        let mut inner = self.lock_inner();
-        inner.paused = false;
+        self.paused.store(false, Ordering::Relaxed);
         power::set_user_paused(false);
-        inner.status_now()
+        if let Some(mut inner) = self.try_lock_inner() {
+            inner.paused = false;
+        }
+        self.apply_activity_progress();
+        self.patch_status_cache_controls();
+        self.control_status()
     }
 
     pub fn set_power_settings(&self, patch: &Value) -> Result<Value> {
@@ -477,31 +553,25 @@ impl Coordinator {
             return Err(anyhow!("Choose Unpause, Pause, or automatic pause."));
         };
         power::set_activity_override(activity);
-        let mut inner = self.lock_inner();
-        match activity {
-            ActivityOverride::Run => {
-                inner.push_log("Keeping work running while you use this computer");
+        self.apply_activity_progress();
+        let log_line = match activity {
+            ActivityOverride::Run => "Keeping work running while you use this computer",
+            ActivityOverride::Hold => "Paused",
+            ActivityOverride::Auto => "Automatic pause while using this computer is back on",
+        };
+        if let Some(mut inner) = self.try_lock_inner() {
+            inner.push_log(log_line);
+            if !self.paused.load(Ordering::Relaxed) {
+                let decision = power::refresh();
+                if !decision.work_allowed() {
+                    inner.coordinator_status = decision.hold.message().to_string();
+                }
             }
-            ActivityOverride::Hold => {
-                inner.push_log("Paused");
-            }
-            ActivityOverride::Auto => {
-                inner.push_log("Automatic pause while using this computer is back on");
-            }
-        }
-        if inner.paused {
-            progress::set_paused(true);
         } else {
-            let decision = power::refresh();
-            if decision.work_allowed() {
-                progress::clear_activity_hold();
-            } else {
-                power::set_useful_work(false);
-                progress::set_activity_hold(decision.hold.message());
-                inner.coordinator_status = decision.hold.message().to_string();
-            }
+            progress::push_event(log_line);
         }
-        Ok(inner.status_now())
+        self.patch_status_cache_controls();
+        Ok(self.control_status())
     }
 
     pub fn set_continuous(&self, enabled: bool) -> Result<Value> {
@@ -609,16 +679,17 @@ impl Coordinator {
     }
 
     pub fn tick(&self) -> Result<()> {
-        let (paused, update_hold, storage_hold, data_dir) = {
-            let inner = self.lock_inner();
+        let paused = self.paused.load(Ordering::Relaxed);
+        power::set_user_paused(paused);
+        let (update_hold, storage_hold, data_dir) = {
+            let mut inner = self.lock_inner();
+            inner.paused = paused;
             (
-                inner.paused,
                 inner.update_hold,
                 inner.storage_hold,
                 inner.data_dir.clone(),
             )
         };
-        power::set_user_paused(paused);
         // Pause, activity hold, and Stop lending only block leasing and compute.
         // Registration, catalog/manifest fetch, and heartbeats still run so the
         // dashboard stays populated and the coordinator sees this device online.
@@ -656,6 +727,7 @@ impl Coordinator {
         progress::set_paused(false);
         {
             let mut inner = self.lock_inner();
+            inner.paused = self.paused.load(Ordering::Relaxed);
             if inner.paused || inner.update_hold || inner.storage_hold {
                 return Ok(());
             }
@@ -669,6 +741,7 @@ impl Coordinator {
         }
         self.refresh_quorum_batch(8)?;
         let mut inner = self.lock_inner();
+        inner.paused = self.paused.load(Ordering::Relaxed);
         if inner.paused || inner.update_hold || inner.storage_hold {
             return Ok(());
         }

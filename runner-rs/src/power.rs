@@ -7,7 +7,7 @@
 
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -353,6 +353,8 @@ pub fn apply_settings(settings: PowerSettings) {
     let mut rt = lock_runtime();
     rt.settings = settings;
     refresh_locked(&mut rt);
+    drop(rt);
+    notify_power_waiters();
 }
 
 pub fn settings() -> PowerSettings {
@@ -363,18 +365,28 @@ pub fn set_useful_work(active: bool) {
     let mut rt = lock_runtime();
     rt.useful_work = active;
     refresh_locked(&mut rt);
+    drop(rt);
+    notify_power_waiters();
 }
 
 pub fn set_user_paused(paused: bool) {
     let mut rt = lock_runtime();
     rt.user_paused = paused;
     refresh_locked(&mut rt);
+    drop(rt);
+    notify_power_waiters();
 }
 
 pub fn set_activity_override(activity: ActivityOverride) {
     let mut rt = lock_runtime();
     rt.activity = activity;
     refresh_locked(&mut rt);
+    drop(rt);
+    notify_power_waiters();
+}
+
+pub fn user_paused() -> bool {
+    lock_runtime().user_paused
 }
 
 pub fn activity_override() -> ActivityOverride {
@@ -432,6 +444,25 @@ pub fn throttled_wait() -> Duration {
     Duration::from_millis(THROTTLED_WAIT_MS.load(RELAXED))
 }
 
+fn throttle_wake() -> &'static (Mutex<u64>, Condvar) {
+    static WAKE: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+    WAKE.get_or_init(|| (Mutex::new(0), Condvar::new()))
+}
+
+fn notify_power_waiters() {
+    let (lock, cv) = throttle_wake();
+    let mut generation = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    *generation = generation.wrapping_add(1);
+    cv.notify_all();
+}
+
+fn wait_for_power_change(timeout: Duration) {
+    let (lock, cv) = throttle_wake();
+    let generation = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let current = *generation;
+    let _ = cv.wait_timeout_while(generation, timeout, |seen| *seen == current);
+}
+
 /// Block the current compute thread while work is held. Does not discard
 /// partial results; the caller resumes the same unit afterwards.
 pub fn wait_while_throttled() {
@@ -443,7 +474,7 @@ pub fn wait_while_throttled() {
         }
         crate::progress::set_activity_hold(decision.hold.message());
         let started = Instant::now();
-        thread::sleep(Duration::from_millis(POLL_MS));
+        wait_for_power_change(Duration::from_millis(POLL_MS));
         THROTTLED_WAIT_MS.fetch_add(started.elapsed().as_millis() as u64, RELAXED);
     }
 }
@@ -908,8 +939,14 @@ mod tests {
         });
         thread::sleep(Duration::from_millis(80));
         assert!(!waiter.is_finished());
+        let started = Instant::now();
         set_activity_override(ActivityOverride::Run);
         waiter.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "unpause should wake held compute promptly, waited {:?}",
+            started.elapsed()
+        );
         reset_for_tests();
     }
 }

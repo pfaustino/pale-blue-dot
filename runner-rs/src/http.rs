@@ -150,6 +150,15 @@ fn json_ok(headers: &HeaderMap, body: Value) -> Response {
     res
 }
 
+fn attach_dashboard_fields(state: &AppState, mut body: Value) -> Value {
+    if let Some(map) = body.as_object_mut() {
+        map.insert("update".into(), state.updater.status());
+        map.insert("storage".into(), state.storage.status());
+        map.insert("liveProgress".into(), progress::snapshot());
+    }
+    body
+}
+
 async fn status(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
     let coordinator = state.coordinator.clone();
     let updater = state.updater.clone();
@@ -284,11 +293,23 @@ async fn research_cause(
 }
 
 async fn pause(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    json_ok(&headers, state.coordinator.pause())
+    let worker = state.clone();
+    let body = tokio::task::spawn_blocking(move || {
+        attach_dashboard_fields(&worker, worker.coordinator.pause())
+    })
+    .await
+    .unwrap_or_else(|_| json!({"error": "pause unavailable"}));
+    json_ok(&headers, body)
 }
 
 async fn resume(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    json_ok(&headers, state.coordinator.resume())
+    let worker = state.clone();
+    let body = tokio::task::spawn_blocking(move || {
+        attach_dashboard_fields(&worker, worker.coordinator.resume())
+    })
+    .await
+    .unwrap_or_else(|_| json!({"error": "resume unavailable"}));
+    json_ok(&headers, body)
 }
 
 async fn queue(
@@ -355,10 +376,16 @@ async fn activity_override(
         .or_else(|| body.get("mode"))
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    match state.coordinator.set_activity_override(mode) {
-        Ok(v) => json_ok(&headers, v),
-        Err(err) => json_ok(&headers, json!({"error": err.to_string()})),
-    }
+    let worker = state.clone();
+    let mode = mode.to_string();
+    let body = tokio::task::spawn_blocking(move || match worker.coordinator.set_activity_override(&mode)
+    {
+        Ok(v) => attach_dashboard_fields(&worker, v),
+        Err(err) => json!({"error": err.to_string()}),
+    })
+    .await
+    .unwrap_or_else(|_| json!({"error": "pause control unavailable"}));
+    json_ok(&headers, body)
 }
 
 async fn limits(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
