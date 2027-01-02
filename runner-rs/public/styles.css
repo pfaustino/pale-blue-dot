@@ -180,6 +180,57 @@ td { white-space: normal; }
   font-weight: 700;
   font-variant-numeric: tabular-nums;
 }
+.share-row { margin-top: 10px; }
+.share-btn { padding: 7px 12px; font-size: 13px; }
+.share-panel {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(4, 10, 16, 0.72);
+}
+.share-panel.hidden { display: none; }
+.share-card {
+  width: min(640px, 100%);
+  max-height: calc(100vh - 40px);
+  overflow: auto;
+  background: #0e1a24;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: 16px 18px 18px;
+}
+.share-card-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.share-card-head h2 { margin: 0; }
+.share-preview {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: #071018;
+}
+.share-text {
+  margin: 12px 0;
+  color: var(--text);
+  font-size: 14px;
+  line-height: 1.45;
+}
+.share-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.share-researcher {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.share-researcher h3 { margin: 0 0 6px; font-size: 15px; }
 .hero-controls {
   grid-column: 1 / -1;
   display: flex;

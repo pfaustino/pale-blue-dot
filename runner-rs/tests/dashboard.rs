@@ -70,6 +70,10 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(!html.contains("% complete"));
     assert!(html.contains("id=\"contribToday\""));
     assert!(html.contains("id=\"contribTotal\""));
+    assert!(html.contains("id=\"shareBtn\""));
+    assert!(html.contains("id=\"sharePanel\""));
+    assert!(html.contains("Tell a researcher"));
+    assert!(html.contains("/share.js"));
     assert!(html.contains("Lend My Device"));
     assert!(html.contains("id=\"activityLog\""));
     assert!(html.contains("id=\"coordinator\""));
@@ -118,6 +122,8 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
     assert!(status_area.contains("id=\"pauseBtn\""));
     assert!(status_area.contains("Stop lending"));
     assert!(status_area.contains("id=\"causeSelect\""));
+    assert!(status_area.contains("id=\"shareBtn\""));
+    assert!(!status_area.contains("id=\"shareXBtn\""));
     assert!(status_area.contains("Unpause") || status_area.contains(">Pause</button>"));
     assert!(!status_area.contains("id=\"gpuReadout\""));
     assert!(!status_area.contains("id=\"activityLog\""));
@@ -220,8 +226,43 @@ async fn dashboard_ui_and_status_endpoints_match_the_desktop_app() {
         app_js.contains("Waiting for confirmation") || html.contains("Waiting for confirmation")
     );
     assert!(app_js.contains("tickLiveClock"));
+    assert!(app_js.contains("renderShare"));
+    assert!(app_js.contains("openSharePanel"));
     assert!(!app_js.contains("causeSelectBanner"));
     assert!(!app_js.contains("progressBar"));
+
+    let share_js = client
+        .get(format!("{base}/share.js"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(share_js.contains("My PC has analyzed"));
+    assert!(share_js.contains("Lend your device & earn"));
+    assert!(share_js.contains("https://pfaustino.github.io/pale-blue-dot/"));
+    assert!(share_js.contains("view=researcher"));
+    assert!(share_js.contains("mailto:"));
+    assert!(share_js.contains("x.com/intent/post"));
+    assert!(!share_js.contains("deviceId"));
+    let share_test = std::process::Command::new("node")
+        .arg(common::repo_root().join("runner-rs/tests/share_copy.js"))
+        .output()
+        .expect("node share copy test");
+    assert!(
+        share_test.status.success(),
+        "share copy test failed: {}",
+        String::from_utf8_lossy(&share_test.stderr)
+    );
+    let desktop_host = std::fs::read_to_string(
+        common::repo_root().join("runner/installer/windows/desktop-host/MainForm.cs"),
+    )
+    .unwrap();
+    assert!(desktop_host.contains("NavigationStarting"));
+    assert!(desktop_host.contains("NewWindowRequested"));
+    assert!(desktop_host.contains("openExternal"));
+    assert!(desktop_host.contains("UseShellExecute = true"));
 
     let status: Value = client
         .get(format!("{base}/api/status"))

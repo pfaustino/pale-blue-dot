@@ -36,7 +36,11 @@ jobs:
       - name: Confirm Pages asset URLs
         run: |
           grep -q '/pale-blue-dot/' portal/dist/index.html
+          grep -q 'og:image' portal/dist/index.html
           test -f portal/dist/404.html
+          test -f portal/dist/og-share.png
+          test -f portal/dist/badge-lend-light.svg
+          test -f portal/dist/badge-lend-dark.svg
       - name: Setup Pages
         uses: actions/configure-pages@v5
         with:

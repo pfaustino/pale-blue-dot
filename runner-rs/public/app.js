@@ -813,7 +813,156 @@ function renderHero(status, live) {
   if (todayEl) todayEl.textContent = String(balances.verifiedToday != null ? balances.verifiedToday : 0);
   if (totalEl) totalEl.textContent = String(balances.verifiedUniqueSlices != null ? balances.verifiedUniqueSlices : 0);
   if (earnEl) earnEl.textContent = "$" + Number(balances.realUsd || 0).toFixed(2);
+  renderShare(status);
   syncGlanceChrome(glance);
+}
+
+let sharePanelOpen = false;
+let sharePanelStats = null;
+
+function currentShareStats(status) {
+  if (!window.PBDShare) return { verifiedUnits: 0, causeId: "", causeName: "", noun: "slices" };
+  return window.PBDShare.statsFromStatus(status || lastStatus || {});
+}
+
+function renderShare(status) {
+  const share = window.PBDShare;
+  const btn = document.getElementById("shareBtn");
+  if (!share || !btn) return;
+  const stats = currentShareStats(status);
+  const canShare = share.canShareVolunteer(stats);
+  btn.classList.toggle("hidden", !canShare);
+  if (!canShare && sharePanelOpen) closeSharePanel();
+  if (sharePanelOpen) fillSharePanel(sharePanelStats || stats);
+}
+
+function fillSharePanel(stats) {
+  const share = window.PBDShare;
+  if (!share) return;
+  const text = share.volunteerShareText(stats);
+  const researcher = share.researcherShareText();
+  const textEl = document.getElementById("shareText");
+  const researcherEl = document.getElementById("researcherShareText");
+  if (textEl) textEl.textContent = text;
+  if (researcherEl) researcherEl.textContent = researcher;
+  const canvas = document.getElementById("sharePreview");
+  if (canvas) share.drawShareCard(canvas, stats);
+  const nativeBtn = document.getElementById("shareNativeBtn");
+  if (nativeBtn) nativeBtn.classList.toggle("hidden", !(navigator.share));
+}
+
+function setShareStatus(message) {
+  const el = document.getElementById("shareStatus");
+  if (el) el.textContent = message || "";
+}
+
+function openSharePanel() {
+  const share = window.PBDShare;
+  const stats = currentShareStats(lastStatus);
+  if (!share || !share.canShareVolunteer(stats)) return;
+  const panel = document.getElementById("sharePanel");
+  if (!panel) return;
+  sharePanelOpen = true;
+  sharePanelStats = stats;
+  panel.classList.remove("hidden");
+  fillSharePanel(stats);
+  setShareStatus("");
+}
+
+function closeSharePanel() {
+  sharePanelOpen = false;
+  sharePanelStats = null;
+  const panel = document.getElementById("sharePanel");
+  if (panel) panel.classList.add("hidden");
+}
+
+function panelShareStats() {
+  return sharePanelStats || currentShareStats(lastStatus);
+}
+
+function bindSharePanel() {
+  const share = window.PBDShare;
+  if (!share) return;
+  const shareBtn = document.getElementById("shareBtn");
+  const closeBtn = document.getElementById("shareCloseBtn");
+  const panel = document.getElementById("sharePanel");
+  if (shareBtn) shareBtn.addEventListener("click", openSharePanel);
+  if (closeBtn) closeBtn.addEventListener("click", closeSharePanel);
+  if (panel) {
+    panel.addEventListener("click", function (ev) {
+      if (ev.target === panel) closeSharePanel();
+    });
+  }
+  document.addEventListener("keydown", function (ev) {
+    if (ev.key === "Escape" && sharePanelOpen) closeSharePanel();
+  });
+  const nativeBtn = document.getElementById("shareNativeBtn");
+  if (nativeBtn) {
+    nativeBtn.addEventListener("click", async function () {
+      const stats = panelShareStats();
+      const text = share.volunteerShareText(stats);
+      const url = share.volunteerShareUrl(stats.causeId);
+      try {
+        await navigator.share({ title: "Pale Blue Dot", text: text, url: url });
+        setShareStatus("Shared.");
+      } catch (err) {
+        if (err && err.name !== "AbortError") setShareStatus("Share did not finish. You can copy the text instead.");
+      }
+    });
+  }
+  const xBtn = document.getElementById("shareXBtn");
+  if (xBtn) {
+    xBtn.addEventListener("click", function () {
+      const stats = panelShareStats();
+      share.openExternal(share.xIntentUrl(share.volunteerShareText(stats)));
+    });
+  }
+  const copyBtn = document.getElementById("shareCopyBtn");
+  if (copyBtn) {
+    copyBtn.addEventListener("click", async function () {
+      const stats = panelShareStats();
+      await share.copyText(share.volunteerShareText(stats));
+      setShareStatus("Copied.");
+    });
+  }
+  const downloadBtn = document.getElementById("shareDownloadBtn");
+  if (downloadBtn) {
+    downloadBtn.addEventListener("click", function () {
+      const canvas = document.getElementById("sharePreview");
+      if (!canvas || !canvas.toBlob) return;
+      canvas.toBlob(function (blob) {
+        if (!blob) return;
+        const href = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = href;
+        link.download = "pale-blue-dot-share.png";
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(href);
+        setShareStatus("Card downloaded.");
+      }, "image/png");
+    });
+  }
+  const researcherCopy = document.getElementById("researcherCopyBtn");
+  if (researcherCopy) {
+    researcherCopy.addEventListener("click", async function () {
+      await share.copyText(share.researcherShareText());
+      setShareStatus("Researcher note copied.");
+    });
+  }
+  const researcherMail = document.getElementById("researcherMailBtn");
+  if (researcherMail) {
+    researcherMail.addEventListener("click", function () {
+      share.openExternal(share.mailtoUrl("Research computing with Pale Blue Dot", share.researcherShareText()));
+    });
+  }
+  const researcherX = document.getElementById("researcherXBtn");
+  if (researcherX) {
+    researcherX.addEventListener("click", function () {
+      share.openExternal(share.xIntentUrl(share.researcherShareText()));
+    });
+  }
 }
 
 function syncGlanceChrome(glance) {
@@ -1336,6 +1485,8 @@ async function boot() {
   setInterval(refreshProgress, 1000);
   setInterval(tickLiveClock, 1000);
 }
+
+bindSharePanel();
 
 document.getElementById("sliceMap").addEventListener("click", (ev) => {
   const tile = ev.target.closest(".slice-tile");

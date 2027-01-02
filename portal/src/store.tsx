@@ -12,6 +12,7 @@ import {
   unitCreditUsd,
 } from './economics'
 import { causeIdFor } from './causes'
+import { readLandingParams } from './share'
 import { demoDigest, demoResultHash } from './hash'
 import {
   DEMO_MACHINES,
@@ -35,14 +36,26 @@ import { PortalContext, type PortalContextValue } from './usePortal'
 
 const DEMO_UNIT_SECONDS = 48
 
+function applyLandingParams(state: PortalState): PortalState {
+  if (typeof window === 'undefined') return state
+  const landing = readLandingParams()
+  if (landing.viewResearcher) {
+    return { ...state, view: 'researcher', role: 'researcher' }
+  }
+  if (landing.refShare || landing.causeId) {
+    return { ...state, view: 'landing' }
+  }
+  return state
+}
+
 function loadState(): PortalState {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
-    if (!raw) return createSeedState()
+    if (!raw) return applyLandingParams(createSeedState())
     const parsed = JSON.parse(raw) as PortalState
-    if (!parsed.experiments || !parsed.runner) return createSeedState()
+    if (!parsed.experiments || !parsed.runner) return applyLandingParams(createSeedState())
     if (!parsed.device) {
-      return {
+      return applyLandingParams({
         ...parsed,
         device: { connected: false, os: null, downloaded: false, pairingCode: null },
         runner: {
@@ -52,11 +65,11 @@ function loadState(): PortalState {
           progress: 0,
           elapsedSec: 0,
         },
-      }
+      })
     }
-    return parsed
+    return applyLandingParams(parsed)
   } catch {
-    return createSeedState()
+    return applyLandingParams(createSeedState())
   }
 }
 
@@ -90,6 +103,8 @@ function causePrefix(cause: Experiment['cause']): string {
       return 'AM'
     case 'Clean Energy Materials':
       return 'CE'
+    case 'Neglected Tropical Diseases':
+      return 'NT'
   }
 }
 

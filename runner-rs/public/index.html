@@ -79,6 +79,9 @@
             <p class="hint">No real payouts yet</p>
           </div>
         </div>
+        <div class="share-row">
+          <button id="shareBtn" class="btn ghost share-btn hidden" type="button">Share</button>
+        </div>
       </div>
 
       <div class="hero-controls">
@@ -313,9 +316,38 @@
       </section>
     </details>
 
+    <div id="sharePanel" class="share-panel hidden" role="dialog" aria-modal="true" aria-labelledby="sharePanelTitle">
+      <div class="share-card">
+        <div class="share-card-head">
+          <h2 id="sharePanelTitle">Share your contribution</h2>
+          <button id="shareCloseBtn" class="btn ghost" type="button">Close</button>
+        </div>
+        <canvas id="sharePreview" class="share-preview" width="1200" height="630" aria-label="Share card preview"></canvas>
+        <p id="shareText" class="share-text"></p>
+        <div class="share-actions">
+          <button id="shareNativeBtn" class="btn hidden" type="button">Share…</button>
+          <button id="shareXBtn" class="btn" type="button">Post on X</button>
+          <button id="shareCopyBtn" class="btn ghost" type="button">Copy text</button>
+          <button id="shareDownloadBtn" class="btn ghost" type="button">Download card</button>
+        </div>
+        <p id="shareStatus" class="hint" role="status"></p>
+        <div class="share-researcher">
+          <h3>Tell a researcher</h3>
+          <p class="hint">A short note you can send yourself. Pale Blue Dot does not collect contacts or send mail for you.</p>
+          <p id="researcherShareText" class="share-text"></p>
+          <div class="share-actions">
+            <button id="researcherCopyBtn" class="btn ghost" type="button">Copy note</button>
+            <button id="researcherMailBtn" class="btn ghost" type="button">Email this note</button>
+            <button id="researcherXBtn" class="btn ghost" type="button">Post on X</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <script src="/gpu-readout.js"></script>
     <script src="/webgpu-resident.js"></script>
     <script src="/webgpu-runner.js"></script>
+    <script src="/share.js"></script>
     <script src="/app.js"></script>
   </body>
 </html>
