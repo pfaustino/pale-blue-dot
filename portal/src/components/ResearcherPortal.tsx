@@ -13,6 +13,7 @@ import { exportProvenanceJson, exportResearcherLedgerCsv } from '../exportData'
 import { formatTime, pct, shortDigest, usd } from '../format'
 import { CAUSES } from '../seed'
 import { usePortal } from '../usePortal'
+import { TellResearcher } from './ShareMarketing'
 import type { Cause, Experiment, NewExperimentInput, WorkUnit } from '../types'
 
 const EMPTY_FORM: NewExperimentInput = {
@@ -84,7 +85,7 @@ export function ResearcherPortal() {
   }
 
   return (
-    <div className="page">
+    <div className="page" id="post-a-research-job">
       <div className="page-head">
         <div>
           <p className="eyebrow">For labs and scientists</p>
@@ -375,6 +376,7 @@ export function ResearcherPortal() {
           onClose={() => setOpenExperimentId(null)}
         />
       )}
+      <TellResearcher />
     </div>
   )
 }

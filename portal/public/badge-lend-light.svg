@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="292" height="48" viewBox="0 0 292 48" role="img" aria-label="Lend My Device &amp; Earn — Pale Blue Dot">
+  <rect width="292" height="48" rx="10" fill="#f4f8fb" stroke="#c5d7e6"/>
+  <circle cx="24" cy="24" r="8" fill="#4f7fa3"/>
+  <circle cx="24" cy="24" r="12.5" fill="none" stroke="#4f7fa3" stroke-opacity="0.35" stroke-width="1.5"/>
+  <text x="46" y="20" fill="#1b2838" font-family="Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="12" font-weight="700">Lend My Device &amp; Earn</text>
+  <text x="46" y="35" fill="#4f7fa3" font-family="Segoe UI, Helvetica Neue, Arial, sans-serif" font-size="11">Pale Blue Dot</text>
+</svg>

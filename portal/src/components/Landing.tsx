@@ -2,12 +2,14 @@ import { ELECTRICITY_FLOOR, ELECTRICITY_USD_PER_KWH } from '../economics'
 import { usd } from '../format'
 import { usePortal } from '../usePortal'
 import { WindowsDownload } from './WindowsDownload'
+import { BadgeEmbed, FriendBanner, InviteShare, TellResearcher } from './ShareMarketing'
 
 export function Landing() {
   const { setView, setRole } = usePortal()
 
   return (
     <div className="page landing">
+      <FriendBanner />
       <section className="hero">
         <p className="eyebrow">Two clear choices</p>
         <h1>Lend your device to research you care about, or post a research job.</h1>
@@ -44,8 +46,14 @@ export function Landing() {
           This prototype uses simulated Phase 1 paper-pilot data. Credits carry a dollar
           figure so the accounting can be read; no real money moves.
         </p>
-        <WindowsDownload />
+        <div id="install">
+          <WindowsDownload />
+        </div>
       </section>
+
+      <InviteShare />
+      <TellResearcher />
+      <BadgeEmbed />
 
       <section className="split-cards">
         <article className="card">

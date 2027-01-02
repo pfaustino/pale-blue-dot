@@ -323,6 +323,8 @@ internal sealed class MainForm : Form
             webView.CoreWebView2.Settings.AreDefaultContextMenusEnabled = true;
             webView.CoreWebView2.Settings.AreDevToolsEnabled = false;
             webView.CoreWebView2.WebMessageReceived += OnDashboardMessage;
+            webView.CoreWebView2.NavigationStarting += OnNavigationStarting;
+            webView.CoreWebView2.NewWindowRequested += OnNewWindowRequested;
             webView.Source = new Uri(DashboardUrl);
             webView.Visible = true;
             loadingLabel.Visible = false;
@@ -455,11 +457,89 @@ internal sealed class MainForm : Form
             {
                 BeginInvoke(PickDatasetFolder);
             }
+            else if (json.Contains("\"openExternal\"", StringComparison.Ordinal))
+            {
+                var url = ReadOpenExternalUrl(json);
+                if (!string.IsNullOrWhiteSpace(url))
+                {
+                    BeginInvoke(() => OpenExternalUrl(url));
+                }
+            }
         }
         catch (Exception ex)
         {
             LogDesktopHost("Dashboard message failed: " + ex.Message);
         }
+    }
+
+    private void OnNavigationStarting(object? sender, CoreWebView2NavigationStartingEventArgs e)
+    {
+        if (IsDashboardUri(e.Uri)) return;
+        e.Cancel = true;
+        OpenExternalUrl(e.Uri);
+    }
+
+    private void OnNewWindowRequested(object? sender, CoreWebView2NewWindowRequestedEventArgs e)
+    {
+        e.Handled = true;
+        if (IsDashboardUri(e.Uri))
+        {
+            webView.CoreWebView2?.Navigate(e.Uri);
+            return;
+        }
+        OpenExternalUrl(e.Uri);
+    }
+
+    private static bool IsDashboardUri(string? uri)
+    {
+        if (string.IsNullOrWhiteSpace(uri)) return false;
+        return uri.StartsWith(DashboardUrl, StringComparison.OrdinalIgnoreCase)
+            || uri.StartsWith("http://localhost:4180", StringComparison.OrdinalIgnoreCase)
+            || uri.StartsWith("about:", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string? ReadOpenExternalUrl(string json)
+    {
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(json);
+            if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.String)
+            {
+                var inner = doc.RootElement.GetString();
+                if (string.IsNullOrWhiteSpace(inner)) return null;
+                using var nested = System.Text.Json.JsonDocument.Parse(inner);
+                return nested.RootElement.TryGetProperty("url", out var nestedUrl) ? nestedUrl.GetString() : null;
+            }
+            return doc.RootElement.TryGetProperty("url", out var url) ? url.GetString() : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void OpenExternalUrl(string? uri)
+    {
+        if (string.IsNullOrWhiteSpace(uri) || !IsSafeExternalUri(uri)) return;
+        try
+        {
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = uri,
+                UseShellExecute = true,
+            });
+        }
+        catch (Exception ex)
+        {
+            LogDesktopHost("Could not open an external link: " + ex.Message);
+        }
+    }
+
+    private static bool IsSafeExternalUri(string uri)
+    {
+        return uri.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+            || uri.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+            || uri.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase);
     }
 
     private void PickDatasetFolder()

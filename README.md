@@ -1,5 +1,7 @@
 # Pale Blue Dot
 
+[![Lend My Device & Earn — Pale Blue Dot](portal/public/badge-lend-light.svg)](https://pfaustino.github.io/pale-blue-dot/)
+
 A marketplace that connects research with the computers of ordinary people.
 
 Pale Blue Dot is a distributed computing platform where a research group posts an

@@ -282,6 +282,70 @@ main {
   margin: 1.2rem 0;
 }
 
+.friend-banner {
+  display: grid;
+  gap: 0.25rem;
+  margin: 0 0 1rem;
+  padding: 0.9rem 1rem;
+  border: 1px solid #c5d7e6;
+  border-radius: 14px;
+  background: #e7f0f7;
+}
+
+.friend-banner span {
+  color: var(--ink-soft);
+}
+
+.share-block {
+  margin: 1.5rem 0;
+  padding: 1.2rem 0 0.4rem;
+  border-top: 1px solid var(--line);
+  max-width: 760px;
+}
+
+.share-preview-text {
+  padding: 0.8rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.badge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.8rem;
+  align-items: center;
+  margin: 0.8rem 0 1rem;
+}
+
+.badge-row img {
+  display: block;
+  height: 48px;
+  width: auto;
+}
+
+.snippet {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0.8rem 0 0.4rem;
+  font-size: 0.9rem;
+}
+
+.snippet textarea {
+  width: 100%;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  padding: 0.6rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--ink);
+}
+
+.snippet-more {
+  margin: 0.8rem 0;
+}
+
 .windows-download {
   margin: 1rem 0 0;
   max-width: 42rem;
